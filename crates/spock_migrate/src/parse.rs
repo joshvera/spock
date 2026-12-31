@@ -450,7 +450,7 @@ impl ModuleLoader {
         }
         for entry in &cfg.constants {
             if entry.module.is_none()
-                || (entry.module.as_deref() == Some(root)
+                || (entry.module.as_ref().is_some_and(|m| m == root || merged.extends.contains(m))
                     && matches!(entry.kind, crate::cfg::AssignKind::Override(_)))
             {
                 check_source_name(&entry.name, &origins)?;
@@ -493,6 +493,20 @@ impl ModuleLoader {
                         "ambiguous unaliased INSTANCE of {} for {formal}",
                         inst.module
                     ));
+                }
+            }
+        }
+        // visit coalesces ordinary diamonds by module. A WITH edge back to
+        // a merged module passed the identity proof above. Do not expand
+        // it again or use name equality as a substitute for that proof.
+        let mut definitions = HashSet::new();
+        for module in &mut ordered {
+            module.instances.retain(|i| {
+                i.alias.is_some() || i.substitutions.is_empty() || !merged.contains(&i.module)
+            });
+            for def in &module.defs {
+                if !definitions.insert(&def.name) {
+                    return Err(format!("ambiguous definition {} in {}", def.name, module.name));
                 }
             }
         }
@@ -645,12 +659,11 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     let mut seen_consts: HashSet<String> =
         merged.constants.iter().map(|c| c.name.clone()).collect();
     let mut seen_vars: HashSet<String> = merged.variables.iter().cloned().collect();
-    let mut def_index: BTreeMap<String, usize> =
-        merged.defs.iter().enumerate().map(|(i, d)| (d.name.clone(), i)).collect();
+    let mut def_names: HashSet<_> = merged.defs.iter().map(|d| d.name.clone()).collect();
     // Snapshot the unshadowed variables in scope for each definition before later modules can
     // shadow a variable with an operator definition.
     let initial_vars: Vec<String> =
-        merged.variables.iter().filter(|v| !def_index.contains_key(*v)).cloned().collect();
+        merged.variables.iter().filter(|v| !def_names.contains(*v)).cloned().collect();
     let mut def_vars: Vec<Vec<String>> = vec![initial_vars; merged.defs.len()];
 
     for m in iter {
@@ -680,18 +693,14 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
         let cur_vars: Vec<String> = merged
             .variables
             .iter()
-            .filter(|v| !def_index.contains_key(*v) && !m_def_names.contains(v.as_str()))
+            .filter(|v| !def_names.contains(*v) && !m_def_names.contains(v.as_str()))
             .cloned()
             .collect();
+        // The loader has already checked uniqueness across ordinary imports.
         for d in m.defs {
-            if let Some(&idx) = def_index.get(&d.name) {
-                merged.defs[idx] = d;
-                def_vars[idx] = cur_vars.clone();
-            } else {
-                def_index.insert(d.name.clone(), merged.defs.len());
-                merged.defs.push(d);
-                def_vars.push(cur_vars.clone());
-            }
+            def_names.insert(d.name.clone());
+            merged.defs.push(d);
+            def_vars.push(cur_vars.clone());
         }
     }
     // Remove any imported VARIABLE (e.g. `Stuttering`'s `VARIABLE vars`) that is shadowed by an
@@ -699,7 +708,7 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     // Any fairness written in a module where a shadowed variable was still a variable must keep
     // that module's variable list so `emit` does not treat it as an ordinary outer fairness.
     let shadowed: HashSet<String> =
-        merged.variables.iter().filter(|v| def_index.contains_key(*v)).cloned().collect();
+        merged.variables.iter().filter(|v| def_names.contains(*v)).cloned().collect();
     if !shadowed.is_empty() {
         for (d, vars) in merged.defs.iter_mut().zip(&def_vars) {
             let shadowed_vars: Vec<String> =
@@ -1362,12 +1371,28 @@ fn expand_single_instance(
         }
     }
 
-    // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
-    // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
-    // or overridden by a same-named constant/var/type in parent.
+    // A nested expansion can introduce unqualified definitions that the
+    // outer graph has never seen. By now shared instances have already
+    // been coalesced, so a name collision cannot prove a shared binding.
     let mut to_emit = Vec::new();
     let mut internal_param_ops: HashMap<String, String> = HashMap::new();
     for d in &sub.defs {
+        if inst.alias.is_none()
+            && (parent_defs.contains(&d.name)
+                || parent_consts.contains(&d.name)
+                || parent_vars.contains(&d.name))
+        {
+            return Err(format!(
+                "ambiguous unaliased INSTANCE definition {} from {}. Use a named instance, A == INSTANCE {} WITH ...",
+                d.name, inst.module, inst.module
+            ));
+        }
+        if sub_map.contains_key(&d.name) {
+            return Err(format!(
+                "ambiguous substitution of definition {} in {}",
+                d.name, inst.module
+            ));
+        }
         if inst.alias.is_none()
             && let Some(orig) = sub_origins.get(&d.name)
         {
@@ -1379,38 +1404,11 @@ fn expand_single_instance(
             to_emit.push((d.name.clone(), d.clone()));
             continue;
         }
-        if let Some(rep) = sub_map.get(&d.name) {
-            if let Some(alias) = &inst.alias
-                && is_let_local
-            {
-                let key = format!("{alias}!{}", d.name);
-                match &rep.kind {
-                    ExprKind::Ident(n) => {
-                        alias_renames.insert(key, n.clone());
-                    }
-                    _ => {
-                        alias_expr_renames.insert(key, rep.clone());
-                    }
-                }
-            }
-            continue;
-        }
         let number_set =
             d.params.is_empty() && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet);
-        if number_set {
-            if d.is_local {
-                // Keep membership tests symbolic. A private infinite set
-                // cannot be materialized or replaced by a caller's finite set.
-                sub_map.insert(d.name.clone(), d.body.clone());
-                continue;
-            }
-            if inst.alias.is_none()
-                && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
-            {
-                continue;
-            }
-        }
-        if !d.is_local && (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
+        if number_set && d.is_local {
+            // Keep membership tests symbolic without exporting the private set.
+            sub_map.insert(d.name.clone(), d.body.clone());
             continue;
         }
         if let Some(alias) = &inst.alias {
@@ -1447,7 +1445,7 @@ fn expand_single_instance(
                 }
                 to_emit.push((prefixed, d.clone()));
             }
-        } else if is_let_local || !parent_defs.contains(&d.name) {
+        } else {
             register_expanded_name(
                 declared,
                 &d.name,
@@ -1818,7 +1816,7 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let (sub, sub_origins) = load_instance_module(&inst.module, loader, visited)?;
+        let (mut sub, sub_origins) = load_instance_module(&inst.module, loader, visited)?;
         // Coalesce a diamond only if every formal has an explicit literal
         // value. Prefer a public import when both paths exist.
         if inst.alias.is_none()
@@ -1838,6 +1836,27 @@ fn expand_aliased_instances_rec(
             })
         {
             continue;
+        }
+        // The two graphs can also EXTEND the same module. Reuse its own
+        // definitions only when WITH leaves all of its formals (including
+        // inherited ones) untouched. Names added by nested instances are
+        // not definitions of this common source.
+        if inst.alias.is_none() {
+            for source in &sub.extends {
+                if is_stdlib_module(source) || !merged.extends.contains(source) {
+                    continue;
+                }
+                let rebound = loader.graph(source)?.iter().any(|m| {
+                    inst.substitutions.iter().any(|(name, _)| {
+                        m.variables.contains(name) || m.constants.iter().any(|c| c.name == *name)
+                    })
+                });
+                if !rebound {
+                    let common = loader.get(source)?;
+                    sub.defs
+                        .retain(|d| !common.defs.iter().any(|original| original.name == d.name));
+                }
+            }
         }
         let expanded = expand_single_instance(
             inst,

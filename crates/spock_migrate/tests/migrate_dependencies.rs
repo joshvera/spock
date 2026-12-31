@@ -983,3 +983,105 @@ fn recheck_identity_substitution_requires_a_shared_declaration() {
         }
     }
 }
+
+fn nested_import(tag: &str, plain: bool, two_levels: bool, expected: i32) -> Modules {
+    let files = Modules::new(tag);
+    files.write("Sub", "---- MODULE Sub ----\nEXTENDS Naturals\nCONSTANT c\nVal == c + 1\n====");
+    files.write(
+        "Mid",
+        "---- MODULE Mid ----\nCONSTANT d\nLOCAL INSTANCE Sub WITH c <- d\nMidVal == Val\n====",
+    );
+    let import = if plain { "\nCONSTANT c\nINSTANCE Sub" } else { ", Sub" };
+    let (instance, op) = if two_levels {
+        files.write("Mid2", "---- MODULE Mid2 ----\nCONSTANT d2\nINSTANCE Mid WITH d <- d2\nMid2Val == MidVal\n====");
+        ("Mid2 WITH d2 <- 5", "Mid2Val")
+    } else {
+        ("Mid WITH d <- 5", "MidVal")
+    };
+    files.write("Wrapper", &format!(
+        "---- MODULE Wrapper ----\nEXTENDS Naturals{import}\nINSTANCE {instance}\n\
+        VARIABLE x\nInit == x = 0\nNext == x' = 0\nInv == (x = 0) => ({op} = {expected} /\\ Val = 11)\n===="
+    ));
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT c = 10\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    files
+}
+
+#[test]
+fn nested_with_cannot_hide_an_invariant_violation() {
+    // TLC 2.19 rc 12. MidVal is 6 and Val is 11.
+    nested_import("nested_pass", false, false, 11).rejects("Val");
+}
+
+#[test]
+fn nested_with_cannot_create_an_invariant_violation() {
+    // TLC 2.19 rc 0, one distinct state and two generated.
+    nested_import("nested_violation", false, false, 6).rejects("Val");
+}
+
+#[test]
+fn nested_with_cannot_capture_a_plain_instance() {
+    // TLC 2.19 rc 12. The ordinary INSTANCE supplies only the outer Val.
+    nested_import("nested_plain", true, false, 11).rejects("Val");
+}
+
+#[test]
+fn nested_with_checks_two_levels_of_helpers() {
+    // TLC 2.19 rc 12. Mid2Val is still 6.
+    nested_import("nested_two", false, true, 11).rejects("Val");
+}
+
+#[test]
+fn nested_extended_override_cannot_target_a_generated_name() {
+    // TLC 2.19 rc 151. A_Val does not occur in the specification.
+    let files = collection_model(
+        "extended_override",
+        ", Base",
+        "A == INSTANCE Sub\nOverrideOp == 2",
+        "A!Val = 2",
+        "CONSTANT A_Val <- [Base] OverrideOp",
+    );
+    files.write("Base", "---- MODULE Base ----\nX == 1\n====");
+    files.write("Sub", "---- MODULE Sub ----\nVal == 1\n====");
+    files.rejects("A_Val");
+}
+
+#[test]
+fn nested_with_reuses_a_shared_extension_with_unchanged_bindings() {
+    // TLC 2.19 rc 0, one distinct state and two generated.
+    let files = collection_model(
+        "common_extension",
+        ", Sub",
+        "INSTANCE Mid WITH d <- 5",
+        r"MidVal = 6 /\ Val = 11",
+        "",
+    );
+    files.write("Sub", "---- MODULE Sub ----\nVal == 11\n====");
+    files.write(
+        "Mid",
+        "---- MODULE Mid ----\nEXTENDS Naturals, Sub\nCONSTANT d\nMidVal == Val - d\n====",
+    );
+    check_revision_model(&files, true);
+}
+
+#[test]
+fn nested_with_rejects_a_rebound_inherited_operator() {
+    // TLC 2.19 rc 12. HVal(0) uses c = 5 and Val(0) uses c = 10.
+    let files = collection_model(
+        "rebound_extension",
+        ", Sub, H",
+        "",
+        r"HVal(x) = 10 /\ Val(x) = 10",
+        "CONSTANT c = 10",
+    );
+    files.write("Sub", "---- MODULE Sub ----\nEXTENDS Naturals\nCONSTANT c\nVal(t) == c + t\n====");
+    files.write("Mid", "---- MODULE Mid ----\nEXTENDS Sub\nMidVal(t) == Val(t)\n====");
+    files.write(
+        "H",
+        "---- MODULE H ----\nLOCAL INSTANCE Mid WITH c <- 5\nHVal(t) == MidVal(t)\n====",
+    );
+    files.rejects("Val");
+}
