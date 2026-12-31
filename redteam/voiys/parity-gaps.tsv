@@ -1,7 +1,5 @@
 status	graph	layout	pair
 failure-counts	reference-timeout	incomplete	cloud-native/envoy/envoy-pool-overflow-rej/EnvoyKafDeepPoolOverflow_guard_mutant
-clean-counts	undecided	incomplete	cloud-native/gateway-api/acteon-circuit-breaker/CircuitBreaker
-failure-counts	undecided	incomplete	cloud-native/gateway-api/acteon-circuit-breaker/CircuitBreakerMutant
 failure-counts	reference-timeout	incomplete	cloud-native/grpc/grpc-backoff-ready-rst/GrpcSettingsBackoff_guard_mutant
 failure-counts	reference-timeout	incomplete	cloud-native/grpc/grpc-keepalive-enhance/GrpcCalmPingWatchdog_guard_mutant
 failure-counts	reference-timeout	incomplete	cloud-native/nats/nats-pull-batch-credit/NatsDeepPullCredit_guard_mutant
@@ -109,8 +107,6 @@ import	import	import	distributed/lakehouse/jay-jamieson-objwal/ObjWAL_bug_no_epo
 import	import	import	distributed/lakehouse/opendata-buffer/Buffer
 import	import	import	distributed/lakehouse/opendata-buffer/BufferAsWAL
 import	import	import	distributed/lakehouse/opendata-buffer/Buffer_gc_bug
-clean-counts	topology-only	identical	distributed/lakehouse/oswald/Oswald
-failure-counts	topology-only	identical	distributed/lakehouse/oswald/Oswald_bug_no_validate
 import	import	import	distributed/lakehouse/s2c-consensus/S2C
 import	import	import	distributed/lakehouse/s2c-consensus/S2CFencing
 import	import	import	distributed/lakehouse/s2c-consensus/S2C_gc_bug
@@ -123,7 +119,6 @@ import	import	import	distributed/lakehouse/walgit/Walgit_bug_nocas
 import	import	import	distributed/storage-engines/craq-tail-version/CraqTailVersion
 import	import	import	distributed/storage-engines/craq-tail-version/TrustLastAck
 failure-counts	reference-timeout	incomplete	distributed/streaming/bookkeeper-ledger-chaining/LedgerChaining_bug_no_cas
-clean-counts	undecided	incomplete	distributed/streaming/bookkeeper-ledger-chaining/LedgerChaining_clean
 early-failure	labelled-isomorphism	identical	distributed/streaming/dag-retry-preemption/StaleRetry
 failure-counts	reference-timeout	incomplete	distributed/streaming/k392-follower-stale-redir/KafkaKip2StaleRedir_guard_mutant
 failure-counts	reference-timeout	incomplete	distributed/streaming/k932-share-release-redel/KafkaKip2ReleaseRedel_guard_mutant
@@ -173,8 +168,6 @@ failure-counts	reference-timeout	incomplete	ietf/security/diam-dpr-dpa-graceful/
 failure-counts	reference-timeout	incomplete	ietf/security/eap-dup-req-retransmit/OpsDeepEapDupReplay_guard_mutant
 failure-counts	reference-timeout	incomplete	ietf/security/jwt-jti-single-use/Rfc7519JtiReservation_guard_mutant
 failure-counts	reference-timeout	incomplete	ietf/security/krb5-ap-cache-once/Rfc4120ApCacheOnce_guard_mutant
-clean-counts	topology-only	identical	ietf/security/needham-schroeder-lowe/NeedhamSchroederLowe
-failure-target	topology-only	identical	ietf/security/needham-schroeder-lowe/NeedhamSchroederOrig
 failure-counts	reference-timeout	incomplete	ietf/security/oauth-par-uri-once-ttl/Rfc9126ReferenceWindow_guard_mutant
 failure-counts	reference-timeout	incomplete	ietf/security/ssh-chan-window-adjust/Rfc4254WindowCredit_guard_mutant
 failure-counts	reference-timeout	incomplete	ietf/security/ssh-seqnum-epoch-wrap/Rfc4253SeqnumRekeyFence_guard_mutant
@@ -233,9 +226,7 @@ import	import	import	language/ecosystem/warpspec-snapshot-fold/SnapshotFold
 different-counts	different-graph	identical	language/fuzz-repros/kripke-sym-liveness-0c36ea1f/FuzzKripke_20270561
 clean-counts	reference-timeout	incomplete	language/scale/scale-symmetric-cache-dir/CleanSym
 target-review	labelled-isomorphism	identical	language/semantics/aging-runqueue-inversion/AgingRunQueue_lowcap
-clean-counts	reference-no-graph	identical	language/semantics/bag-wire-transfer/BagWireTransfer
-failure-counts	reference-no-graph	incomplete	language/semantics/bag-wire-transfer/BagWireTransfer_Evict
-failure-counts	reference-no-graph	identical	language/semantics/bag-wire-transfer/BagWireTransfer_SetUnion
+failure-counts	reference-timeout	incomplete	language/semantics/bag-wire-transfer/BagWireTransfer_Evict
 failure-counts	reference-timeout	incomplete	language/semantics/branching-quota-init/init_overdrawn
 import	import	import	language/semantics/cached-wal-kv-refinement/CachedWalKv
 import	import	import	language/semantics/cached-wal-kv-refinement/CachedWalKv_dirty_drop
@@ -251,10 +242,9 @@ failure-counts	reference-timeout	identical	language/semantics/fenced-lease-view/
 target-review	labelled-isomorphism	identical	language/semantics/flapping-link-goback-window/FlapLinkWindow_blindfair
 target-review	labelled-isomorphism	identical	language/semantics/flapping-link-goback-window/FlapLinkWindow_giveup
 target-review	labelled-isomorphism	identical	language/semantics/ghost-leader-ring-stabilization/GhostLeaderRing_nohopbound
-failure-target	topology-only	identical	language/semantics/hier-lock-override/BugLaxMatrixNoSym
 failure-target	different-graph	identical	language/semantics/hier-lock-override/BugLaxMatrixSym
 different-counts	different-graph	identical	language/semantics/hier-lock-override/CleanDefaultEscalation
-different-counts	topology-only	identical	language/semantics/hier-lock-override/CleanNoSym
+different-counts	labelled-isomorphism	identical	language/semantics/hier-lock-override/CleanNoSym
 different-counts	different-graph	identical	language/semantics/hier-lock-override/CleanSym
 early-failure	labelled-isomorphism	identical	language/semantics/lease-pipeline-progress-chain/LeasePipeline_holdwait
 target-review	labelled-isomorphism	identical	language/semantics/lease-pipeline-progress-chain/LeasePipeline_livelock
