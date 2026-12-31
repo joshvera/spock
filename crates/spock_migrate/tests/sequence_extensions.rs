@@ -10,6 +10,8 @@ Init == v = <<2,1,2>>
 Next == UNCHANGED v
 Good == /\ SelectInSeq(v,LAMBDA x: x=2) = 1
         /\ SelectInSeq(v,LAMBDA x: x=7) = 0
+        /\ SelectLastInSeq(v,LAMBDA x: x=2) = 3
+        /\ SelectLastInSeq(v,LAMBDA x: x=7) = 0
         /\ InsertAt(v, 2, 4) = <<2,4,1,2>>
         /\ InsertAt(v, 4, 8) = Snoc(8,v)
         /\ InsertAt(v, 1, 8) = Cons(8,v)

@@ -12603,7 +12603,7 @@ impl<'a> Emitter<'a> {
                         "{{let {x} = {a}; let {y} = {b}; {x}.len() <= {y}.len() && {y}.slice({y}.len() - {x}.len(), {y}.len()) == {x} }}"
                     );
                 }
-                "SelectSeq" | "SelectInSeq" if builtin && args.len() == 2 => {
+                "SelectSeq" | "SelectInSeq" | "SelectLastInSeq" if builtin && args.len() == 2 => {
                     let elem_ty = self.sequence_element(&args[0], scope).unwrap_or(Ty::Int);
                     let seq = Ty::Seq(Box::new(elem_ty.clone()));
                     let s = self.emit_expr(&args[0], scope, Some(&seq));
@@ -12628,18 +12628,18 @@ impl<'a> Emitter<'a> {
                         }
                         _ => self.emit_expr(&args[1], scope, None),
                     };
-                    if fname == "SelectInSeq" {
+                    if fname != "SelectSeq" {
                         // SequencesExt collects every matching one-based index
-                        // before returning the minimum, or zero for no match.
-                        let mut helper =
-                            format!("_first_matching_index_{}", self.extra_helpers.len());
+                        // before returning its extremum, or zero for no match.
+                        let cmp = if fname == "SelectLastInSeq" { ">=" } else { "<=" };
+                        let mut helper = format!("_matching_index_{}", self.extra_helpers.len());
                         while self.op_names.values().any(|name| name == &helper) {
                             helper.push('_');
                         }
                         let code = format!(
                             "fn {helper}(xs: Seq<{elem_r}>, pred: fn({elem_r}) -> Bool) -> Int {{\n\
                             let matches = {{i for i in 1..=xs.len() if pred(xs[i - 1])}};\n\
-                            if matches.is_empty() {{0}} else {{choose i in matches {{all j in matches {{i <= j}} }} }}\n}}"
+                            if matches.is_empty() {{0}} else {{choose i in matches {{all j in matches {{i {cmp} j}} }} }}\n}}"
                         );
                         self.extra_helpers.push((helper.clone(), code));
                         return format!("{helper}({s}, {pred})");
@@ -14385,7 +14385,9 @@ impl<'a> Emitter<'a> {
                         "IsSuffix" | "Contains" if builtin && args.len() == 2 => {
                             return Some(Ty::Bool);
                         }
-                        "SelectInSeq" if builtin && args.len() == 2 => return Some(Ty::Int),
+                        "SelectInSeq" | "SelectLastInSeq" if builtin && args.len() == 2 => {
+                            return Some(Ty::Int);
+                        }
                         "Cons" | "Snoc" if builtin && args.len() == 2 => {
                             return self
                                 .guess_expr_ty(&args[0], scope)
@@ -16150,7 +16152,7 @@ fn needs_sequence(e: &Expr, name: &str, env: &TypeEnv) -> bool {
         |x: &Expr| local(x) || matches!(&x.kind, ExprKind::Except { base, .. } if local(base));
     let mut found = match &e.kind {
         ExprKind::Infix(InfixOp::Concat, a, b) => local(a) || local(b),
-        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len" | "Last" | "Front" | "Reverse" | "InsertAt" | "Contains" | "SelectInSeq")) => {
+        ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if matches!(n.as_str(), "SelectSeq" | "Tail" | "Head" | "Append" | "SubSeq" | "Len" | "Last" | "Front" | "Reverse" | "InsertAt" | "Contains" | "SelectInSeq" | "SelectLastInSeq")) => {
             args.first().is_some_and(local)
         }
         ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, a, b) => {

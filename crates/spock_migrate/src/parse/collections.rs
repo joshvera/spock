@@ -21,6 +21,7 @@ pub(crate) fn collection_owner(name: &str) -> Option<&'static str> {
         | "Reverse"
         | "Contains"
         | "SelectInSeq"
+        | "SelectLastInSeq"
         | "IsSuffix"
         | "ToSet"
         | "IsPrefix"

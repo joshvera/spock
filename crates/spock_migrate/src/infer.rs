@@ -4609,8 +4609,10 @@ fn infer_expr(
                         solver.unify(&arg_tys[2], &Ty::Int);
                         return solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                     }
-                    "SelectSeq" | "SelectInSeq" if builtin && arg_tys.len() == 2 => {
-                        let return_index = fname == "SelectInSeq";
+                    "SelectSeq" | "SelectInSeq" | "SelectLastInSeq"
+                        if builtin && arg_tys.len() == 2 =>
+                    {
+                        let return_index = fname != "SelectSeq";
                         let e = solver.fresh();
                         let seq_ty = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
                         let elem = match solver.resolve(&seq_ty) {
