@@ -2967,6 +2967,42 @@ fn type_from_set_expr(
             let rt_raw = type_from_set_expr(rhs, hint_name, defs, env, solver);
             let lt = solver.resolve(&lt_raw);
             let rt = solver.resolve(&rt_raw);
+            // Inflight \cup {Idle} can use a record with a numeric sentinel
+            // outside the range of Inflight. Widen storage only where the
+            // singleton demonstrates the range is too small. Both original
+            // domains are still checked at every membership site.
+            for (record, singleton) in [(&lt, rhs), (&rt, lhs)] {
+                let Ty::Struct(sn) = record else { continue };
+                let ExprKind::SetLit(items) = &singleton.kind else { continue };
+                let [item] = items.as_slice() else { continue };
+                let item = match &item.kind {
+                    ExprKind::Ident(n)
+                        if !env.cfg_overrides.contains_key(n)
+                            && let Some(def) = defs.get(n)
+                            && def.params.is_empty() =>
+                    {
+                        &def.body
+                    }
+                    _ => item,
+                };
+                let ExprKind::RecordLit(values) = &item.kind else { continue };
+                let Some(sd) = env.structs.get_mut(sn) else { continue };
+                if sd.fields.len() != values.len()
+                    || !sd.fields.iter().all(|(k, _)| values.iter().any(|(f, _)| k == f))
+                {
+                    continue;
+                }
+                for (k, t) in &mut sd.fields {
+                    if let Ty::Range { lo, hi, inclusive } = t
+                        && let Some((_, Expr { kind: ExprKind::Int(n), .. })) =
+                            values.iter().find(|(f, _)| f == k)
+                        && (lo.parse::<i64>().is_ok_and(|a| *n < a)
+                            || hi.parse::<i64>().is_ok_and(|b| *n > b || (!*inclusive && *n == b)))
+                    {
+                        *t = Ty::Int;
+                    }
+                }
+            }
             // Peel `Ty::Alias` (e.g. `Seats = 0..COUNT`) before widening unions so
             // `Seats \cup {X}` never collapses to the narrow `Seats` range!
             let peel_alias = |t: &Ty| -> Ty {

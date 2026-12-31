@@ -4628,7 +4628,7 @@ impl<'a> Emitter<'a> {
                     def.name
                 ));
             }
-            if needs_sequence(context, &def.name) {
+            if needs_sequence(context, &def.name, self.env) {
                 hint = self.sequence_type(&def.body, scope);
             }
         }
@@ -15161,7 +15161,7 @@ fn contains_division(e: &Expr) -> bool {
     found
 }
 
-fn needs_sequence(e: &Expr, name: &str) -> bool {
+fn needs_sequence(e: &Expr, name: &str, env: &TypeEnv) -> bool {
     let local = |x: &Expr| matches!(&x.kind, ExprKind::Ident(n) if n == name);
     let target =
         |x: &Expr| local(x) || matches!(&x.kind, ExprKind::Except { base, .. } if local(base));
@@ -15174,9 +15174,18 @@ fn needs_sequence(e: &Expr, name: &str) -> bool {
             (target(a) && matches!(b.kind, ExprKind::TupleLit(_)))
                 || (target(b) && matches!(a.kind, ExprKind::TupleLit(_)))
         }
+        ExprKind::RecordLit(fields) => env.match_struct(fields).is_some_and(|record| {
+            fields.iter().any(|(key, value)| {
+                local(value)
+                    && record
+                        .fields
+                        .iter()
+                        .any(|(name, ty)| name == key && matches!(ty, Ty::Seq(_)))
+            })
+        }),
         _ => false,
     };
-    visit_expr_children(e, &mut |c| found |= needs_sequence(c, name));
+    visit_expr_children(e, &mut |c| found |= needs_sequence(c, name, env));
     found
 }
 
