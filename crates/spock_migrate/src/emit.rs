@@ -17917,6 +17917,7 @@ impl<'a> Emitter<'a> {
                 ExprKind::Infix(InfixOp::Or, a, b) => binds(a, v) && binds(b, v),
                 ExprKind::If { then_br, else_br, .. } => binds(then_br, v) && binds(else_br, v),
                 ExprKind::Quant { kind: QuantKind::Exists, body, .. } => binds(body, v),
+                ExprKind::Let { defs, body } if !defs.iter().any(|d| d.name == v) => binds(body, v),
                 _ => false,
             }
         }
