@@ -390,8 +390,18 @@ class Schema:
                     and len(re.findall(token, self.config)) == set_uses[atom]):
                 continue
             self.require_identity(atom)
-        if len(constants) < 2 or members != declared:
+        if members != declared:
             raise Unsupported
+        if len(constants) < 2:
+            # A single scalar self-binding is also a complete carrier.
+            if (not re.fullmatch(r"ModelVal[0-9]+", name)
+                    or len(constants) != 1 or constants[0][1] != name
+                    or len(declared) != 1):
+                raise Unsupported
+            atom = next(iter(declared))
+            if sources[constants[0][0]].groups() != (atom, atom):
+                raise Unsupported
+            self.require_identity(atom)
         return declared
 
     def require_identity(self, atom):

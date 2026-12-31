@@ -180,6 +180,27 @@ class EnumWitnessTests(unittest.TestCase):
 
 
 class ModelValueTests(unittest.TestCase):
+    def test_single_scalar_carrier_requires_exact_self_binding(self):
+        code = "type ModelVal1;\nconst C: ModelVal1;\n\n" + SOURCE.replace(
+            "phase: String", "phase: ModelVal1"
+        ).replace("model probe { ", "model probe {\n    type ModelVal1 = {c};\n    const C = c;\n    ")
+        code = code.replace("; }", ";\n}")
+        cfg = CONFIG + "CONSTANT c = c\n"
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["phase"] = "c"
+        ref = TRACE.replace('"idle"', "c").replace('"busy"', "c").replace('"done"', "c")
+
+        def verdict(program=code, config=cfg, log=ref):
+            return classify(12, log, 12, failure(trace=frames), code=program,
+                            config=config)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        self.assertNotEqual(verdict(config=CONFIG), "witness-match")
+        self.assertNotEqual(verdict(config=cfg.replace("c = c", "c = x")), "witness-match")
+        self.assertNotEqual(verdict(code.replace("{c}", "{c, d}")), "witness-match")
+        self.assertNotEqual(verdict(log=ref.replace("= c", '= "c"')), "witness-match")
+
     def test_tagged_sets_keep_source_labels_and_payload_domains(self):
         source = r"""---- MODULE Events ----
 Messages ==
