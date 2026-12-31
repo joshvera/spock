@@ -14418,8 +14418,17 @@ impl<'a> Emitter<'a> {
         }
         // If `base_ty` is still unknown and updates touch record fields, infer the struct from
         // the updated field names (or `base`'s RecordLit fields)!
-        let option_rewrap =
-            matches!(expected, Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Struct(_)));
+        // An optional record retains its concrete field types through
+        // EXCEPT. A LET binding may have no expected type at this point.
+        let optional_source = self.guess_expr_ty(base, scope).and_then(|ty| match ty {
+            Ty::Option(inner) if matches!(*inner, Ty::Struct(_)) => Some(*inner),
+            _ => None,
+        });
+        let option_rewrap = optional_source.is_some()
+            || matches!(expected, Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Struct(_)));
+        if let Some(record) = &optional_source {
+            base_ty = Some(record.clone());
+        }
         if !matches!(base_ty, Some(Ty::Struct(_) | Ty::TaggedEnum(_) | Ty::Sum(_))) {
             let upd_fields: Vec<&str> = updates
                 .iter()
@@ -14442,7 +14451,11 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        let base_str = if let Some((ref fq, ref st_name, _)) = sum_rewrap {
+        let base_str = if let Some(record) = optional_source {
+            let raw = self.emit_expr(base, scope, None);
+            let absent = missing_field_value(&record);
+            format!("(match {raw} {{ Some(_record) => _record, None => {absent} }})")
+        } else if let Some((ref fq, ref st_name, _)) = sum_rewrap {
             let raw_b = self.emit_expr(base, scope, None);
             format!(
                 "(match {raw_b} {{ {fq} {{ val }} => val, _ => {} }})",
@@ -14522,6 +14535,7 @@ impl<'a> Emitter<'a> {
                 }
                 let mut inner_scope = scope.clone();
                 inner_scope.at_expr = Some(format!("{base_str}.{sp_f}"));
+                inner_scope.at_ty = fty.clone();
                 let val = self.emit_expr(&upd.value, &inner_scope, fty.as_ref());
                 field_assigns.push(format!("{sp_f}: {val}"));
             }

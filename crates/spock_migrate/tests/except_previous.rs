@@ -31,3 +31,34 @@ Inv == Len(q[1]) > 0
         }
     }
 }
+
+#[test]
+fn optional_record_updates_bind_each_previous_field_and_demand_the_record() {
+    let src = r"---- MODULE Pending ----
+EXTENDS Naturals
+CONSTANT NIL
+VARIABLES m, x
+Init == /\ m = [i \in 1..1 |-> NIL] /\ x = [a |-> 0, b |-> 0]
+Load == /\ m[1] = NIL /\ m' = [m EXCEPT ![1] = x] /\ UNCHANGED x
+Update == LET n == [m[1] EXCEPT !.a = @ + 1, !.b = @ + 2]
+          IN /\ x' = n /\ m' = [m EXCEPT ![1] = n]
+Next == Load \/ (m[1] # NIL /\ Update)
+First == x.a = 0
+====";
+    for optimize in [true, false] {
+        for next in ["Next", "Update"] {
+            let cfg = format!("CONSTANT NIL = NIL\nINIT Init\nNEXT {next}\nINVARIANT First\n");
+            let out =
+                migrate_str(src, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("pending.spock", &out.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            match (next, report.outcome) {
+                ("Next", Outcome::InvariantViolated { trace, .. }) => assert_eq!(trace.len(), 3),
+                ("Update", Outcome::Error { .. }) => {}
+                (_, other) => panic!("{other:?}\n{}", out.code),
+            }
+        }
+    }
+}
