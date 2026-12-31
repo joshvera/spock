@@ -4935,12 +4935,12 @@ fn infer_expr(
                         return Ty::Str;
                     }
                     "Print" if arg_tys.len() == 2 => return arg_tys[1].clone(),
-                    "Half" if arg_tys.len() == 1 => {
+                    "Half" if builtin && arg_tys.len() == 1 => {
                         let dr = Ty::Tuple(vec![Ty::Int, Ty::Int]);
                         solver.unify(&arg_tys[0], &dr);
                         return dr;
                     }
-                    "Add" if arg_tys.len() == 2 => {
+                    "Add" if builtin && arg_tys.len() == 2 => {
                         let dr = Ty::Tuple(vec![Ty::Int, Ty::Int]);
                         solver.unify(&arg_tys[0], &dr);
                         solver.unify(&arg_tys[1], &dr);
