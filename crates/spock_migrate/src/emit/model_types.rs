@@ -1,7 +1,7 @@
 //! TLC's model-value type is a property of the configured atom (A_1),
 //! independent of the constant that names it or the variable holding it.
 
-use super::{Emitter, Expr, ExprKind, HashSet, InfixOp, Scope, Ty, fresh_local_name};
+use super::{Emitter, Expr, ExprKind, HashSet, InfixOp, PrefixOp, Scope, Ty, fresh_local_name};
 use crate::cfg::{AssignKind, CfgVal};
 use std::collections::{BTreeMap, HashMap};
 
@@ -87,6 +87,65 @@ fn tag(value: &str, groups: &Tags) -> String {
     code + "{ 0 }"
 }
 
+impl ModelTypes {
+    // Return a custom comparison only where the native one can miss a type
+    // error. Tuple equality demands fields left to right, stopping at the first
+    // mismatch. Constructing a tuple still evaluates every field.
+    fn checked_equality(
+        &self,
+        left: &str,
+        lhs: &Ty,
+        right: &str,
+        rhs: &Ty,
+        scope: &Scope,
+    ) -> Option<String> {
+        if let (Ty::Tuple(fields), Ty::Tuple(other)) = (lhs, rhs) {
+            if fields != other || fields.len() < 2 {
+                return None;
+            }
+            let mut checked = false;
+            let mut tests = vec![];
+            for (i, ty) in fields.iter().enumerate() {
+                let a = format!("{left}.{i}");
+                let b = format!("{right}.{i}");
+                if let Some(test) = self.checked_equality(&a, ty, &b, ty, scope) {
+                    tests.push(test);
+                    checked = true;
+                } else {
+                    tests.push(format!("{a} == {b}"));
+                }
+            }
+            return checked.then(|| format!("({})", tests.join(" && ")));
+        }
+        let (Ty::Atom(a), Ty::Atom(b)) = (lhs, rhs) else { return None };
+        let (left_tags, right_tags) = (self.0.get(a)?, self.0.get(b)?);
+        if !left_tags.keys().any(|&x| x != '\0' && right_tags.keys().any(|&y| y != '\0' && x != y))
+        {
+            return None;
+        }
+        let l = fresh_local_name("_lhs_tag", scope);
+        let r = fresh_local_name("_rhs_tag", scope);
+        let same = if a == b { format!("{left} == {right}") } else { "false".into() };
+        Some(format!(
+            "{{ let {l} = {}; let {r} = {}; \
+             if {l} == 0 || {r} == 0 || {l} == {r} \
+             {{ {same} }} else {{ choose _incompatible_model_values in {{true}} {{ false }} }} }}",
+            tag(left, left_tags),
+            tag(right, right_tags)
+        ))
+    }
+}
+
+fn singleton(expr: &Expr) -> Option<&Expr> {
+    if let ExprKind::SetLit(items) = &expr.kind
+        && let [one] = items.as_slice()
+    {
+        Some(one)
+    } else {
+        None
+    }
+}
+
 impl Emitter<'_> {
     pub(super) fn model_comparison(
         &mut self,
@@ -130,58 +189,54 @@ impl Emitter<'_> {
         if self.model_types.0.is_empty() {
             return None;
         }
+        // A singleton subset test makes exactly one membership probe. Keep
+        // the order of the right-hand literal until that probe has completed.
+        let (lhs, rhs) = match (op, &rhs.kind) {
+            (InfixOp::In | InfixOp::NotIn, ExprKind::Prefix(PrefixOp::Powerset, domain)) => {
+                (singleton(lhs)?, domain.as_ref())
+            }
+            (InfixOp::SubsetEq, _) => (singleton(lhs)?, rhs),
+            _ => (lhs, rhs),
+        };
         let operands = match (op, &rhs.kind) {
             (InfixOp::Eq | InfixOp::Neq, _) => std::slice::from_ref(rhs),
-            // A literal set is constructed eagerly. Before normalization,
-            // membership compares in source order up to the first hit.
-            (InfixOp::In | InfixOp::NotIn, ExprKind::SetLit(items)) if !items.is_empty() => items,
+            (InfixOp::In | InfixOp::NotIn | InfixOp::SubsetEq, ExprKind::SetLit(items)) => items,
             _ => return None,
         };
         let ty = self.guess_expr_ty(lhs, scope)?;
-        let Ty::Atom(ref carrier) = ty else { return None };
-        if !self.model_types.0.contains_key(carrier) {
-            return None;
-        }
-        let types = operands
-            .iter()
-            .map(|e| match self.guess_expr_ty(e, scope) {
-                Some(Ty::Atom(name)) if self.model_types.0.contains_key(&name) => Some(name),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let left_tags = &self.model_types.0[carrier];
-        if !types.iter().any(|name| {
-            left_tags.keys().any(|&a| {
-                a != '\0' && self.model_types.0[name].keys().any(|&b| b != '\0' && a != b)
-            })
-        }) {
+        if !matches!(ty, Ty::Atom(_) | Ty::Tuple(_)) {
             return None;
         }
         let left = fresh_local_name("_model_lhs", scope);
-        let left_tag = fresh_local_name("_lhs_tag", scope);
-        let right_tag = fresh_local_name("_rhs_tag", scope);
-        let mut body = format!("{{ let {left} = {}; ", self.emit_expr(lhs, scope, Some(&ty)));
-        let mut names = vec![];
+        let mut checked = false;
+        let mut bindings = vec![];
+        let mut tests = vec![];
         for (i, e) in operands.iter().enumerate() {
+            let other = self.guess_expr_ty(e, scope)?;
             let name = fresh_local_name(&format!("_model_rhs_{i}"), scope);
-            body.push_str(&format!(
-                "let {name} = {}; ",
-                self.emit_expr(e, scope, Some(&Ty::Atom(types[i].clone())))
-            ));
-            names.push(name);
+            if let Some(test) = self.model_types.checked_equality(&left, &ty, &name, &other, scope)
+            {
+                tests.push(test);
+                checked = true;
+            } else if ty == other {
+                tests.push(format!("{left} == {name}"));
+            } else if let (Ty::Atom(a), Ty::Atom(b)) = (&ty, &other)
+                && self.model_types.0.contains_key(a)
+                && self.model_types.0.contains_key(b)
+            {
+                tests.push("false".into());
+            } else {
+                return None;
+            }
+            bindings.push((name, other));
         }
-        let groups = &self.model_types.0[carrier];
-        body.push_str(&format!("let {left_tag} = {}; ", tag(&left, groups)));
-        let mut tests = Vec::new();
-        for (right, other) in names.iter().zip(types) {
-            let kind = tag(right, &self.model_types.0[&other]);
-            let same =
-                if carrier == &other { format!("{left} == {right}") } else { "false".into() };
-            tests.push(format!(
-                "{{ let {right_tag} = {kind}; \
-                 if {left_tag} == 0 || {right_tag} == 0 || {left_tag} == {right_tag} \
-                 {{ {same} }} else {{ choose _incompatible_model_values in {{true}} {{ false }} }} }}"
-            ));
+        if !checked {
+            return None;
+        }
+        // Bind all members before the first comparison, even if it will hit.
+        let mut body = format!("{{ let {left} = {}; ", self.emit_expr(lhs, scope, Some(&ty)));
+        for (e, (name, other)) in operands.iter().zip(bindings) {
+            body.push_str(&format!("let {name} = {}; ", self.emit_expr(e, scope, Some(&other))));
         }
         let tests = tests.join(" || ");
         let negate = if matches!(op, InfixOp::Neq | InfixOp::NotIn) { "!" } else { "" };

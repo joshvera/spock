@@ -147,3 +147,24 @@ Partial == Plain # {1 \div x}
         }
     }
 }
+
+#[test]
+fn typed_tuple_membership_tests_fields_and_candidates_in_order() {
+    for (predicate, error) in [
+        // The successful disjunct after the test cannot hide a demanded error.
+        (r"{<<1,x>>} \in SUBSET {<<1,k>>, <<1,First>>} \/ TRUE", true),
+        (r"{<<1,x>>} \notin SUBSET {<<1,First>>, <<1,x>>}", true),
+        (r"{<<1,x>>} \subseteq {<<1,First>>, <<1,x>>}", true),
+        (r"<<1,x>> \in {<<1,First>>, <<1,x>>}", true),
+        (r"<<1,x>> = <<1,First>> \/ TRUE", true),
+        // Mismatched tuple prefixes and earlier hits skip the bad comparison.
+        (r"<<1,x>> # <<0,First>>", false),
+        (r"{<<1,x>>} \notin SUBSET {<<0,First>>, <<1,k>>}", false),
+        (r"{<<1,x>>} \in SUBSET {<<1,x>>, <<1,First>>}", false),
+        (r"TRUE \/ {<<1,x>>} \in SUBSET {<<1,First>>}", false),
+        // Construct all literal members before probing any of them.
+        (r"{<<1,x>>} \in SUBSET {<<1,x>>, <<1 \div (n-7),First>>}", true),
+    ] {
+        run("Other", "x", predicate, error);
+    }
+}
