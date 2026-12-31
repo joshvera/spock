@@ -35,6 +35,7 @@ impl Emitter<'_> {
             &subst_expr(action, &scope.successor_aliases)
         };
         inner.in_step_prop = false;
+        inner.in_init = false;
         let mut search = Search { emitter: self, remaining: 4096 };
         match search.visit(vec![action], &inner, 0) {
             Ok(test) => format!("({test})"),

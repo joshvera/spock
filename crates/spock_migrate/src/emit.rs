@@ -112,6 +112,7 @@ struct Emitter<'a> {
 #[derive(Clone)]
 struct Scope {
     in_state_method: bool,
+    in_init: bool,
     print_depth: usize,
     in_step_prop: bool,
     /// Local variable renames: TLA+ name -> Spock name.
@@ -189,6 +190,7 @@ impl Scope {
     fn new(in_state_method: bool) -> Self {
         Self {
             in_state_method,
+            in_init: false,
             print_depth: 0,
             in_step_prop: false,
             locals: HashMap::new(),
@@ -4016,7 +4018,8 @@ impl<'a> Emitter<'a> {
 
     fn emit_init_action(&mut self, def: &OpDef, out: &mut String) {
         out.push_str("    action init() -> State {\n");
-        let scope = Scope::new(false);
+        let mut scope = Scope::new(false);
+        scope.in_init = true;
         let body_str = self.emit_init_owned(&def.body, &scope);
         for line in body_str.lines() {
             out.push_str("        ");
@@ -4392,7 +4395,8 @@ impl<'a> Emitter<'a> {
             body_lines.push(format!("State {{ {} }}", fields.join(", ")));
         } else {
             body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
-            let post_scope = Scope::new(true);
+            let mut post_scope = Scope::new(true);
+            post_scope.in_init = true;
             for (g, as_action) in post_state_guards {
                 let guard = self.emit_init_guard(g, &post_scope, as_action);
                 body_lines.push(guard.replace("self.", "init_state."));
@@ -7297,6 +7301,18 @@ impl<'a> Emitter<'a> {
                 PrefixOp::Unchanged => {
                     if matches!(&rhs.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
                         "true".into()
+                    } else if scope.in_init {
+                        // Init has no successor. Evaluate the view with missing
+                        // future fields only when reached. A constant view or
+                        // a short-circuited read can still succeed.
+                        let mut future = scope.clone();
+                        future.in_state_method = false;
+                        for (name, ty) in &self.env.vars {
+                            future.locals.insert(name.clone(), missing_field_value(ty));
+                        }
+                        let current = self.emit_expr(rhs, scope, None);
+                        let next = self.emit_expr(rhs, &future, None);
+                        format!("(({current}) == ({next}))")
                     } else if scope.in_step_prop {
                         let s = self.emit_expr(rhs, scope, None);
                         let next_s = if !scope.temporal_vars.is_empty() {
