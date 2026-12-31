@@ -3133,6 +3133,19 @@ impl<'a> Emitter<'a> {
 
     fn emit_temporal_expr_in(&mut self, expr: &Expr, tscope: &Scope) -> String {
         match &expr.kind {
+            // A value LET can wrap a temporal body under negation or a
+            // temporal operator. Expand it before deciding what belongs in
+            // the per-state predicate, preserving lexical capture and demand.
+            ExprKind::Let { defs, body }
+                if defs.iter().all(|d| d.params.is_empty()) && expr_has_temporal(body) =>
+            {
+                let mut bindings = HashMap::new();
+                for def in defs {
+                    let value = subst_expr(&def.body, &bindings);
+                    bindings.insert(def.name.clone(), value);
+                }
+                self.emit_temporal_expr_in(&subst_expr(body, &bindings), tscope)
+            }
             ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
                 // There is no pending obligation if the trigger is impossible.
                 if self.temporal_constant(a, tscope) == Some(false) {
@@ -15568,6 +15581,16 @@ impl<'a> Emitter<'a> {
     fn emit_guard_assumption(&mut self, f: FairnessSpec) -> String {
         let mut scope = Scope::new(false);
         let bs = self.emit_fairness_binders(&f.binders, &mut scope);
+        // A FALSE action has no enabled, nonstuttering step for any
+        // subscript. It therefore imposes no weak or strong fairness duty.
+        if matches!(f.action.kind, ExprKind::Bool(false)) {
+            let clause = "always(fn(st: State) { true })";
+            return if f.binders.is_empty() {
+                clause.into()
+            } else {
+                format!("all {bs} {{ {clause} }}")
+            };
+        }
         let view = self.view_expr(&f.vars, &scope);
         // For a free successor a projected variable can change. A
         // computed view can mention a variable and still be constant.
@@ -15838,6 +15861,9 @@ fn expr_has_temporal(expr: &Expr) -> bool {
         | ExprKind::TemporalQuant { .. }
         | ExprKind::Stutter { .. }
         | ExprKind::Fairness { .. } => true,
+        ExprKind::Let { defs, body } if defs.iter().all(|d| d.params.is_empty()) => {
+            expr_has_temporal(body)
+        }
         ExprKind::Prefix(_, e) => expr_has_temporal(e),
         ExprKind::Infix(_, a, b) => expr_has_temporal(a) || expr_has_temporal(b),
         ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => xs.iter().any(expr_has_temporal),

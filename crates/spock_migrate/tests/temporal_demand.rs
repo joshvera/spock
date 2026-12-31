@@ -169,3 +169,37 @@ fn constant_liveness_arms_and_state_dependent_arms_have_different_demand() {
         }
     }
 }
+
+#[test]
+fn local_values_inside_a_temporal_formula_are_substituted_lexically() {
+    for opt in [true, false] {
+        assert_eq!(outcome(r"~(LET n == 3 IN <>(x = n))", opt), Outcome::Ok);
+        assert!(matches!(
+            outcome(r"~(LET n == 1 m == n + 1 IN <>(x = m))", opt),
+            Outcome::TemporalViolated { .. }
+        ));
+    }
+}
+
+#[test]
+fn false_action_fairness_never_rules_out_a_behavior() {
+    for kind in ["WF", "SF"] {
+        let src = format!(
+            r"---- MODULE FalseAction ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = 1
+Spec == Init /\ [][Next]_x /\ {kind}_(x + 2)(FALSE)
+Bad == <>(x = 2)
+===="
+        );
+        let out =
+            migrate_str(&src, Some("SPECIFICATION Spec PROPERTY Bad"), &MigrateOptions::default())
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let p = spock_types::load("fair.spock", &out.code, None).unwrap();
+        assert!(matches!(check(&p, &Options::exact()).outcome, Outcome::TemporalViolated { .. }));
+    }
+}
