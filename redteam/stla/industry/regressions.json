@@ -7478,28 +7478,12 @@
       "status": "witness-match",
       "reference": 12
     },
-    "31433970a24bc4a8c770": {
-      "project": "github/gh-aw",
-      "module": "specs/ledger/LedgerProtocol.tla",
-      "config": "specs/ledger/set.cfg",
-      "status": "clean-match",
-      "reference": 0,
-      "extended": true
-    },
     "471f8b010bd2ad8f4e5d": {
       "project": "seaweedfs/seaweedfs",
       "module": "seaweed-block/docs/spec/ControlPlane.tla",
       "config": "seaweed-block/docs/spec/cfg/S5_code.cfg",
       "status": "witness-match",
       "reference": 11
-    },
-    "61c430e8d7715d52f451": {
-      "project": "github/gh-aw",
-      "module": "specs/ledger/LedgerProtocol.tla",
-      "config": "specs/ledger/map.cfg",
-      "status": "clean-match",
-      "reference": 0,
-      "extended": true
     },
     "7300d44f48fdffa317bd": {
       "project": "seaweedfs/seaweedfs",
@@ -7508,27 +7492,12 @@
       "status": "witness-match",
       "reference": 12
     },
-    "81487b39cffa7daa0e84": {
-      "project": "github/gh-aw",
-      "module": "specs/ledger/LedgerProtocol.tla",
-      "config": "specs/ledger/counter.cfg",
-      "status": "clean-match",
-      "reference": 0,
-      "extended": true
-    },
     "847446141e9199c33c51": {
       "project": "seaweedfs/seaweedfs",
       "module": "seaweed-block/docs/spec/ControlPlane.tla",
       "config": "seaweed-block/docs/spec/cfg/S5_red_noReserve.cfg",
       "status": "witness-match",
       "reference": 11
-    },
-    "94132bd171c1071d5ce1": {
-      "project": "github/gh-aw",
-      "module": "specs/ledger/LedgerProtocol.tla",
-      "config": "specs/ledger/raw.cfg",
-      "status": "clean-match",
-      "reference": 0
     },
     "b9fe1f929380048a1bea": {
       "project": "microsoft/tlalink",
@@ -7546,21 +7515,6 @@
       "reference": 12,
       "extended": true
     },
-    "cdf8f932bf6b7c9fb7cf": {
-      "project": "github/gh-aw",
-      "module": "specs/ledger/LedgerProtocol.tla",
-      "config": "specs/ledger/table.cfg",
-      "status": "clean-match",
-      "reference": 0,
-      "extended": true
-    },
-    "d66f0f64fd5b1fe87afd": {
-      "project": "github/gh-aw",
-      "module": "specs/ledger/LedgerProtocol.tla",
-      "config": "specs/ledger/log.cfg",
-      "status": "clean-match",
-      "reference": 0
-    },
     "e3ecb93277bfa9d90122": {
       "project": "microsoft/pilotswarm",
       "module": "docs/formal/SessionEventWake.tla",
@@ -7568,13 +7522,6 @@
       "status": "clean-match",
       "reference": 0,
       "extended": true
-    },
-    "1c354f3242852760c588": {
-      "project": "informalsystems/modelator-py",
-      "module": "tests/resource/TlcTraceParse.tla",
-      "config": "tests/resource/TlcTraceParse.cfg",
-      "status": "witness-match",
-      "reference": 12
     },
     "35b393510dcdaee39cab": {
       "project": "nvidia/stdexec",
