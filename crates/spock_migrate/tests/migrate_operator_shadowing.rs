@@ -272,3 +272,27 @@ fn bags_ext_keeps_its_bags_instance_private() {
         );
     }
 }
+
+#[test]
+fn quantified_names_are_escaped_after_case_conversion() {
+    let module = r"---- MODULE Participants ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 1
+Next == UNCHANGED x
+Found == \E AS \in 1..2: AS = x
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Found\n";
+    for optimize in [true, false] {
+        let out = spock_migrate::migrate_str(
+            module,
+            Some(cfg),
+            &spock_migrate::MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let p = spock_types::load("participants.spock", &out.code, None).unwrap();
+        let r = spock_engine::check(&p, &spock_engine::Options::exact());
+        assert_eq!(r.outcome, spock_engine::Outcome::Ok);
+    }
+}

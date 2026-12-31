@@ -7393,6 +7393,7 @@ pub fn to_snake(s: &str) -> String {
 pub fn escape_spock_keyword(s: &str) -> String {
     match s {
         "in" => "input".into(),
+        "as" => "as_v".into(),
         "self" => "p".into(),
         "type" => "kind".into(),
         "match" => "matched".into(),

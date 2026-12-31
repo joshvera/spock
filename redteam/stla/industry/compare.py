@@ -152,7 +152,7 @@ def _snake(name: str) -> str:
 
 # Keep in sync with spock_migrate::infer::escape_spock_keyword.
 FIELD_KEYWORDS = {
-    "in": "input", "self": "p", "type": "kind", "match": "matched", "let": "let_v",
+    "in": "input", "as": "as_v", "self": "p", "type": "kind", "match": "matched", "let": "let_v",
     "fn": "fn_v", "action": "act", "model": "mdl", "spec": "spc", "struct": "strct",
     "impl": "imp", "trait": "trt", "const": "cst", "use": "used", "any": "any_v",
     "all": "all_v", "exists": "exists_v", "choose": "chosen", "require": "req",
