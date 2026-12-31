@@ -669,6 +669,69 @@ Inv == M!OutVal = 12
     assert_eq!(diff_mod_rep.outcome, Outcome::Ok);
     assert_eq!(diff_mod_rep.distinct, 1);
 
+    // Review 5 Findings 2 & 3 (Q3_1, Q3_2, Q3_4): valid aliases that TLC accepts with 0 warnings
+    // (`Cat`/`BSeq` under `EXTENDS Sequences`, and `Head` when an extended helper only has
+    // `LOCAL INSTANCE Sequences`) must remain accepted with TLC's exact verdict and counts.
+    std::fs::write(
+        dir.join("HelperLocalSeq.tla"),
+        "---- MODULE HelperLocalSeq ----\nLOCAL INSTANCE Sequences\nMyLen(s) == Len(s)\n====\n",
+    )
+    .unwrap();
+    for (name, src) in [
+        (
+            "Q3_1SeqAliasCat",
+            r#"---- MODULE Q3_1SeqAliasCat ----
+EXTENDS Integers, Sequences
+Cat == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Cat!Val = 1
+====
+"#,
+        ),
+        (
+            "Q3_2SeqAliasBSeq",
+            r#"---- MODULE Q3_2SeqAliasBSeq ----
+EXTENDS Integers, Sequences
+BSeq == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == BSeq!Val = 1
+====
+"#,
+        ),
+        (
+            "Q3_4LocalInstSeqAliasHead",
+            r#"---- MODULE Q3_4LocalInstSeqAliasHead ----
+EXTENDS Integers, HelperLocalSeq
+Head == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Head!Val = 1 /\ MyLen(<<1>>) = 1
+====
+"#,
+        ),
+    ] {
+        let p = dir.join(format!("{name}.tla"));
+        std::fs::write(&p, src).unwrap();
+        let res =
+            spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default()).unwrap();
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "{name}: unexpected errors {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        let prog = spock_types::load(&format!("{name}.spock"), &res.code, None)
+            .unwrap_or_else(|d| panic!("{name}: {d:?}\n{}", res.code));
+        let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
+        assert_eq!(rep.outcome, Outcome::Ok, "{name}: {rep:?}\n{}", res.code);
+        assert_eq!(rep.distinct, 1, "{name}");
+    }
+
     for (name, alias, src) in [
         (
             "OuterInnerMod",
@@ -762,19 +825,6 @@ VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
 Inv == Check
-====
-"#,
-        ),
-        (
-            "G13AliasSameAsStdlibHead",
-            "Head",
-            r#"---- MODULE G13AliasSameAsStdlibHead ----
-EXTENDS Integers, Sequences
-Head == INSTANCE ModA
-VARIABLE x
-Init == x = 0
-Next == UNCHANGED x
-Inv == Head!Val = 1
 ====
 "#,
         ),

@@ -538,48 +538,10 @@ fn decode_let_instance(def: &OpDef) -> Option<InstanceDef> {
     })
 }
 
-fn stdlib_exported_names(module: &str) -> &'static [&'static str] {
-    match module {
-        "Naturals" => &["Nat"],
-        "Integers" => &["Nat", "Int"],
-        "Reals" => &["Nat", "Int", "Real", "Infinity"],
-        "Sequences" => {
-            &["Seq", "Len", "BSeq", "Cat", "Append", "Head", "Tail", "SubSeq", "SelectSeq"]
-        }
-        "FiniteSets" => &["IsFiniteSet", "Cardinality"],
-        "Bags" => &[
-            "IsABag",
-            "BagToSet",
-            "SetToBag",
-            "BagIn",
-            "EmptyBag",
-            "CopiesIn",
-            "BagUnion",
-            "SubBag",
-            "BagOfAll",
-            "BagCardinality",
-        ],
-        "TLC" => &[
-            "Print",
-            "PrintT",
-            "Assert",
-            "JavaTime",
-            "TLCGet",
-            "TLCSet",
-            "Permutations",
-            "SortSeq",
-            "RandomElement",
-            "Any",
-            "ToString",
-        ],
-        _ => &[],
-    }
-}
-
 /// Refuse any module where an `INSTANCE` alias is declared again while in scope, by anything
 /// (another `INSTANCE`, bound variable, `LAMBDA` or operator parameter, `LET` binding, top-level
-/// definition, `CONSTANT`, `VARIABLE`, or imported stdlib operator, including through `EXTENDS`
-/// and unaliased `INSTANCE ... WITH ...`).
+/// definition, `CONSTANT`, or `VARIABLE`, including through `EXTENDS` and unaliased
+/// `INSTANCE ... WITH ...`).
 ///
 /// For a top-level alias the scope is the whole module. For a `LET` alias it is the rest of that
 /// `LET` and its body, so two separate `LET`s that both use the same alias remain valid.
@@ -607,19 +569,6 @@ fn check_instance_alias_collisions(
     }
 
     let mut top_declared: HashSet<&str> = top_aliases.clone();
-    for ext in module
-        .extends
-        .iter()
-        .map(String::as_str)
-        .chain(module.instances.iter().filter(|i| i.alias.is_none()).map(|i| i.module.as_str()))
-    {
-        for &name in stdlib_exported_names(ext) {
-            if top_aliases.contains(name) {
-                return Err(collide(name));
-            }
-            top_declared.insert(name);
-        }
-    }
     for c in &module.constants {
         if top_aliases.contains(c.name.as_str()) {
             return Err(collide(&c.name));
