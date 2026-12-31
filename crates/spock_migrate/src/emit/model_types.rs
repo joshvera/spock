@@ -189,21 +189,27 @@ impl Emitter<'_> {
         if self.model_types.0.is_empty() {
             return None;
         }
-        // A singleton subset test makes exactly one membership probe. Keep
-        // the order of the right-hand literal until that probe has completed.
-        let (lhs, rhs) = match (op, &rhs.kind) {
+        // A singleton subset test probes the right-hand set. Conversely,
+        // adding a singleton to a literal probes the left-hand set before
+        // inserting. Neither can sort the candidates before the first hit.
+        let insert = matches!(op, InfixOp::Cup);
+        let (probe, candidates) = match (op, &rhs.kind) {
             (InfixOp::In | InfixOp::NotIn, ExprKind::Prefix(PrefixOp::Powerset, domain)) => {
                 (singleton(lhs)?, domain.as_ref())
             }
             (InfixOp::SubsetEq, _) => (singleton(lhs)?, rhs),
+            (InfixOp::Cup, _) => (singleton(rhs)?, lhs),
             _ => (lhs, rhs),
         };
-        let operands = match (op, &rhs.kind) {
-            (InfixOp::Eq | InfixOp::Neq, _) => std::slice::from_ref(rhs),
-            (InfixOp::In | InfixOp::NotIn | InfixOp::SubsetEq, ExprKind::SetLit(items)) => items,
+        let operands = match (op, &candidates.kind) {
+            (InfixOp::Eq | InfixOp::Neq, _) => std::slice::from_ref(candidates),
+            (
+                InfixOp::In | InfixOp::NotIn | InfixOp::SubsetEq | InfixOp::Cup,
+                ExprKind::SetLit(items),
+            ) => items,
             _ => return None,
         };
-        let ty = self.guess_expr_ty(lhs, scope)?;
+        let ty = self.guess_expr_ty(probe, scope)?;
         if !matches!(ty, Ty::Atom(_) | Ty::Tuple(_)) {
             return None;
         }
@@ -213,6 +219,10 @@ impl Emitter<'_> {
         let mut tests = vec![];
         for (i, e) in operands.iter().enumerate() {
             let other = self.guess_expr_ty(e, scope)?;
+            // Distinct carriers may require a heterogeneous sum representation.
+            if insert && ty != other {
+                return None;
+            }
             let name = fresh_local_name(&format!("_model_rhs_{i}"), scope);
             if let Some(test) = self.model_types.checked_equality(&left, &ty, &name, &other, scope)
             {
@@ -234,11 +244,23 @@ impl Emitter<'_> {
             return None;
         }
         // Bind all members before the first comparison, even if it will hit.
-        let mut body = format!("{{ let {left} = {}; ", self.emit_expr(lhs, scope, Some(&ty)));
-        for (e, (name, other)) in operands.iter().zip(bindings) {
-            body.push_str(&format!("let {name} = {}; ", self.emit_expr(e, scope, Some(&other))));
+        let mut body = String::from("{ ");
+        let probe_binding = format!("let {left} = {}; ", self.emit_expr(probe, scope, Some(&ty)));
+        if !insert {
+            body.push_str(&probe_binding);
+        }
+        for (e, (name, other)) in operands.iter().zip(&bindings) {
+            body.push_str(&format!("let {name} = {}; ", self.emit_expr(e, scope, Some(other))));
         }
         let tests = tests.join(" || ");
+        if insert {
+            let set = fresh_local_name("_model_set", scope);
+            let members =
+                bindings.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+            return Some(format!(
+                "{body}{probe_binding}let {set} = {{{members}}}; if {tests} {{ {set} }} else {{ {set} | {{{left}}} }} }}"
+            ));
+        }
         let negate = if matches!(op, InfixOp::Neq | InfixOp::NotIn) { "!" } else { "" };
         Some(format!("{body}{negate}({tests}) }}"))
     }

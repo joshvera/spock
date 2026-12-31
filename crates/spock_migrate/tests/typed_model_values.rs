@@ -168,3 +168,43 @@ fn typed_tuple_membership_tests_fields_and_candidates_in_order() {
         run("Other", "x", predicate, error);
     }
 }
+
+#[test]
+fn typed_union_probes_the_left_literal_only_when_inserting() {
+    let cfg = "CONSTANTS First = A_1 Other = B_1 k = k\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv";
+    for (union, count) in [
+        (r"{y[1],k} \cup {x[1]}", None),
+        (r"{k,x[1]} \cup {y[1]}", None),
+        (r"{k,x[1]} \cup {x[1]}", Some(2)),
+        (r"{y[1],k} \cup {y[1]}", Some(2)),
+        (r"{y[1]} \cup {y[1]}", Some(1)),
+        (r"IF n = 7 THEN {y[1],k} \cup {x[1]} ELSE {x[1]}", Some(1)),
+    ] {
+        let source = format!(
+            r"---- MODULE UnionProbe ----
+EXTENDS Integers, FiniteSets
+CONSTANTS First, Other, k
+VARIABLE n, x, y, s
+Init == n = 0 /\ x = <<Other, 1>> /\ y = <<First, 1>> /\ s = {{}}
+Next == n < 9 /\ n' = n + 1 /\ UNCHANGED <<x,y>>
+        /\ s' = IF n = 6 THEN {union} ELSE s
+Inv == n < 7 \/ Cardinality(s) = {}
+====",
+            count.unwrap_or(3)
+        );
+        for optimize in [true, false] {
+            let m =
+                migrate_str(&source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let program = spock_types::load("union.spock", &m.code, None).unwrap();
+            let result = check(&program, &Options::exact());
+            assert!(result.unchecked.is_empty());
+            match result.outcome {
+                Outcome::Error { trace, .. } if count.is_none() => assert_eq!(trace.len(), 7),
+                Outcome::Ok if count.is_some() => assert_eq!(result.distinct, 10),
+                other => panic!("{other:?}\n{union}\n{}", m.code),
+            }
+        }
+    }
+}
