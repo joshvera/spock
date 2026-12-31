@@ -503,6 +503,31 @@ fn emit_layout(
             return retry;
         }
     }
+    // Unconfigured TypeOK constraints can suggest Seq<Nat> for a helper
+    // while the actual sequence stored by its callers is Seq<Int>. Container
+    // types are invariant. Try widening the signatures, leaving state types
+    // and configured membership predicates untouched.
+    if original.is_some()
+        && !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && env
+            .ops
+            .values()
+            .any(|op| op.params.iter().any(|(_, ty)| matches!(ty, Ty::Seq(t) if **t == Ty::Nat)))
+    {
+        let mut wide = env.clone();
+        for op in wide.ops.values_mut() {
+            for (_, ty) in &mut op.params {
+                if matches!(ty, Ty::Seq(t) if **t == Ty::Nat) {
+                    *ty = Ty::Seq(Box::new(Ty::Int));
+                }
+            }
+        }
+        let retry = emit_layout(module, cfg, &wide, opts, None);
+        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            return retry;
+        }
+    }
     // String enums are a storage optimization. A shared operator or record field
     // can mix several such domains and arbitrary strings. Re-infer the whole module
     // with TLA+ strings so types, constants and membership checks agree.
