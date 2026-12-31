@@ -1365,13 +1365,17 @@ fn infer_layout(
         }
     }
     for def in type_inv_defs {
+        // An induction candidate can be both INIT and INVARIANT. Its
+        // bounds enumerate initial states, but an escaping successor must
+        // fail the named candidate, not a synthetic storage range.
         extract_typeok_constraints(
             &def.body,
             &defs_by_name,
             &var_set,
             &mut env,
             &mut solver,
-            cfg.invariants.contains(&def.name),
+            cfg.invariants.contains(&def.name)
+                && (cfg.init.as_deref() != Some(&def.name) || is_type_invariant_name(&def.name)),
         );
     }
 
