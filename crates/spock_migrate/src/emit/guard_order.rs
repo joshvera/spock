@@ -5,6 +5,84 @@
 use super::*;
 
 impl Emitter<'_> {
+    // In an action, every choice of one witness per universal binding
+    // generates a successor. Count satisfying witnesses per key, keeping
+    // equal counts distinct, and stream the product as a range.
+    pub(super) fn universal_witnesses(&mut self, guard: &Expr, scope: &Scope) -> Option<String> {
+        let (enabled, guard) = match &guard.kind {
+            ExprKind::Infix(InfixOp::Implies, p, g) => (Some(p), g.as_ref()),
+            _ => (None, guard),
+        };
+        let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } = &guard.kind else {
+            return None;
+        };
+        let [bound] = bounds.as_slice() else { return None };
+        let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return None };
+        if self.empty_binder(bounds)
+            || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n))
+        {
+            return None;
+        }
+        let (premise, goal) = match &body.kind {
+            ExprKind::Infix(InfixOp::Implies, p, g) => (Some(p), g.as_ref()),
+            _ => (None, body.as_ref()),
+        };
+        let mut outer = scope.clone();
+        let mut local = scope.clone();
+        local.locals.insert(name.clone(), to_snake(name));
+        let expanded = self.guard_body(goal, &local);
+        let ExprKind::Quant { kind: QuantKind::Exists, bounds: domains, body: test } =
+            &expanded.as_ref().unwrap_or(goal).kind
+        else {
+            return None;
+        };
+        let binder = self.emit_binders_into(bounds, scope, &mut outer);
+        let key = outer.locals.get(name)?.clone();
+        let ty = outer.local_tys.get(name)?.render();
+        let (witness, domain, inner) = self.guard_witness(domains, &outer)?;
+        let arms = self.guard_paths(test, &inner, 8).unwrap_or_else(|| vec![(**test).clone()]);
+        let count = arms
+            .iter()
+            .map(|arm| {
+                let predicate = self.emit_guard_value(arm, &inner);
+                format!("{{{witness} for {witness} in {domain} if {predicate}}}.len()")
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let count = if let Some(p) = premise {
+            let cond = group_condition(self.emit_expr(p, &outer, Some(&Ty::Bool)));
+            format!("if {cond} {{ {count} }} else {{ 1 }}")
+        } else {
+            count
+        };
+        let positive = format!("({count}) > 0");
+        let valid = self
+            .ordered_all(bounds, &outer, &positive)
+            .unwrap_or_else(|| format!("all {binder} {{ {positive} }}"));
+        let mut helper = format!("_guard_product_{}", self.extra_helpers.len());
+        while self.op_names.values().any(|n| n == &helper) {
+            helper.push('_');
+        }
+        let code = format!(
+            "fn {helper}(xs: Set<({ty}, Int)>) -> Int {{\n    if xs.is_empty() {{ 1 }} else {{\n        let x = choose i in xs {{ true }};\n        x.1 * {helper}(xs - {{x}})\n    }}\n}}"
+        );
+        self.extra_helpers.push((helper.clone(), code));
+        // Do not recurse over deterministic bindings. With every factor
+        // at least two, recursion is bounded by the width of the count.
+        let entry = fresh_local_name("guard_entry", &outer);
+        let product = format!(
+            "{helper}({{{entry} for {entry} in {{({key}, {count}) for {binder}}} if {entry}.1 > 1}})"
+        );
+        let (valid, product) = if let Some(p) = enabled {
+            let cond = group_condition(self.emit_expr(p, scope, Some(&Ty::Bool)));
+            (format!("({cond}) ==> ({valid})"), format!("if {cond} {{ {product} }} else {{ 1 }}"))
+        } else {
+            (valid, product)
+        };
+        let path = fresh_local_name("guard_path", scope);
+        Some(format!("require {valid}; let {path} = one_of(1..=({product}));"))
+    }
+
     pub(super) fn emit_init_guard(
         &mut self,
         expr: &Expr,

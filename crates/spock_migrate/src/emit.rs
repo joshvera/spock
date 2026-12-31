@@ -5278,7 +5278,20 @@ impl<'a> Emitter<'a> {
                 for d in defs {
                     inner.locals.insert(d.name.clone(), to_snake(&d.name));
                 }
-                let paths = self.guard_paths(body, &inner, depth - 1)?;
+                let Some(paths) = self.guard_paths(body, &inner, depth - 1) else {
+                    // A LET around a quantifier can have a single syntactic
+                    // path but many satisfying witnesses. Substitute values
+                    // only at use sites and avoid capturing bound variables.
+                    self.guard_conjuncts(body, &inner, depth - 1)?;
+                    let mut expanded = (**body).clone();
+                    for d in defs.iter().rev() {
+                        expanded = subst_expr(
+                            &expanded,
+                            &HashMap::from([(d.name.clone(), d.body.clone())]),
+                        );
+                    }
+                    return self.guard_conjuncts(&expanded, scope, depth - 1);
+                };
                 let arms = paths
                     .into_iter()
                     .map(|path| {
@@ -5444,6 +5457,9 @@ impl<'a> Emitter<'a> {
                 .collect::<Vec<_>>()
                 .join(" ");
             return format!("let {item} = one_of({domain}); {test}");
+        }
+        if let Some(statement) = self.universal_witnesses(guard, scope) {
+            return statement;
         }
         if let Some((valid, both)) = self.universal_choices(guard, scope) {
             let path = fresh_local_name("guard_path", scope);

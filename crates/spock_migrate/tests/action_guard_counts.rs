@@ -157,3 +157,27 @@ Next == Advance({{1, 2}})
         }
     }
 }
+
+#[test]
+fn universal_witnesses_count_independent_choices_per_key() {
+    guard(r"(\A i \in {1,2}: \E j \in 1..i: j > 0)", Some(5));
+    guard(r"(\A i \in {1,2}: Witness(0))", Some(9));
+    guard(r"(\A i \in {1,2}: \E j \in {0}: j = 0 \/ TRUE)", Some(9));
+    guard(r"(\A i \in {1,2}: i = 1 => Witness(0))", Some(5));
+    guard(r"(\A i \in 1..0: Witness(0))", Some(3));
+    guard(r"((\A i \in {1,2}: Witness(0)) = TRUE)", Some(3));
+    guard(r"(\A i \in {1,2,3}: \E j \in 1..i : j <= i)", Some(13));
+}
+
+#[test]
+fn a_disabled_witness_domain_is_never_evaluated() {
+    guard(r"(FALSE => \A i \in {1,2}: \E j \in {1 \div 0}: j = i)", Some(3));
+    guard(r"(\A i \in {1,2}: i = 2 => \E j \in {1 \div (i-1)}: j = 1)", Some(3));
+    guard(r"(\A i \in {1,2}: \E j \in {1,2}: 1 \div (2-j) = 1)", None);
+}
+
+#[test]
+fn existential_witnesses_inside_let_stay_choices_in_action_position() {
+    guard(r"(LET S == {1, 2} IN \E i \in S: i >= x)", Some(5));
+    guard(r"(LET S == {1, 2} IN (\E i \in S: i >= x) = TRUE)", Some(3));
+}
