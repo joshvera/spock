@@ -44,6 +44,30 @@ fn entry_module_must_match_its_file_stem() {
     files.migrate().unwrap();
 }
 
+#[test]
+fn direct_aliases_need_a_visible_target_even_when_unused() {
+    let migrate = |defs: &str| {
+        let src = format!(
+            "---- MODULE Aliases ----\nVARIABLE x\n{defs}\nInit == x = 0\nNext == x' = x\n===="
+        );
+        spock_migrate::migrate_str(&src, Some("INIT Init NEXT Next"), &MigrateOptions::default())
+    };
+    for defs in [
+        "A == A",
+        "A == B\nB == A",
+        "A == B\nB == C\nC == A",
+        "A == B\nB == 1",
+        "A == B\nRECURSIVE B\nB == 1",
+    ] {
+        let error = migrate(defs).unwrap_err();
+        assert!(error.contains("before its declaration"), "{defs}: {error}");
+    }
+    for defs in ["B == 1\nA == B", "RECURSIVE B\nA == B\nB == 1", "A(B) == B\nB == 1"] {
+        let result = migrate(defs).unwrap();
+        assert!(result.typecheck_errors.is_empty(), "{}", result.code);
+    }
+}
+
 const COUNTER: &str = r#"
 ---- MODULE Counter ----
 EXTENDS Naturals

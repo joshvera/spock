@@ -194,7 +194,7 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
         if let Err(arithmetic) = check_arithmetic_imports(module, source) {
             // A conflicting declaration invalidates its uses. Prefer that
             // diagnostic to a missing arithmetic import in the same body.
-            let lowered = lower_module(module, source);
+            let lowered = lower_module(module, source)?;
             let direct = lowered
                 .extends
                 .iter()
@@ -212,17 +212,18 @@ pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
         }
     }
 
-    fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) {
+    fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) -> Result<(), String> {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if child.kind() == "module" {
-                out.push(lower_module(child, src));
-                collect_modules(child, src, out);
+                out.push(lower_module(child, src)?);
+                collect_modules(child, src, out)?;
             }
         }
+        Ok(())
     }
     let mut mods = Vec::new();
-    collect_modules(root, source, &mut mods);
+    collect_modules(root, source, &mut mods)?;
     if mods.is_empty() { Err("no TLA+ module found in source".to_string()) } else { Ok(mods) }
 }
 
@@ -2947,7 +2948,7 @@ impl Lowering<'_> {
     }
 }
 
-fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
+fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
     let mut scope = Lowering { source: src, symbols: HashMap::new() };
     for child in node.named_children(&mut node.walk()) {
         scope.declare(child);
@@ -2964,7 +2965,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
     let mut assumes = Vec::new();
     let mut defs = Vec::new();
     let mut instances = Vec::new();
-    let mut recursive_names: HashSet<String> = HashSet::new();
+    let mut recursive_names = HashMap::new();
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -3035,23 +3036,25 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
             "recursive_declaration" => {
                 let mut c = child.walk();
                 for ch in child.named_children(&mut c) {
-                    if ch.kind() == "operator_declaration"
+                    if ch.kind() == "identifier" {
+                        recursive_names.insert(text_of(ch, src), ch.start_byte());
+                    } else if ch.kind() == "operator_declaration"
                         && let Some(n) = ch.child_by_field_name("name")
                     {
-                        recursive_names.insert(text_of(n, src).to_string());
+                        recursive_names.insert(text_of(n, src), n.start_byte());
                     }
                 }
             }
             "operator_definition" => {
                 let mut def = lower_op_def(child, src, false);
-                if recursive_names.contains(&def.name) {
+                if recursive_names.contains_key(def.name.as_str()) {
                     def.is_recursive = true;
                 }
                 defs.push(def);
             }
             "function_definition" => {
                 let mut def = lower_func_def(child, src, false);
-                if recursive_names.contains(&def.name) {
+                if recursive_names.contains_key(def.name.as_str()) {
                     def.is_recursive = true;
                 }
                 defs.push(def);
@@ -3070,14 +3073,14 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                     match ch.kind() {
                         "operator_definition" => {
                             let mut def = lower_op_def(ch, src, true);
-                            if recursive_names.contains(&def.name) {
+                            if recursive_names.contains_key(def.name.as_str()) {
                                 def.is_recursive = true;
                             }
                             defs.push(def);
                         }
                         "function_definition" => {
                             let mut def = lower_func_def(ch, src, true);
-                            if recursive_names.contains(&def.name) {
+                            if recursive_names.contains_key(def.name.as_str()) {
                                 def.is_recursive = true;
                             }
                             defs.push(def);
@@ -3139,7 +3142,30 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
         }
     }
 
-    TlaModule { name, extends, constants, variables, assumes, defs, instances, span: span_of(node) }
+    // Before module merging makes every definition visible, check direct
+    // aliases against source order. An undeclared cycle is an error even
+    // when unused. RECURSIVE only admits uses after the declaration.
+    let mut pending = HashSet::new();
+    for def in defs.iter().rev() {
+        pending.insert(def.name.as_str());
+        if def.params.is_empty()
+            && let ExprKind::Ident(target) = &def.body.kind
+            && pending.contains(target.as_str())
+            && !recursive_names.get(target.as_str()).is_some_and(|at| *at < def.span.start)
+        {
+            return Err(format!("{} references {target} before its declaration", def.name));
+        }
+    }
+    Ok(TlaModule {
+        name,
+        extends,
+        constants,
+        variables,
+        assumes,
+        defs,
+        instances,
+        span: span_of(node),
+    })
 }
 
 fn count_op_decl_params(node: Node<'_>) -> usize {
