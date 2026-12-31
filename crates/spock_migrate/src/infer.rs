@@ -288,6 +288,16 @@ impl TypeEnv {
                         self.tuple = true;
                         *ty = Ty::Seq(Box::new(Ty::Int));
                     }
+                    // A rectangular tuple of integer rows can itself be the
+                    // one-based function rebuilt by an EXCEPT update.
+                    Ty::Tuple(ts)
+                        if ts.len() > 1
+                            && ts.iter().all(|t| matches!(t, Ty::Seq(v) if **v == Ty::Int)) =>
+                    {
+                        self.tuple = true;
+                        self.sequence = true;
+                        *ty = Ty::Seq(Box::new(ts[0].clone()));
+                    }
                     Ty::Seq(t) if **t == Ty::Int => self.sequence = true,
                     Ty::Option(t) | Ty::Set(t) | Ty::Seq(t) => self.visit(t),
                     Ty::Map(k, v) => {
