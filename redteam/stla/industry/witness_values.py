@@ -1080,6 +1080,10 @@ class PrintedValue(Reader):
 
     def function(self, key, value):
         if self.take("<<"):
+            # TLC prints the unique function on the empty domain as <<>>,
+            # even for a partial map with noninteger keys.
+            if self.take(">>"):
+                return frozenset()
             if key[0] not in ("Int", "Nat"):
                 raise Unsupported
             elems = self.items(">>", lambda: self.parse(value))

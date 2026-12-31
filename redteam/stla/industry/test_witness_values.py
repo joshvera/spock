@@ -66,6 +66,16 @@ struct Rec1 { crc: ConditionalVal, key: ProductVal, }
         self.check(ty, value + [["x", []]], printed, declarations=decl, expected=False)
         self.check(ty, value, printed, declarations=decl + decl, expected=False)
 
+    def test_empty_function_has_no_keys_to_constrain(self):
+        for key in ("String", "(String, Int)", "Bool", "Int"):
+            ty = f"Map<{key}, Int>"
+            self.check(ty, [], "<< >>")
+            for wrong in ("<<1>>", "{}", "<<>> suffix", "<<"):
+                self.check(ty, [], wrong, expected=False)
+        self.check("Map<String, Int>", [["1", 1]], "<<1>>", expected=False)
+        self.check("Map<String, Int>", [["1", 1]], "<<>>", expected=False)
+        self.check("Map<Undefined, Int>", [], "<<>>", expected=False)
+
     def test_integer_map_keys_are_one_based_when_printed_as_tuples(self):
         decl = "type Pages = 1..=N;\n"
         ty = "Map<Pages, Seq<(Bool, Int)>>"
