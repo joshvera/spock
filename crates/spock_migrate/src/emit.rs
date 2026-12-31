@@ -9282,6 +9282,72 @@ impl<'a> Emitter<'a> {
         from_op.or_else(|| empty_tuple_base.then(|| Ty::Seq(Box::new(Ty::Int))))
     }
 
+    // Folds!MapThenFoldSet applies the supplied chooser at every step
+    // and reduces on the right. Mapping to a set first would erase equal
+    // values, and substituting an arbitrary CHOOSE could change the order.
+    fn emit_integer_map_fold(&mut self, args: &[Expr], scope: &Scope) -> Option<String> {
+        let [op, base, map, pick, domain] = args else {
+            return None;
+        };
+        let ExprKind::Lambda { params, body } = &op.kind else {
+            return None;
+        };
+        let [a, b] = params.as_slice() else {
+            return None;
+        };
+        let ExprKind::Infix(bin, left, right) = &body.kind else {
+            return None;
+        };
+        // Only strict binary reductions can demand both operands here.
+        if !matches!(&left.kind, ExprKind::Ident(n) if n == a)
+            || !matches!(&right.kind, ExprKind::Ident(n) if n == b)
+        {
+            return None;
+        }
+        let symbol = match bin {
+            InfixOp::Add => "+",
+            InfixOp::Sub => "-",
+            InfixOp::Mul => "*",
+            _ => return None,
+        };
+        let Ty::Set(t) = self.guess_expr_ty(domain, scope)? else {
+            return None;
+        };
+        let elem = t.render();
+        let mut lambda = |expr: &Expr, input: Ty, output: &Ty| -> Option<String> {
+            let ExprKind::Lambda { params, body } = &expr.kind else {
+                return None;
+            };
+            let [p] = params.as_slice() else {
+                return None;
+            };
+            let mut inner = scope.clone();
+            let local = fresh_local_name(p, scope);
+            inner.locals.insert(p.clone(), local.clone());
+            inner.local_tys.insert(p.clone(), input.clone());
+            let value = self.emit_expr(body, &inner, Some(output));
+            Some(format!("fn({local}: {}) {{ {value} }}", input.render()))
+        };
+        let mapper = lambda(map, (*t).clone(), &Ty::Int)?;
+        let chooser = lambda(pick, Ty::Set(t.clone()), &t)?;
+        let initial = self.emit_expr(base, scope, Some(&Ty::Int));
+        let set = self.emit_set_value(domain, scope);
+        let mut name = format!("_map_fold_{}", self.extra_helpers.len());
+        while self.op_names.values().any(|n| n == &name) {
+            name.push('_');
+        }
+        let code = format!(
+            "fn {name}(s: Set<{elem}>, base: Int, project: fn({elem}) -> Int, pick: fn(Set<{elem}>) -> {elem}) -> Int {{\n\
+            if s.is_empty() {{ base }} else {{\n\
+                let x = pick(s);\n\
+                if x in s {{ project(x) {symbol} {name}(s - {{x}}, base, project, pick) }} \
+                else {{ choose _invalid in {{0}} {{ false }} }}\n\
+            }}\n}}"
+        );
+        self.extra_helpers.push((name.clone(), code));
+        Some(format!("{name}({set}, {initial}, {mapper}, {chooser})"))
+    }
+
     fn emit_fold_set(
         &mut self,
         op: &Expr,
@@ -12044,6 +12110,37 @@ impl<'a> Emitter<'a> {
                         "(if {exp} {{ true }} else {{ choose _pick_successor in {{true, false}} {{ true }} }})"
                     );
                 }
+                "MapThenFoldSet" if builtin && args.len() == 5 => {
+                    if let Some(value) = self.emit_integer_map_fold(args, scope) {
+                        return value;
+                    }
+                    return self.unresolved_expr("unsupported MapThenFoldSet operator".into());
+                }
+                "kSubset" if builtin && args.len() == 2 => {
+                    let set = self.emit_set_value(&args[1], scope);
+                    let k = self.emit_expr(&args[0], scope, Some(&Ty::Int));
+                    let item = fresh_local_name("_subset", scope);
+                    return format!(
+                        "{{ {item} for {item} in ({set}).subsets() if {item}.len() == ({k}) }}"
+                    );
+                }
+                "Quantify" if builtin && args.len() == 2 => {
+                    let set = self.emit_set_value(&args[0], scope);
+                    let item = fresh_local_name("_entry", scope);
+                    let mut inner = scope.clone();
+                    let ExprKind::Lambda { params, body } = &args[1].kind else {
+                        return self.unresolved_expr("Quantify requires a unary lambda".into());
+                    };
+                    let [param] = params.as_slice() else {
+                        return self.unresolved_expr("Quantify requires a unary lambda".into());
+                    };
+                    inner.locals.insert(param.clone(), item.clone());
+                    if let Some(Ty::Set(t)) = self.guess_expr_ty(&args[0], scope) {
+                        inner.local_tys.insert(param.clone(), *t);
+                    }
+                    let pred = self.emit_expr(body, &inner, Some(&Ty::Bool));
+                    return format!("({{ {item} for {item} in {set} if {pred} }}).len()");
+                }
                 // Community `FoldSet(Op, v, S)` is `Op(v, elem)` until S is empty.
                 // CHOOSE picks the element, as in the TLA+ definition. The parser
                 // still drops a recursive higher-order definition before emit;
@@ -14340,6 +14437,13 @@ impl<'a> Emitter<'a> {
                                 other => other,
                             };
                         }
+                        "MapThenFoldSet" if builtin && args.len() == 5 => return Some(Ty::Int),
+                        "kSubset" if builtin && args.len() == 2 => {
+                            return self
+                                .guess_expr_ty(&args[1], scope)
+                                .map(|s| Ty::Set(Box::new(s)));
+                        }
+                        "Quantify" if builtin && args.len() == 2 => return Some(Ty::Int),
                         "FoldSet" if args.len() == 3 && !self.defs.contains_key("FoldSet") => {
                             return self
                                 .guess_fold_set_acc_ty(&args[0], &args[1], &args[2], scope, None);

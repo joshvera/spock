@@ -4374,6 +4374,12 @@ fn infer_expr(
                     && !env.consts.contains_key(fname)
                     && !env.vars.contains_key(fname);
                 match fname.as_str() {
+                    "MapThenFoldSet" if builtin && arg_tys.len() == 5 => return arg_tys[1].clone(),
+                    "kSubset" if builtin && arg_tys.len() == 2 => {
+                        solver.unify(&arg_tys[0], &Ty::Int);
+                        return Ty::Set(Box::new(arg_tys[1].clone()));
+                    }
+                    "Quantify" if builtin && arg_tys.len() == 2 => return Ty::Int,
                     "SumSet" if builtin && arg_tys.len() == 1 => {
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(Ty::Int)));
                         return Ty::Int;
