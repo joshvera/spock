@@ -43,3 +43,43 @@ fn a_duplicate_record_field_is_not_silently_overwritten() {
     let result = migrate_str(&src, Some(CONFIG), &MigrateOptions::default());
     assert!(result.is_err() || !result.unwrap().typecheck_errors.is_empty());
 }
+
+#[test]
+fn field_selection_on_a_string_indexed_function_uses_the_original_key() {
+    expect_violation(
+        &SIGNALS.replace(r#"light["EW"]"#, "light.EW").replace(r#"light["NS"]"#, "light.NS"),
+        2,
+    );
+}
+
+#[test]
+fn field_selection_through_a_local_map_alias() {
+    let src = r#"---- MODULE Access ----
+EXTENDS Naturals
+Keys == {"lower", "MixedCase"}
+VARIABLE m
+Init == m = [k \in Keys |-> IF k = "lower" THEN 0 ELSE 1]
+Next == m' = [m EXCEPT !["lower"] = 2]
+Valid == LET v == m IN v.MixedCase = 1 /\ v.lower = m["lower"]
+Initial == m.lower = 0
+===="#;
+    for optimize in [true, false] {
+        for invariant in ["Valid", "Initial"] {
+            let cfg = format!("INIT Init\nNEXT Next\nINVARIANT {invariant}");
+            let out =
+                migrate_str(src, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            let graph = spock_types::load("access.spock", &out.code, None).unwrap();
+            let result = check(&graph, &Options::exact());
+            match result.outcome {
+                Outcome::Ok if invariant == "Valid" => assert_eq!(result.distinct, 2),
+                Outcome::InvariantViolated { trace, .. } if invariant == "Initial" => {
+                    assert_eq!(trace.len(), 2)
+                }
+                other => panic!("{other:?}\n{}", out.code),
+            }
+        }
+    }
+}

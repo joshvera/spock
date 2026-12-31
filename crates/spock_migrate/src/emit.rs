@@ -8600,6 +8600,15 @@ impl<'a> Emitter<'a> {
                     b = format!("({b})");
                 }
                 let mut bty = self.guess_expr_ty(base, scope);
+                // TLA+ r.foo abbreviates r["foo"], including when r was
+                // constructed as a function over a set of string keys.
+                if let Some(Ty::Map(key, _)) = &bty
+                    && matches!(**key, Ty::Str | Ty::Enum(_))
+                {
+                    let name = Expr::new(ExprKind::Str(field.clone()), expr.span);
+                    let index = self.emit_expr(&name, scope, Some(key));
+                    return format!("{}[{index}]", wrap_recv(&b, base));
+                }
                 if let Some(Ty::Option(inner)) = &bty {
                     if let Ty::Struct(stn) = inner.as_ref() {
                         if let Some(sd) = self.env.structs.get(stn)
@@ -15352,6 +15361,9 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::FieldAccess(base, field) => {
                 match self.guess_expr_ty(base, scope) {
+                    Some(Ty::Map(key, value)) if matches!(*key, Ty::Str | Ty::Enum(_)) => {
+                        return Some(*value);
+                    }
                     Some(Ty::Struct(sn)) => {
                         if let Some(sd) = self.env.structs.get(&sn)
                             && let Some((_, ft)) = sd.fields.iter().find(|(k, _)| k == field)

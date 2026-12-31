@@ -5532,6 +5532,7 @@ fn infer_expr(
         ExprKind::FieldAccess(base, field) => {
             let bt = infer_expr(base, locals, defs, op_sigs, var_set, env, solver);
             match solver.resolve(&bt) {
+                Ty::Map(key, value) if matches!(*key, Ty::Str | Ty::Enum(_)) => return *value,
                 Ty::Struct(sname) => {
                     if let Some(sd) = env.structs.get(&sname)
                         && let Some((_, fty)) = sd.fields.iter().find(|(k, _)| k == field)
