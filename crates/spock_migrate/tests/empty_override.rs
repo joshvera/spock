@@ -47,3 +47,61 @@ Empty == [k \in Keys |-> {}]
     assert_ne!(env.consts["X"].ty, env.consts["Y"].ty);
     assert!(env.diagnostics.iter().any(|d| d.message.contains("return of Empty")));
 }
+
+#[test]
+fn an_empty_override_needs_no_record_projection_but_stays_pinned() {
+    use spock_engine::{Options, Outcome, check};
+    use spock_migrate::{MigrateOptions, migrate_str};
+    let src = r"---- MODULE EmptyDomains ----
+CONSTANT Cases
+VARIABLE flag
+Empty == {}
+Init == flag = TRUE
+Next == UNCHANGED flag
+Good == \A item \in Cases : item.value = flag
+Bad == \E item \in Cases : item.value = flag
+====";
+    for optimize in [true, false] {
+        for inv in ["Good", "Bad"] {
+            let cfg = format!(
+                "INIT Init\nNEXT Next\nCONSTANT Cases <- Empty\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n"
+            );
+            let out =
+                migrate_str(src, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            let run = |code: &str| {
+                let p = spock_types::load("empty.spock", code, None).unwrap();
+                let r = check(&p, &Options { workers: 1, ..Options::exact() });
+                assert!(r.unchecked.is_empty());
+                r.outcome
+            };
+            let got = run(&out.code);
+            if inv == "Good" {
+                assert_eq!(got, Outcome::Ok);
+            } else {
+                assert!(matches!(got, Outcome::InvariantViolated { .. }));
+            }
+            let changed = out.code.replace("const CASES = {};", "const CASES = {1};");
+            assert!(matches!(run(&changed), Outcome::Error { .. }), "{changed}");
+        }
+    }
+}
+
+#[test]
+fn empty_override_referred_to_outside_quantifiers_keeps_its_diagnostics() {
+    let source = parse_tla(
+        r"---- MODULE Domains ----
+CONSTANT Cases
+Empty == {}
+Good == \A item \in Cases : item.value = TRUE
+Other == Cases
+====",
+    )
+    .unwrap();
+    let cfg = parse_cfg("CONSTANT Cases <- Empty\n").unwrap();
+    let env = infer_module(&source, &cfg);
+    assert!(env.empty_quantifier_domains.is_empty());
+    assert!(env.diagnostics.iter().any(|d| d.message.contains("const Cases")));
+}

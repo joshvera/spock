@@ -237,6 +237,8 @@ pub struct TypeEnv {
     pub consts: BTreeMap<String, ConstInfo>,
     /// Constant overrides from `.cfg` (`C <- MCOp`), mapping base name -> override op name.
     pub cfg_overrides: HashMap<String, String>,
+    /// Configured empty domains whose elements are never materialized.
+    pub empty_quantifier_domains: HashSet<String>,
     /// If `.cfg` overrides `Nat <- NatOverride` (e.g. `0..MAX_NAT`), stores the overridden type.
     pub nat_override: Option<Ty>,
     /// State variable types (keyed by TLA+ variable name).
@@ -1493,8 +1495,23 @@ fn infer_layout(
     let const_names: Vec<_> = env.consts.keys().cloned().collect();
     for c in const_names {
         let mut info = env.consts[&c].clone();
-        info.ty =
-            finalize_ty(solver.resolve(&info.ty), &format!("const {c}"), &mut env.diagnostics);
+        let ty = solver.resolve(&info.ty);
+        // There is no element to project when a binder ranges over an
+        // explicitly empty set. Use a concrete carrier only for this case.
+        // Emission pins the empty domain at each use.
+        info.ty = if matches!(&ty, Ty::Set(t) if matches!(t.as_ref(), Ty::Var(_)))
+            && let Some(target) = env.cfg_overrides.get(&c)
+            && !cfg.constants.iter().any(|a| a.name == *target)
+            && let Some(d) = defs_by_name.get(target)
+            && d.params.is_empty()
+            && matches!(&d.body.kind, ExprKind::SetLit(xs) if xs.is_empty())
+            && only_quantifier_domain(module, &c)
+        {
+            env.empty_quantifier_domains.insert(c.clone());
+            Ty::Set(Box::new(Ty::Int))
+        } else {
+            finalize_ty(ty, &format!("const {c}"), &mut env.diagnostics)
+        };
         env.consts.insert(c, info);
     }
 
@@ -2715,6 +2732,33 @@ pub(crate) fn uniform_record_union<'a>(arms: &[&'a Expr]) -> Option<&'a [(String
             fs.len() == fields.len() && fs.iter().map(|(k, _)| k).collect::<BTreeSet<_>>() == keys
         })
         .then_some(fields)
+}
+
+// Keep the ordinary diagnostics when the set also flows through a
+// different operation or is never used by a quantifier.
+fn only_quantifier_domain(module: &TlaModule, name: &str) -> bool {
+    fn valid(e: &Expr, name: &str, found: &mut bool) -> bool {
+        if let ExprKind::Ident(n) = &e.kind {
+            return n != name;
+        }
+        if let ExprKind::Quant { bounds, body, .. } = &e.kind
+            && let [b] = bounds.as_slice()
+            && matches!(&b.domain.kind, ExprKind::Ident(n) if n == name)
+        {
+            *found = true;
+            return valid(body, name, found);
+        }
+        let mut ok = true;
+        crate::parse::map_expr_children_mut(e, &mut |child| {
+            ok = ok && valid(child, name, found);
+            Expr::new(ExprKind::Bool(false), child.span)
+        });
+        ok
+    }
+    let mut found = false;
+    module.defs.iter().all(|d| valid(&d.body, name, &mut found))
+        && module.assumes.iter().all(|a| valid(&a.expr, name, &mut found))
+        && found
 }
 
 // Never substitute a storage type for a domain used as a value or

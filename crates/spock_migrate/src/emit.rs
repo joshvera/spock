@@ -12289,6 +12289,22 @@ impl<'a> Emitter<'a> {
         if self.empty_binder(bounds) {
             return (kind == QuantKind::Forall).to_string();
         }
+        // An untyped, configured {} has no elements from which to infer
+        // projections in the body. Keep the vacuous result conditional so
+        // editing the migrated model to use a nonempty constant fails closed.
+        if let [bound] = bounds
+            && let ExprKind::Ident(n) = &bound.domain.kind
+            && !scope.locals.contains_key(n)
+            && !scope.temporal_vars.contains_key(n)
+            && let Some(c) = self.env.consts.get(n)
+            && self.env.empty_quantifier_domains.contains(n)
+        {
+            let value = kind == QuantKind::Forall;
+            return format!(
+                "(if {}.is_empty() {{ {value} }} else {{ choose _empty: Bool {{ false }} }})",
+                c.spock_name
+            );
+        }
         let kw = match kind {
             QuantKind::Forall => "all",
             QuantKind::Exists => "exists",
