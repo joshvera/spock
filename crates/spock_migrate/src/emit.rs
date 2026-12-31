@@ -13258,6 +13258,33 @@ impl<'a> Emitter<'a> {
                 };
                 format!("{sn} {{ ..{base_str}, {sp_f}: {new_val} }}")
             }
+            // A computed string indexes a record in TLA+. Bind both operands
+            // once and evaluate the update only on the selected field. A key
+            // outside DOMAIN is a no-op, even when the RHS would fail.
+            ExceptStep::Index(args)
+                if let Some(Ty::Struct(sn)) = base_ty
+                    && let [arg] = args.as_slice()
+                    && let Some(sd) = self.env.structs.get(sn)
+                    && sd.projected_type().is_some() =>
+            {
+                let src = fresh_local_name("_ex_record", scope);
+                let key = fresh_local_name("_ex_field", scope);
+                let key_expr = self.emit_expr(arg, scope, Some(&Ty::Str));
+                let mut inner = scope.clone();
+                inner.reserved_locals.extend([src.clone(), key.clone()]);
+                let mut result = src.clone();
+                for (field, ty) in sd.fields.iter().rev() {
+                    let sp = to_snake(field);
+                    let at = format!("{src}.{sp}");
+                    inner.at_expr = Some(at.clone());
+                    inner.at_ty = Some(ty.clone());
+                    let value = self.apply_except_path(&at, Some(ty), rest, val_expr, &inner);
+                    result = format!(
+                        "if {key} == {field:?} {{ {sn} {{ ..{src}, {sp}: {value} }} }} else {{ {result} }}"
+                    );
+                }
+                format!("{{ let {src} = {base_str}; let {key} = {key_expr}; {result} }}")
+            }
             // Spock represents fixed-length TLA+ tuples by positional fields.
             ExceptStep::Index(args)
                 if let Some(Ty::Tuple(fields)) = base_ty

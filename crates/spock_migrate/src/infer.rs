@@ -164,6 +164,10 @@ impl StructDef {
         if self.fields.iter().all(|(_, ty)| ty == first) {
             return Some(first.clone());
         }
+        // Distinct range bounds still permit a computed numeric projection.
+        if self.fields.iter().all(|(_, ty)| matches!(ty, Ty::Int | Ty::Nat | Ty::Range { .. })) {
+            return Some(Ty::Int);
+        }
         let item = match first {
             Ty::Seq(item) => item.as_ref(),
             Ty::Tuple(items) => items.first()?,
@@ -5366,6 +5370,24 @@ fn infer_expr(
                             let v = solver.fresh();
                             if let Ty::Seq(inner) = cur {
                                 cur = *inner;
+                            } else if let Ty::Struct(sn) = &cur
+                                && args.len() == 1
+                                && let Some(sd) = env.structs.get(sn)
+                                && let Some(ty) = sd.projected_type()
+                            {
+                                // Like !.field, a computed update may move its
+                                // destination outside the initializer's range.
+                                if index + 1 == upd.path.len() {
+                                    let fields =
+                                        solver.updated_fields.entry(sn.clone()).or_default();
+                                    for (field, _) in &sd.fields {
+                                        if !matches!(&args[0].kind, ExprKind::Str(name) if name != field)
+                                        {
+                                            fields.insert(field.clone());
+                                        }
+                                    }
+                                }
+                                cur = ty;
                             } else if let Ty::Tuple(fields) = &cur
                                 && args.len() == 1
                                 && !fields.is_empty()
