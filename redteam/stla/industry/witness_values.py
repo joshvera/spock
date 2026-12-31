@@ -355,6 +355,7 @@ class Schema:
             sources[symbol] = item
         members = set()
         set_uses = Counter()
+        renamed = {}
         shared = set()
         constants = re.findall(
             rf"^const ({IDENT}): ({name}|Set<{name}>);$", self.code, re.MULTILINE
@@ -383,8 +384,20 @@ class Schema:
             if ty == name:
                 # A scalar alias must have exactly the same model value
                 # on both sides, with no other possible interpretation.
-                if not re.fullmatch(IDENT, value) or values[0] != value:
+                if not re.fullmatch(IDENT, value):
                     raise Unsupported
+                if values[0] != value:
+                    # allocate_atom_names lowercases named uppercase model
+                    # values and adds _atom. Decode only a fresh, unshared
+                    # self-binding with the exact, collision-free spelling.
+                    encoded = value.lower() + "_atom"
+                    if (name != "Atom" or raw != value or value == "Self"
+                            or not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", value)
+                            or values[0] != encoded or encoded in renamed
+                            or re.search(rf"\b{encoded}\b", self.config)
+                            or len(re.findall(rf"\b{value}\b", self.config)) != 2):
+                        raise Unsupported
+                    renamed[encoded] = value
                 self.require_constant(raw, item.start(1))
                 # The cfg may introduce a fresh literal solely on the RHS.
                 # It cannot be another constant or a member shared by sets.
@@ -394,7 +407,7 @@ class Schema:
                       or re.search(rf"\b{value}\b", _module_body(self.source))
                       or len(re.findall(rf"\b{value}\b", self.config)) != 1):
                     raise Unsupported
-                atoms = {value}
+                atoms = {values[0]}
             else:
                 self.require_constant(raw, item.start(1))
                 generated = re.fullmatch(r"\{([^{}]*)\}", values[0])
@@ -430,6 +443,8 @@ class Schema:
             if sources[constants[0][0]].groups() != (atom, atom):
                 raise Unsupported
             self.require_identity(atom)
+        if renamed:
+            return {atom: renamed.get(atom, atom) for atom in declared}
         return declared
 
     def require_identity(self, atom):

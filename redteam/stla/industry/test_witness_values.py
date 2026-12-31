@@ -300,6 +300,47 @@ fn absent_or_node() -> Set<AbsentOrNodeVal> {
         ):
             self.assertEqual(verdict(**change), "same-failure-class-review", change)
 
+    def test_escaped_scalar_in_shared_carrier_must_be_a_fresh_identity(self):
+        definitions = """type Atom;
+const NO_W: Atom;
+const WORKERS: Set<Atom>;
+"""
+        model = """model probe {
+    type Atom = {now_atom, w1, w2};
+    const NO_W = now_atom;
+    const WORKERS = {w1, w2};
+    invariants = [State::no_late_cas];
+}
+"""
+        code = definitions + SOURCE.split("model probe")[0].replace(
+            "phase: String", "phase: Atom"
+        ) + model
+        cfg = CONFIG + "CONSTANTS\n    NoW = NoW\n    Workers = {w1, w2}\n"
+        frames = json.loads(failure())["trace"]
+        ref = TRACE
+        for frame, atom in zip(frames, ("NoW", "w1", "w2")):
+            ref = ref.replace('"' + frame["state"]["phase"] + '"', atom)
+            frame["state"]["phase"] = "now_atom" if atom == "NoW" else atom
+        check = failure(trace=frames)
+
+        def verdict(text=code, config=cfg, trace=ref, report=check):
+            return classify(12, trace, 12, report, code=text, config=config)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(text=code.replace("NO_W = now_atom", "NO_W = w1")),
+            dict(text=code.replace("now_atom", "now_atom_"), report=check.replace("now_atom", "now_atom_")),
+            dict(text=code.replace("{now_atom,", "{NoW,")),
+            dict(config=cfg.replace("NoW = NoW", "NoW = w1")),
+            dict(config=cfg + "    Other = now_atom\n"),
+            dict(config=cfg + "    Other = NoW\n"),
+            dict(trace=ref.replace("phase = NoW", 'phase = "NoW"')),
+            dict(trace=ref.replace("phase = NoW", "phase = now_atom")),
+            dict(report=check.replace("now_atom", "NoW")),
+            dict(report=check.replace("now_atom", "w1")),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+
     def test_pooled_bare_scalars_and_sets_need_exact_independent_bindings(self):
         definitions = """type OpsAtom;
 const OWNER: OpsAtom;
