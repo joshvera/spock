@@ -129,3 +129,40 @@ Prop == <>(n = 1)
         );
     }
 }
+
+#[test]
+fn consecutive_integer_literals_preserve_action_order_and_value_order() {
+    let body = r"\A j \in {4,5,6,7} : IF j = 6 THEN 1 \div n = 0 ELSE j # 5";
+    run(&format!("Init == n = 0\nNext == ({body}) /\\ n' = 1"), Some(1), (1, 1));
+    run(&format!("Init == n = 0\nNext == (({body}) = TRUE) /\\ n' = 1"), None, (1, 1));
+
+    // The same ordering determines which existential bodies are reached.
+    run(
+        r"Init == n = 0
+Next == (\A i \in {1,2,3}: \E j \in {1}: i # 2 /\ 1 \div (3-i) = 0) /\ n' = 1",
+        Some(1),
+        (1, 1),
+    );
+    run(
+        r"Init == n = 0
+Next == (\A i \in {1,2,3}: \E j \in {1}: i # 3 /\ 1 \div (2-i) = 1) /\ n' = 1",
+        None,
+        (1, 1),
+    );
+}
+
+#[test]
+fn literal_endpoints_do_not_justify_replacing_the_whole_domain() {
+    run(
+        r"Init == n = 0
+Next == (\A i \in {1,3,4}: i # 2) /\ n' = 1",
+        None,
+        (2, 3),
+    );
+    run(
+        r"Init == n = 0
+Next == (\A i \in {1, 1 \div n, 3}: TRUE) /\ n' = 1",
+        Some(1),
+        (1, 1),
+    );
+}

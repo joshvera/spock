@@ -267,9 +267,30 @@ impl Emitter<'_> {
 fn interval(bounds: &[QuantBound]) -> Option<(&str, i64, i64)> {
     let [bound] = bounds else { return None };
     let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return None };
-    let ExprKind::Infix(InfixOp::Range, lo, hi) = &bound.domain.kind else { return None };
-    let (ExprKind::Int(lo), ExprKind::Int(hi)) = (&lo.kind, &hi.kind) else { return None };
-    (*lo >= 0 && hi.checked_sub(*lo)? >= 2).then_some((name.as_str(), *lo, *hi))
+    let (lo, hi) = match &bound.domain.kind {
+        ExprKind::Infix(InfixOp::Range, lo, hi) => {
+            let (ExprKind::Int(lo), ExprKind::Int(hi)) = (&lo.kind, &hi.kind) else { return None };
+            (*lo, *hi)
+        }
+        // Ascending consecutive literal integers have the same enumeration
+        // as an interval. Checking every element avoids filling holes or
+        // dropping a demanded expression between the endpoints.
+        ExprKind::SetLit(items) => {
+            let (first, rest) = items.split_first()?;
+            let ExprKind::Int(lo) = first.kind else { return None };
+            let mut hi = lo;
+            for item in rest {
+                let ExprKind::Int(n) = item.kind else { return None };
+                if n != hi.checked_add(1)? {
+                    return None;
+                }
+                hi = n;
+            }
+            (lo, hi)
+        }
+        _ => return None,
+    };
+    (lo >= 0 && hi.checked_sub(lo)? >= 2).then_some((name.as_str(), lo, hi))
 }
 
 fn has_interval(expr: &Expr) -> bool {
