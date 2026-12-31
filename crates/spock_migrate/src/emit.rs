@@ -4003,31 +4003,6 @@ impl<'a> Emitter<'a> {
         let mut conjs: Vec<Expr> = Vec::new();
         self.expand_init_conjuncts_owned(init_body, &mut conjs);
 
-        // If any conjunct is a disjunction (`Light_Unknown /\ light \in ... \/ ~Light_Unknown /\ light = "off"`)
-        // that binds a state variable, split into `any { arm1, arm2 }`!
-        if let Some(disj_idx) = conjs.iter().position(|c| {
-            matches!(&c.kind, ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _))
-                && self.init_expr_binds_var(c)
-        }) {
-            let disj = conjs.remove(disj_idx);
-            let arms: Vec<String> = split_disjuncts(&disj)
-                .into_iter()
-                .map(|arm| {
-                    let mut arm_conjs = conjs.clone();
-                    arm_conjs.push(arm.clone());
-                    let combined = Expr::new(ExprKind::ConjList(arm_conjs), arm.span);
-                    let body = self.emit_init_owned(&combined, &scope);
-                    format!("{{\n{body}\n}}")
-                })
-                .collect();
-            let inner = format!("any {{\n{}\n}}", arms.join(",\n"));
-            return if any_wrappers.is_empty() {
-                inner
-            } else {
-                format!("any {} {{\n{inner}\n}}", any_wrappers.join(", "))
-            };
-        }
-
         let mut assigns: BTreeMap<String, Expr> = BTreeMap::new();
         let mut choices: Vec<(String, Expr)> = Vec::new();
         let mut guards: Vec<Expr> = Vec::new();
@@ -4043,6 +4018,32 @@ impl<'a> Emitter<'a> {
                 && self.var_set.contains(name.as_str())
             {
                 bound_fields.insert(name.clone());
+            }
+            // A disjunction can generate several initial states while
+            // variables remain unbound. Once the state is complete, TLC
+            // tests the disjunction as a short-circuiting predicate.
+            if bound_fields.len() < self.var_set.len()
+                && matches!(c.kind, ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _))
+                && self.init_expr_binds_var(&c)
+            {
+                let arms: Vec<String> = split_disjuncts(&c)
+                    .into_iter()
+                    .map(|arm| {
+                        // Keep this arm before later guards that read its bindings.
+                        let mut clauses = flat_conjs.clone();
+                        clauses.push(arm.clone());
+                        clauses.extend(stack.iter().rev().cloned());
+                        let combined = Expr::new(ExprKind::ConjList(clauses), arm.span);
+                        let body = self.emit_init_owned(&combined, &scope);
+                        format!("{{\n{body}\n}}")
+                    })
+                    .collect();
+                let inner = format!("any {{\n{}\n}}", arms.join(",\n"));
+                return if any_wrappers.is_empty() {
+                    inner
+                } else {
+                    format!("any {} {{\n{inner}\n}}", any_wrappers.join(", "))
+                };
             }
             // Once the initial state is complete TLC evaluates a remaining
             // existential as a predicate. Its domain can read the bindings

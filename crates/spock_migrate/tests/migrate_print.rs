@@ -112,3 +112,41 @@ Safe == Print(Value, TRUE)
         result.code
     );
 }
+
+#[test]
+fn initial_disjunctions_stop_generating_states_after_all_bindings() {
+    let source = r#"---- MODULE Logging ----
+EXTENDS TLC, Integers
+VARIABLE x
+Init == BODY
+Next == UNCHANGED x
+===="#;
+    for (body, counts) in [
+        (r#"x = 0 /\ (x = 0 \/ Print(Assert(FALSE, "error"), TRUE))"#, Some((1, 2))),
+        (r"x = 0 /\ (x = 1 \/ Print(1 \div x, TRUE))", None),
+        (r"x \in {0,1} /\ (x \in {0,1} \/ Print(1 \div x, FALSE))", Some((2, 4))),
+        (r"(x = 0 \/ x = 1) /\ (x \in {0,1} \/ Print(1 \div x, FALSE))", Some((2, 4))),
+        (r"x = 0 /\ (x = 0 \/ x = 0)", Some((1, 2))),
+        (r"x = 0 \/ x = 0", Some((1, 3))),
+    ] {
+        for optimize in [true, false] {
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let r =
+                migrate_str(&source.replace("BODY", body), Some("INIT Init\nNEXT Next\n"), &opts)
+                    .unwrap();
+            assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+            let p = spock_types::load("logging.spock", &r.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(report.unchecked.is_empty());
+            if let Some(counts) = counts {
+                assert_eq!(report.outcome, Outcome::Ok, "{body}\n{}", r.code);
+                assert_eq!((report.distinct, report.generated), counts, "{body}\n{}", r.code);
+            } else {
+                assert!(
+                    matches!(report.outcome, Outcome::Error { ref message, .. } if message.contains("zero")),
+                    "{body}: {report:?}"
+                );
+            }
+        }
+    }
+}
