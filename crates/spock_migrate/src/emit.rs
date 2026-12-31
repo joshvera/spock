@@ -4,6 +4,7 @@ mod enabled;
 mod fixed_function;
 mod guard_order;
 mod model_types;
+mod recursive_maps;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -573,6 +574,17 @@ fn emit_layout(
             if retry.typecheck_errors.is_empty() {
                 return retry;
             }
+        }
+    }
+    if original.is_some()
+        && !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && let Some(specialized) = recursive_maps::specialize(module, env)
+    {
+        let env = crate::infer::infer_module(&specialized, cfg);
+        let retry = emit_layout(&specialized, cfg, &env, opts, None);
+        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            return retry;
         }
     }
     // A helper outside the configured specification can impose a type
