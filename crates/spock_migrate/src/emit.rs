@@ -10452,9 +10452,11 @@ impl<'a> Emitter<'a> {
                 // Only a one-based function has the domain of a sequence.
                 // A sparse map of integers cannot be reindexed by its length.
                 (_, Some(Ty::Seq(_)))
-                    if matches!(&lhs.kind, ExprKind::FuncLit { bounds, .. }
-                    if matches!(bounds.as_slice(), [b] if matches!(&b.domain.kind,
-                        ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(1))))) =>
+                    if one_based_function(match &lhs.kind {
+                        ExprKind::Postfix(PostfixOp::Prime, inner) => inner,
+                        _ => lhs,
+                    })
+                    .is_some() =>
                 {
                     rty.clone()
                 }
@@ -12441,7 +12443,10 @@ impl<'a> Emitter<'a> {
                     }
                     let s = self.emit_sequence_operand(&args[0], scope);
                     let recv = wrap_recv(&s, &args[0]);
-                    let seq_elem_ty = match self.guess_expr_ty(&args[0], scope) {
+                    let seq_elem_ty = match self
+                        .sequence_type(&args[0], scope)
+                        .or_else(|| self.guess_expr_ty(&args[0], scope))
+                    {
                         Some(Ty::Seq(e)) => Some(*e),
                         _ => None,
                     };
@@ -13927,13 +13932,25 @@ impl<'a> Emitter<'a> {
                                 .or_else(|| self.guess_expr_ty(&args[1], scope));
                         }
                         "Head" if builtin && args.len() == 1 => {
-                            match self.guess_expr_ty(&args[0], scope) {
+                            // Match emit_sequence_operand: a function over 1..n
+                            // is a sequence here. Its element may already be optional.
+                            match self
+                                .sequence_type(&args[0], scope)
+                                .or_else(|| self.guess_expr_ty(&args[0], scope))
+                            {
                                 Some(Ty::Seq(inner)) => return Some(*inner),
                                 Some(Ty::Tuple(ts)) if !ts.is_empty() => {
                                     return Some(ts[0].clone());
                                 }
                                 _ => {}
                             }
+                        }
+                        "Tail" | "Append" | "SelectSeq" | "SubSeq"
+                            if builtin
+                                && !args.is_empty()
+                                && one_based_function(&args[0]).is_some() =>
+                        {
+                            return self.sequence_type(&args[0], scope);
                         }
                         "Append" if builtin && args.len() == 2 => {
                             return match self.guess_expr_ty(&args[0], scope) {
@@ -13946,13 +13963,6 @@ impl<'a> Emitter<'a> {
                                     .guess_expr_ty(&args[1], scope)
                                     .map(|t| Ty::Seq(Box::new(t))),
                             };
-                        }
-                        "SelectSeq"
-                            if builtin
-                                && args.len() == 2
-                                && one_based_function(&args[0]).is_some() =>
-                        {
-                            return self.sequence_type(&args[0], scope);
                         }
                         "Tail" | "Append" | "SelectSeq" | "SubSeq"
                             if builtin && !args.is_empty() =>

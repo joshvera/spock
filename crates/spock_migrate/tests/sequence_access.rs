@@ -234,3 +234,26 @@ Bad == x[3] = 0
         |o| matches!(o, Outcome::InvariantViolated { trace,.. } if trace.len() == 2),
     );
 }
+
+#[test]
+fn head_of_one_based_function_preserves_absence() {
+    let source = r"---- MODULE OptionalHead ----
+EXTENDS Naturals, Sequences
+VARIABLES buf, out
+Values == 1..2
+Missing == CHOOSE x : x \notin Values
+Init == /\ buf = [i \in 1..2 |-> Missing] /\ out = Missing
+Next == /\ buf' = [buf EXCEPT ![1] = 2]
+        /\ out' = Head([j \in 1..2 |-> buf[j]])
+Good == /\ out = Missing \/ out = 2
+        /\ [i \in 1..1 |-> buf[i + 1]] = Tail([j \in 1..2 |-> buf[j]])
+        /\ Head(Append([i \in 1..0 |-> buf[i]], 2)) = 2
+Absent == out = Missing
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Absent",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 3),
+    );
+}
