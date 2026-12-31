@@ -4,12 +4,20 @@ use spock_migrate::{MigrateOptions, migrate_str};
 #[test]
 fn restriction_inverse_and_bijection_check_domains_images_and_undefined_keys() {
     let src = r"---- MODULE Tables ----
-EXTENDS Integers, Functions
+EXTENDS Integers, Functions, Sequences
 VARIABLE f
 Init == f = [i \in 1..2 |-> i + 2]
 Next == UNCHANGED f
 G == Restrict(f, {1})
+Sequence == Append(<<3>>, 4)
+Slice == Restrict(<<3, 4>>, {2})
+Back == Inverse(<<3, 4>>, 1..2, 3..4)
 Good == /\ f \in Bijection(1..2, 3..4)
+        /\ DOMAIN Slice = {2} /\ Slice[2] = 4
+        /\ Restrict(Sequence, {2}) \in Bijection({2}, {4})
+        /\ IsRestriction(Slice, Sequence)
+        /\ Back[4] = 2 /\ IsRestriction(Slice, <<3, 4>>)
+        /\ <<3, 4>> \in Bijection(1..2,3..4)
         /\ f \notin Bijection(1..2, 2..3)
         /\ G \notin Bijection(1..2, 3..4)
         /\ [i \in 1..2 |-> 3] \notin Bijection(1..2, {3})

@@ -53,6 +53,18 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// TLA+ sequences are integer-keyed functions. A restricted domain
+    /// can have holes and therefore needs a map even for a sequence input.
+    pub(crate) fn indexed_element(&self) -> Option<Ty> {
+        match self {
+            Ty::Seq(t) => Some((**t).clone()),
+            Ty::Tuple(ts) if !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) => {
+                Some(ts[0].clone())
+            }
+            _ => None,
+        }
+    }
+
     pub fn render(&self) -> String {
         match self {
             Ty::Var(id) => format!("Int /* TODO: infer t{id} */"),
@@ -4790,6 +4802,9 @@ fn infer_expr(
                         return Ty::Bool;
                     }
                     "Restrict" if builtin && arg_tys.len() == 2 => {
+                        if let Some(elem) = solver.resolve(&arg_tys[0]).indexed_element() {
+                            return Ty::Map(Box::new(Ty::Int), Box::new(elem));
+                        }
                         return arg_tys[0].clone();
                     }
                     "IsRestriction" if builtin && arg_tys.len() == 2 => return Ty::Bool,
@@ -4798,6 +4813,9 @@ fn infer_expr(
                             && ((fname == "AntiFunction" && arg_tys.len() == 1)
                                 || (fname == "Inverse" && arg_tys.len() == 3)) =>
                     {
+                        if let Some(elem) = solver.resolve(&arg_tys[0]).indexed_element() {
+                            return Ty::Map(Box::new(elem), Box::new(Ty::Int));
+                        }
                         let k = solver.fresh();
                         let v = solver.fresh();
                         solver

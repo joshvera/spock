@@ -4887,13 +4887,31 @@ impl<'a> Emitter<'a> {
     }
 
     fn sequence_element(&self, operand: &Expr, scope: &Scope) -> Option<Ty> {
-        match self.sequence_type(operand, scope).or_else(|| self.guess_expr_ty(operand, scope)) {
-            Some(Ty::Seq(elem)) => Some(*elem),
-            Some(Ty::Tuple(ts)) if !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) => {
-                Some(ts[0].clone())
-            }
-            _ => None,
+        self.sequence_type(operand, scope)
+            .or_else(|| self.guess_expr_ty(operand, scope))?
+            .indexed_element()
+    }
+
+    // Materialize the one-based function view only for sequence layouts.
+    // Keep map operands intact, especially partial maps with arbitrary keys.
+    fn emit_function_table(&mut self, arg: &Expr, scope: &Scope) -> String {
+        let raw = self.emit_expr(arg, scope, None);
+        let Some(ty) = self.guess_expr_ty(arg, scope) else { return raw };
+        if ty.indexed_element().is_none() {
+            return raw;
         }
+        let seq = fresh_local_name("_seq", scope);
+        if let Ty::Tuple(items) = ty {
+            let entries = (0..items.len())
+                .map(|i| format!("{} -> {seq}.{i}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("({{ let {seq} = {raw}; {{ {entries} }} }})");
+        }
+        let key = fresh_local_name("_index", scope);
+        format!(
+            "({{ let {seq} = {raw}; {{ {key} -> {seq}[{key} - 1] for {key} in 1..={seq}.len() }} }})"
+        )
     }
 
     fn emit_sequence_operand(&mut self, operand: &Expr, scope: &Scope) -> String {
@@ -11455,9 +11473,11 @@ impl<'a> Emitter<'a> {
             if let ExprKind::Apply { callee, args } = &rhs.kind
                 && matches!(&callee.kind, ExprKind::Ident(n) if n == "Bijection" && self.is_builtin_call(n))
                 && let [source, target] = args.as_slice()
-                && matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Map(..)))
+                && self
+                    .guess_expr_ty(lhs, scope)
+                    .is_some_and(|ty| matches!(ty, Ty::Map(..)) || ty.indexed_element().is_some())
             {
-                let f = self.emit_expr(lhs, scope, None);
+                let f = self.emit_function_table(lhs, scope);
                 let domain = self.emit_set_value(source, scope);
                 let image = self.emit_set_value(target, scope);
                 let p = fresh_local_name("_bijection", scope);
@@ -12338,22 +12358,16 @@ impl<'a> Emitter<'a> {
                     );
                 }
                 "Restrict" if builtin && args.len() == 2 => {
-                    let f = self.emit_expr(&args[0], scope, None);
+                    let f = self.emit_function_table(&args[0], scope);
                     let table = wrap_recv(&f, &args[0]);
                     let domain = self.emit_set_value(&args[1], scope);
                     let key = fresh_local_name("_rk", scope);
-                    let offset = if matches!(self.guess_expr_ty(&args[0], scope), Some(Ty::Seq(_)))
-                    {
-                        " - 1"
-                    } else {
-                        ""
-                    };
                     // Read the requested keys, including any undefined key.
-                    return format!("{{ {key} -> {table}[{key}{offset}] for {key} in {domain} }}");
+                    return format!("{{ {key} -> {table}[{key}] for {key} in {domain} }}");
                 }
                 "IsRestriction" if builtin && args.len() == 2 => {
-                    let f = self.emit_expr(&args[0], scope, None);
-                    let g = self.emit_expr(&args[1], scope, None);
+                    let f = self.emit_function_table(&args[0], scope);
+                    let g = self.emit_function_table(&args[1], scope);
                     let pair = fresh_local_name("_maps", scope);
                     let k = fresh_local_name("_rk", scope);
                     return format!(
@@ -12363,7 +12377,7 @@ impl<'a> Emitter<'a> {
                 "Inverse" if builtin && args.len() == 3 => {
                     // Functions!Inverse(f,S,T) chooses any s in S for a t
                     // outside Range(f), otherwise it chooses a preimage.
-                    let f = self.emit_expr(&args[0], scope, None);
+                    let f = self.emit_function_table(&args[0], scope);
                     let source = self.emit_set_value(&args[1], scope);
                     let target = self.emit_set_value(&args[2], scope);
                     let table = fresh_local_name("_ifn", scope);
@@ -12375,7 +12389,7 @@ impl<'a> Emitter<'a> {
                     );
                 }
                 "AntiFunction" if builtin && args.len() == 1 => {
-                    let f = self.emit_expr(&args[0], scope, None);
+                    let f = self.emit_function_table(&args[0], scope);
                     let af = fresh_local_name("_af", scope);
                     let v = fresh_local_name("_av", scope);
                     let k1 = fresh_local_name("_ak1", scope);
@@ -14868,6 +14882,14 @@ impl<'a> Emitter<'a> {
                             if let Some(Ty::Seq(inner)) = self.guess_expr_ty(&args[0], scope) {
                                 return Some(Ty::Set(inner));
                             }
+                        }
+                        "Restrict" if builtin && args.len() == 2 => {
+                            let source = self.guess_expr_ty(&args[0], scope)?;
+                            return Some(if let Some(elem) = source.indexed_element() {
+                                Ty::Map(Box::new(Ty::Int), Box::new(elem))
+                            } else {
+                                source
+                            });
                         }
                         "Range" if builtin && args.len() == 1 => {
                             match self.guess_expr_ty(&args[0], scope) {
