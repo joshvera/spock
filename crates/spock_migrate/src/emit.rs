@@ -626,15 +626,24 @@ fn emit_layout(
     if let Some(original) = original
         && !typecheck_errors.is_empty()
         && em.unsupported_errors.is_empty()
-        && let Some(slice) = crate::configured_records::slice(original, cfg)
+        && let Some(selected) = crate::configured_records::slice(original, cfg)
     {
-        // Explore the full state space. A type-wide permutation on a
-        // shared carrier would also permute fixed sentinels.
-        let full = TlcConfig { symmetry: None, ..cfg.clone() };
-        let env = crate::infer::infer_specialized(&slice, &full);
-        let mut retry = emit_layout(&slice, &full, &env, opts, None);
+        let slice = selected.module;
+        // A pinned collection layout keeps the original atom domains and
+        // symmetry. A shared record carrier would permute fixed sentinels,
+        // so that fallback must explore the full state space.
+        let mut layout = cfg.clone();
+        let env = if selected.collection_layout {
+            crate::infer::infer_with_string_enums(&slice, cfg, false)
+        } else {
+            layout.symmetry = None;
+            crate::infer::infer_specialized(&slice, &layout)
+        };
+        let mut retry = emit_layout(&slice, &layout, &env, opts, None);
         if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
-            if let Some(sym) = &cfg.symmetry {
+            if let Some(sym) = &cfg.symmetry
+                && layout.symmetry.is_none()
+            {
                 retry.diagnostics.push(Diagnostic {
                     message: format!("SYMMETRY {sym} disabled: shared model-value type includes fixed atoms, exploring unreduced states"),
                     span: None,

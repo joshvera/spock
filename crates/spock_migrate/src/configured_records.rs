@@ -118,10 +118,25 @@ fn alternate_records(expr: &Expr) -> bool {
     matches!((&then_br.kind, &else_br.kind), (ExprKind::RecordLit(l), ExprKind::RecordLit(r)) if l.len() != r.len())
 }
 
+fn alternate_collections(expr: &Expr) -> bool {
+    use ExprKind::*;
+    let If { then_br, else_br, .. } = &expr.kind else { return false };
+    matches!(
+        (&then_br.kind, &else_br.kind),
+        (SetLit(l), TupleLit(r)) | (TupleLit(l), SetLit(r)) if l.is_empty() && r.is_empty()
+    )
+}
+
+pub(super) struct ConfiguredSlice {
+    pub module: TlaModule,
+    pub collection_layout: bool,
+}
+
 /// Retry inference for a single configured specification whose alternative
-/// record layouts pull in mutually incompatible helper operators.
-pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
+/// layouts pull in mutually incompatible helper operators.
+pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<ConfiguredSlice> {
     let spec = cfg.specification.as_ref()?;
+    let collection = module.defs.iter().any(|d| alternate_collections(&d.body));
     if let Some(sym) = &cfg.symmetry {
         let def = module.defs.iter().find(|d| d.name == *sym)?;
         if !permutations(&def.body, cfg) {
@@ -131,7 +146,7 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
     if cfg.view.is_some()
         || cfg.alias.is_some()
         || !module.instances.is_empty()
-        || !module.defs.iter().any(|d| alternate_records(&d.body))
+        || (!collection && !module.defs.iter().any(|d| alternate_records(&d.body)))
     {
         return None;
     }
@@ -177,12 +192,19 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
     }
     if module.extends.iter().any(|m| m == "TLC") {
         globals.insert("Permutations".into(), 1);
+        globals.entry("Assert".into()).or_insert(2);
+    }
+    if module.extends.iter().any(|m| m == "Sequences") {
+        for (op, n) in [("Append", 2), ("Head", 1), ("Tail", 1), ("Len", 1)] {
+            globals.entry(op.into()).or_insert(n);
+        }
     }
     if module.extends.iter().any(|m| m == "FiniteSets") {
         globals.insert("Cardinality".into(), 1);
         globals.insert("IsFiniteSet".into(), 1);
     }
     let mut selected_layout = false;
+    let mut collection_layout = false;
     for d in &mut modified.defs {
         let mut names = HashSet::new();
         free_idents(&d.body, &mut names);
@@ -196,6 +218,8 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
             return None;
         }
         let folded = fold(&d.body, &flags, &globals)?;
+        collection_layout |= alternate_collections(&d.body)
+            && matches!(&folded.kind, ExprKind::SetLit(_) | ExprKind::TupleLit(_));
         selected_layout |=
             alternate_records(&d.body) && matches!(&folded.kind, ExprKind::RecordLit(_));
         d.body = folded;
@@ -205,12 +229,15 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
             flags.insert(d.name.clone(), CfgVal::Bool(*v));
         }
     }
-    if !selected_layout {
+    if !selected_layout && !collection_layout {
         return None;
     }
     // Only unreferenced helpers may be discarded. ASSUME and every active
     // cfg root survive; compute transitive references before filtering.
     let mut live = HashSet::from([spec.clone()]);
+    if collection_layout {
+        live.extend(cfg.symmetry.iter().cloned());
+    }
     live.extend(
         cfg.init
             .iter()
@@ -236,7 +263,7 @@ pub(super) fn slice(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
         }
     }
     modified.defs.retain(|d| live.contains(&d.name));
-    Some(modified)
+    Some(ConfiguredSlice { module: modified, collection_layout })
 }
 
 fn fold(
