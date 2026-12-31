@@ -2,7 +2,7 @@
 
 The runner checks the [pinned corpus](https://github.com/voiys/tla-corpus/tree/bf93a8933c864b8631233b84d83744c3acf5b354) with the Spock CLI. Each input is a root TLA+ module and one TLC configuration. Different bindings, mutants and inductive checks of the same module are separate inputs.
 
-See the [latest results](SECOND.md) for coverage, examples and remaining gaps. The [first comparison](RESULTS.md) records the original baseline.
+See [graph and verdict results](PARITY.md) for the latest measurements and [remaining cases](parity-gaps.tsv) for the union of unresolved checks. The [previous pass](SECOND.md) and [first comparison](RESULTS.md) record earlier baselines.
 
 ## Reproduce the comparison
 
@@ -48,3 +48,24 @@ Keep the output directory from each run. Run the two builds against the same cor
 The command lists losses by pair. An additional successful import cannot cancel a lost import, weaker evidence for an exact match, a lost match, an unexpected acceptance or a newly incomplete or different verdict. New diagnostics on an already imported pair also count as a loss. The comparison rejects partial runs, duplicate rows, different input selections and changed references.
 
 Exit status 0 means this comparison found no regressions under those rules. Inspect both results for unresolved cases, warnings and changes within a category. Use the full runner's exit status for the stricter corpus check.
+
+## Compare behavior independently
+
+Use a fresh run of `run.py` from this revision. Earlier outputs lack the artifact hashes required for these checks. Use a separate new destination for every command. The examples below assume a full run in `/tmp/voiys-current`. Set `STLA` to a local sTLA+ native executable. The [industry setup](../stla/industry/README.md) describes reference tooling.
+
+    cargo gc build --release --locked -p spock_diff --example tlc_graph
+    cargo gc test --release --locked -p spock_diff --example tlc_graph
+    python3 redteam/voiys/reference.py --corpus ../tla-corpus --stla "$STLA" \
+        --seconds 90 --file-mib 384 --output /tmp/voiys-reference
+    python3 redteam/voiys/graphs.py --run /tmp/voiys-current \
+        --checker target/release/examples/tlc_graph --reference /tmp/voiys-reference \
+        --seconds 100 --max-states 750000 --output /tmp/voiys-graphs
+    python3 redteam/voiys/layouts.py --run /tmp/voiys-current --corpus ../tla-corpus \
+        --spock target/release/spock --seconds 80 --max-states 130000 \
+        --output /tmp/voiys-layouts
+
+The reference exporter accepts the same suite and pair selectors as the migration runner, restricted to positive configurations. Pass `--community path/to/modules.jar` to supply additional module sources. Only the pinned archive is accepted. The runner extracts TLA+ text only and keeps local modules in preference to library modules. Retry expensive models individually with larger limits. Repeat `--reference` for each export directory in order. The last successful export for a pair takes precedence. The checker defaults to four GiB of address space per process. Use `--spock-gib` and `--jobs` to control peak memory.
+
+Each command writes its own results and returns nonzero for unresolved comparisons. A failing case does not invalidate other complete rows. Read the original verdicts separately. The graph check compares the configured state transition relation with observers removed and deadlock stopping disabled. It preserves constraints, VIEW and SYMMETRY. Each successful comparison requires equal initial membership and a bijection that preserves every decoded state value and every distinct directed edge, including loops. A match is evidence of state-labelled bisimulation on those finite graphs. It says nothing about action labels, duplicate transitions, temporal acceptance or unbounded proofs.
+
+The layout check runs `spock diff` on optimized and plain imports. It excludes failed imports and negative inputs. `same_source` identifies byte-identical programs. Both sides pass through the same importer, so use the independent graph check to catch a translation error shared by both paths.
