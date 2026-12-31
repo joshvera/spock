@@ -9153,6 +9153,21 @@ fn synthesize_tagged_enums_from_clashes(
         let tag_candidates = ["type", "kind", "tag", "mtype", "op", "procedure", "t"];
         let mut chosen_tag: Option<String> = None;
         for cand in tag_candidates {
+            // A short string field such as t can discriminate a message
+            // sequence. Preserve the structural sums for sets of records,
+            // whose updates and helpers may widen individual payloads.
+            // A later pass must retain records already used by a sum.
+            if cand == "t" {
+                let member = |ty: &Ty| matches!(ty, Ty::Struct(name) if comp.contains(name));
+                if env
+                    .vars
+                    .values()
+                    .any(|ty| matches!(solver.resolve(ty), Ty::Set(item) if member(&item)))
+                    || env.sums.values().any(|sum| sum.variants.iter().any(|(_, ty)| member(ty)))
+                {
+                    continue;
+                }
+            }
             let mut all_ok = true;
             let mut seen_tags: HashSet<String> = HashSet::new();
             for sn in &comp {
