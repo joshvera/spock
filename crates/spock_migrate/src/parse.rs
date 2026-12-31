@@ -272,7 +272,9 @@ pub(crate) use collections::collection_owner;
 impl ModuleLoader {
     fn from_path(entry: &Path) -> Result<(Self, String), String> {
         let mut loader = Self::default();
-        let root = loader.read(entry, None)?;
+        // The entry file, like a dependency, must declare its own module.
+        let expected = entry.file_stem().and_then(|name| name.to_str());
+        let root = loader.read(entry, expected)?;
         loader.discover(&root, entry.parent())?;
         Ok((loader, root))
     }

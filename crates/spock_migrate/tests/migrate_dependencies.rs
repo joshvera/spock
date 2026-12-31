@@ -35,6 +35,15 @@ impl Drop for Modules {
     }
 }
 
+#[test]
+fn entry_module_must_match_its_file_stem() {
+    let files = Modules::new("entry_name");
+    files.write("Wrapper", COUNTER);
+    files.rejects("expected MODULE Wrapper, found Counter");
+    files.write("Wrapper", &COUNTER.replace("MODULE Counter", "MODULE Wrapper"));
+    files.migrate().unwrap();
+}
+
 const COUNTER: &str = r#"
 ---- MODULE Counter ----
 EXTENDS Naturals
