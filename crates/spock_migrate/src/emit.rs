@@ -6585,9 +6585,7 @@ impl<'a> Emitter<'a> {
         let mut operator_fields = HashMap::new();
         for op_name in extra_primed {
             if let Some(&d) = self.defs.get(op_name.as_str()) {
-                let mut fvars = HashSet::new();
-                free_idents(&d.body, &mut fvars);
-                fvars.retain(|n| self.var_set.contains(n.as_str()));
+                let fvars = self.operator_state_fields(d);
                 needed_as_let.extend(fvars.iter().cloned());
                 operator_fields.insert(op_name, fvars);
             }
@@ -6851,6 +6849,68 @@ impl<'a> Emitter<'a> {
             }
             out.push(c.clone());
         }
+    }
+
+    // A primed helper can read a successor field through another
+    // state-reading operator. Follow the call graph once per definition,
+    // keeping formal parameters separate from free state variables.
+    fn operator_state_fields(&self, def: &OpDef) -> HashSet<String> {
+        let mut fields = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![def];
+        while let Some(op) = pending.pop() {
+            if !seen.insert(op.name.as_str()) {
+                continue;
+            }
+            let mut names = HashSet::new();
+            free_idents(&op.body, &mut names);
+            for param in &op.params {
+                names.remove(&param.name);
+            }
+            for name in names {
+                if self.var_set.contains(name.as_str()) {
+                    fields.insert(name);
+                } else if self.env.ops.get(&name).is_some_and(|sig| sig.uses_state)
+                    && let Some(&nested) = self.defs.get(name.as_str())
+                {
+                    pending.push(nested);
+                }
+            }
+        }
+        fields
+    }
+
+    fn emit_primed_body(&mut self, expr: &Expr, scope: &Scope, expected: Option<&Ty>) -> String {
+        let primed = prime_state_vars(expr, &self.var_set);
+        let mut names = HashSet::new();
+        free_idents(expr, &mut names);
+        if !names.iter().any(|name| {
+            self.env
+                .ops
+                .get(name)
+                .is_some_and(|sig| sig.uses_state && !sig.is_action && !sig.is_temporal)
+        }) {
+            return self.emit_expr(&primed, scope, expected);
+        }
+        // As in Init, the fields of the state being evaluated are local
+        // bindings. Inline state-reading helpers so they observe the partial
+        // successor instead of dispatching methods on the predecessor.
+        let mut successor = scope.clone();
+        successor.in_state_method = false;
+        for name in &self.module.variables {
+            let value = if let Some(value) = scope.primed_locals.get(name) {
+                value.clone()
+            } else if scope.in_state_method {
+                // A partial successor (e.g. inside ENABLED) has no value
+                // for this field. An unused branch must not force the error.
+                let current = self.emit_ident(name, scope);
+                format!("(choose _unbound in {{{current}}} {{ false }})")
+            } else {
+                continue;
+            };
+            successor.locals.entry(name.clone()).or_insert(value);
+        }
+        self.emit_expr(&primed, &successor, expected)
     }
 
     fn emit_expr(&mut self, expr: &Expr, scope: &Scope, expected: Option<&Ty>) -> String {
@@ -7307,10 +7367,9 @@ impl<'a> Emitter<'a> {
                     && let Some(&d) = self.defs.get(v.as_str())
                     && d.params.is_empty()
                 {
-                    let primed_body = prime_state_vars(&d.body, &self.var_set);
-                    let rendered = self.emit_expr(&primed_body, scope, expected);
+                    let rendered = self.emit_primed_body(&d.body, scope, expected);
                     return if matches!(
-                        primed_body.kind,
+                        d.body.kind,
                         ExprKind::Infix(..) | ExprKind::ConjList(_) | ExprKind::DisjList(_)
                     ) {
                         format!("({rendered})")
@@ -7330,10 +7389,9 @@ impl<'a> Emitter<'a> {
                         .map(|(p, a)| (p.name.clone(), a.clone()))
                         .collect();
                     let inlined = subst_expr(&d.body, &bindings);
-                    let primed_body = prime_state_vars(&inlined, &self.var_set);
-                    let rendered = self.emit_expr(&primed_body, scope, expected);
+                    let rendered = self.emit_primed_body(&inlined, scope, expected);
                     return if matches!(
-                        primed_body.kind,
+                        inlined.kind,
                         ExprKind::Infix(..) | ExprKind::ConjList(_) | ExprKind::DisjList(_)
                     ) {
                         format!("({rendered})")
@@ -7356,11 +7414,11 @@ impl<'a> Emitter<'a> {
                     return self.emit_expr(&successor, scope, expected);
                 }
                 // General compound primed expr (e.g. `weight[p]'` -> `weight_next[p]`):
-                if !matches!(inner.kind, ExprKind::Ident(_)) {
-                    let primed_inner = prime_state_vars(inner, &self.var_set);
-                    if !matches!(primed_inner.kind, ExprKind::Postfix(PostfixOp::Prime, _)) {
-                        return self.emit_expr(&primed_inner, scope, expected);
-                    }
+                if !matches!(
+                    inner.kind,
+                    ExprKind::Ident(_) | ExprKind::Postfix(PostfixOp::Prime, _)
+                ) {
+                    return self.emit_primed_body(inner, scope, expected);
                 }
                 self.unresolved_expr("cannot translate this primed expression".into())
             }

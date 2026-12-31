@@ -100,3 +100,71 @@ Good == x = 0 \/ (x <= 2 /\ y = x + 1)
 ====";
     check_successors(source, 3);
 }
+
+#[test]
+fn nested_primed_helpers_read_the_new_state() {
+    let source = r"---- MODULE Nested ----
+EXTENDS Naturals
+VARIABLES x, y, z
+Init == x = 0 /\ y = 0 /\ z = 0
+Value(n) == IF x = n THEN x ELSE 0
+Total == Value(1) + Value(2)
+Outer(i) == Total + Value(i)
+Next == x' \in 1..2 /\ y' = Outer(1)' /\ z' = Total'
+Good == y = x + Value(1) /\ z = x
+====";
+    check_successors(source, 3);
+}
+
+#[test]
+fn primed_guard_observes_the_updated_membership() {
+    let source = r"---- MODULE Nominate ----
+EXTENDS Naturals
+VARIABLES retired, loc
+Init == retired = {} /\ loc = 1
+Stay(p,n) == IF loc = n /\ p \notin retired THEN 1 ELSE 0
+Remaining(n) == Stay(1,n) + Stay(2,n)
+Next == \/ /\ retired' = {1} /\ UNCHANGED loc /\ Remaining(1)' = 1
+        \/ /\ retired' = {2} /\ UNCHANGED loc /\ Remaining(1)' = 1
+Good == Remaining(1) >= 1
+====";
+    check_successors(source, 3);
+}
+
+#[test]
+fn nested_successor_reads_require_a_bound_field_only_on_demand() {
+    let source = r"---- MODULE Partial ----
+VARIABLES x, y
+Init == x = TRUE /\ y = FALSE
+Read == x
+Guard == IF FALSE THEN Read ELSE TRUE
+Test == y' = TRUE /\ Guard'
+Next == UNCHANGED <<x, y>>
+Good == ENABLED Test
+====";
+    for optimize in [true, false] {
+        for demanded in [false, true] {
+            let src =
+                if demanded { source.replace("IF FALSE", "IF TRUE") } else { source.to_owned() };
+            let out = migrate_str(
+                &src,
+                Some("INIT Init NEXT Next INVARIANT Good"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("partial.spock", &out.code, None).unwrap();
+            let result = check(&p, &Options { workers: 1, ..Options::exact() });
+            if demanded {
+                assert!(
+                    matches!(result.outcome, Outcome::Error { .. }),
+                    "{:?}\n{}",
+                    result.outcome,
+                    out.code
+                );
+            } else {
+                assert_eq!(result.outcome, Outcome::Ok, "{}", out.code);
+            }
+        }
+    }
+}
