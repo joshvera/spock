@@ -3666,26 +3666,28 @@ impl<'a> Emitter<'a> {
                                 .map(String::as_str)
                                 .collect();
                             unsaid.sort_unstable();
-                            let tuple_has_bound_var = match &view.kind {
-                                ExprKind::TupleLit(items) if !items.is_empty() => {
-                                    items.iter().all(|it| {
-                                        matches!(&it.kind, ExprKind::Ident(n)
-                                            if self.var_set.contains(n.as_str())
-                                                && !scope.locals.contains_key(n))
-                                            || self.constant_fair_view(it, tscope)
-                                    }) && items.iter().any(|it| {
-                                        matches!(&it.kind, ExprKind::Ident(n)
-                                            if self.var_set.contains(n.as_str())
-                                                && !scope.locals.contains_key(n)
-                                                && Self::binds_field(&expanded, n))
-                                    })
-                                }
-                                _ => false,
+                            let is_bare_var = |e: &Expr| {
+                                matches!(&e.kind, ExprKind::Ident(n)
+                                    if self.var_set.contains(n.as_str())
+                                        && !scope.locals.contains_key(n))
                             };
-                            if tuple_has_bound_var {
-                                None
-                            } else {
+                            let bare_var_or_tuple = is_bare_var(view)
+                                || matches!(&view.kind, ExprKind::TupleLit(items)
+                                if !items.is_empty()
+                                    && items.iter().all(|it| {
+                                        is_bare_var(it) || self.constant_fair_view(it, tscope)
+                                    }));
+                            let mut assigned_primes = HashSet::new();
+                            let has_dup_prime = split_conjuncts(&expanded).iter().any(|c| {
+                                matches!(&c.kind, ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _)
+                                    if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner)
+                                        if matches!(&inner.kind, ExprKind::Ident(v)
+                                            if !assigned_primes.insert(v.as_str()))))
+                            });
+                            if !bare_var_or_tuple || has_dup_prime {
                                 unsaid.first().map(|s| (*s).to_owned())
+                            } else {
+                                None
                             }
                         }
                     {
