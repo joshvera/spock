@@ -445,13 +445,58 @@ impl ModuleLoader {
 
     fn graph(&self, root: &str) -> Result<Vec<TlaModule>, String> {
         let mut ordered = Vec::new();
-        self.visit(root, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
+        let private = self.check_flattened_names(root)?;
+        self.visit(root, &private, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
         Ok(ordered)
+    }
+
+    // Check the entire unqualified namespace before merging drops duplicates,
+    // including WITH imports whose bodies will only be expanded later. A public
+    // path through a diamond wins over a LOCAL path to the same declaration.
+    fn check_flattened_names(&self, root: &str) -> Result<HashSet<String>, String> {
+        let mut public = BTreeMap::new();
+        let mut todo = vec![(root, true)];
+        while let Some((id, exported)) = todo.pop() {
+            if is_stdlib_module(id) || public.get(id).is_some_and(|&old| old || !exported) {
+                continue;
+            }
+            public.insert(id, exported);
+            let module = self.get(id)?;
+            todo.extend(module.extends.iter().map(|name| (name.as_str(), exported)));
+            for inst in module.instances.iter().filter(|i| i.alias.is_none()) {
+                todo.push((&inst.module, exported && !inst.is_local));
+            }
+        }
+
+        let mut declarations = HashMap::new();
+        let mut private = HashSet::new();
+        for (id, exported) in public {
+            let module = self.get(id)?;
+            if !exported {
+                private.insert(id.to_owned());
+            }
+            let locals: HashSet<_> = module
+                .defs
+                .iter()
+                .filter(|d| d.is_local || !exported)
+                .map(|d| d.name.as_str())
+                .collect();
+            for name in collect_top_declared_names(module).into_keys() {
+                let local = locals.contains(name.as_str());
+                if let Some((other, other_local)) = declarations.insert(name.clone(), (id, local))
+                    && (local || other_local)
+                {
+                    return Err(format!("LOCAL {name} conflicts across modules {other} and {id}"));
+                }
+            }
+        }
+        Ok(private)
     }
 
     fn visit(
         &self,
         id: &str,
+        private: &HashSet<String>,
         active: &mut HashSet<String>,
         done: &mut HashSet<String>,
         ordered: &mut Vec<TlaModule>,
@@ -471,7 +516,7 @@ impl ModuleLoader {
             .map(|i| &i.module);
         for name in &module.extends {
             if !is_stdlib_module(name) {
-                self.visit(name, active, done, ordered)?;
+                self.visit(name, private, active, done, ordered)?;
             }
         }
         for name in instances {
@@ -479,18 +524,10 @@ impl ModuleLoader {
                 continue;
             }
             let start = ordered.len();
-            self.visit(name, active, done, ordered)?;
+            self.visit(name, private, active, done, ordered)?;
             // An unaliased INSTANCE implicitly substitutes matching outer
             // definitions. Record this before merging drops the VARIABLEs.
             let imported = &mut ordered[start..];
-            // Merging drops duplicate names. A private definition is never
-            // an implicit substitution for a declaration in the caller.
-            let parent = collect_top_declared_names(module);
-            for d in imported.iter().flat_map(|m| &m.defs) {
-                if d.is_local && parent.contains_key(&d.name) {
-                    return Err(format!("INSTANCE {name}: LOCAL {} conflicts with caller", d.name));
-                }
-            }
             let names: Vec<_> = imported
                 .iter()
                 .flat_map(|m| &m.variables)
@@ -505,7 +542,16 @@ impl ModuleLoader {
         }
         active.remove(id);
         done.insert(id.to_owned());
-        ordered.push(module.clone());
+        let mut module = module.clone();
+        if private.contains(id) {
+            for def in &mut module.defs {
+                def.is_local = true;
+            }
+            for inst in &mut module.instances {
+                inst.is_local = true;
+            }
+        }
+        ordered.push(module);
         Ok(())
     }
 }
@@ -1216,19 +1262,6 @@ fn expand_single_instance(
     let mut to_emit = Vec::new();
     let mut internal_param_ops: HashMap<String, String> = HashMap::new();
     for d in &sub.defs {
-        // Check before either the variable or definition shadowing path
-        // can discard the private binding used by the instance's body.
-        if d.is_local
-            && inst.alias.is_none()
-            && (parent_vars.contains(&d.name)
-                || parent_defs.contains(&d.name)
-                || parent_consts.contains(&d.name))
-        {
-            return Err(format!(
-                "INSTANCE {}: LOCAL {} conflicts with caller",
-                inst.module, d.name
-            ));
-        }
         if inst.alias.is_none()
             && let Some(orig) = sub_origins.get(&d.name)
         {
@@ -1256,7 +1289,8 @@ fn expand_single_instance(
             }
             continue;
         }
-        if d.params.is_empty()
+        if !d.is_local
+            && d.params.is_empty()
             && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
             && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
         {
@@ -1316,6 +1350,8 @@ fn expand_single_instance(
         !parent_vars.contains(target) || !targets.insert(target)
     });
     for (prefixed, mut d) in to_emit {
+        // Keep the alias visible inside this module, but do not re-export it.
+        d.is_local |= inst.is_local;
         let mut local_map = sub_map.clone();
         for p in &d.params {
             local_map.remove(&p.name);
@@ -1603,6 +1639,27 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) -> Result<()
     Ok(())
 }
 
+// Ignore source spans and substitution order, but never equate identifiers
+// by spelling. Two callers can each bind Foo to a different value.
+fn same_literal(a: &Expr, b: &Expr) -> bool {
+    use ExprKind::*;
+    match (&a.kind, &b.kind) {
+        (Bool(x), Bool(y)) => x == y,
+        (Int(x), Int(y)) => x == y,
+        (Str(x), Str(y)) => x == y,
+        (TupleLit(xs), TupleLit(ys)) | (SetLit(xs), SetLit(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_literal(x, y))
+        }
+        (RecordLit(xs), RecordLit(ys)) => same_bindings(xs, ys),
+        _ => false,
+    }
+}
+
+fn same_bindings(xs: &[(String, Expr)], ys: &[(String, Expr)]) -> bool {
+    xs.len() == ys.len()
+        && xs.iter().all(|(k, x)| ys.iter().any(|(l, y)| k == l && same_literal(x, y)))
+}
+
 fn expand_aliased_instances_rec(
     merged: &mut TlaModule,
     loader: &ModuleLoader,
@@ -1622,7 +1679,7 @@ fn expand_aliased_instances_rec(
     let mut unaliased_def_names: Vec<String> = Vec::new();
     let mut unaliased_aliases: Vec<String> = Vec::new();
 
-    for inst in &instances {
+    for (index, inst) in instances.iter().enumerate() {
         if is_stdlib_module(&inst.module) {
             continue;
         }
@@ -1631,6 +1688,26 @@ fn expand_aliased_instances_rec(
             continue;
         }
         let (sub, sub_origins) = load_instance_module(&inst.module, loader, visited)?;
+        // Coalesce a diamond only if every formal has an explicit literal
+        // value. Prefer a public import when both paths exist.
+        if inst.alias.is_none()
+            && inst.params.is_empty()
+            && sub
+                .constants
+                .iter()
+                .map(|c| &c.name)
+                .chain(&sub.variables)
+                .all(|name| inst.substitutions.iter().any(|(k, _)| k == name))
+            && instances.iter().enumerate().any(|(j, other)| {
+                (other.is_local, j) < (inst.is_local, index)
+                    && other.module == inst.module
+                    && other.alias.is_none()
+                    && other.params.is_empty()
+                    && same_bindings(&inst.substitutions, &other.substitutions)
+            })
+        {
+            continue;
+        }
         let expanded = expand_single_instance(
             inst,
             &sub,
@@ -3954,6 +4031,8 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
                         "operator_definition" => {
                             let mut def = lower_op_def(ch, src, true);
                             if recursive_names.contains_key(def.name.as_str()) {
+                                // The preceding public RECURSIVE declaration exports the name.
+                                def.is_local = false;
                                 def.is_recursive = true;
                             }
                             defs.push(def);
@@ -3961,6 +4040,8 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
                         "function_definition" => {
                             let mut def = lower_func_def(ch, src, true);
                             if recursive_names.contains_key(def.name.as_str()) {
+                                // The preceding public RECURSIVE declaration exports the name.
+                                def.is_local = false;
                                 def.is_recursive = true;
                             }
                             defs.push(def);

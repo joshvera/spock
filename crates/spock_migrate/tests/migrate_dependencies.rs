@@ -610,3 +610,130 @@ fn revision_let_instance_uses_the_callers_tail() {
         check_revision_model(&files, false);
     }
 }
+
+#[test]
+fn revision_private_definition_clashes_across_import_paths() {
+    // TLC 2.19 exits 12 for each. Flattening used to prove all five.
+    for (imports, defs, predicate) in [
+        (", Sub", "Helper == 1", "Val = 1"),
+        (", Other", "INSTANCE Sub", "Helper = 100"),
+        ("", "INSTANCE Sub\nINSTANCE Other", "Val = 1"),
+        (", Mid", "Helper == 1", "MidVal = 1"),
+        (", Mid", "Helper == 1\nINSTANCE Sub", "MidVal = 1"),
+    ] {
+        let files = collection_model("paths", imports, defs, predicate, "");
+        files.write(
+            "Sub",
+            "---- MODULE Sub ----\nEXTENDS Integers\nLOCAL Helper == 100\nVal == Helper\n====",
+        );
+        files.write("Other", "---- MODULE Other ----\nEXTENDS Integers\nHelper == 1\n====");
+        files.write(
+            "Mid",
+            "---- MODULE Mid ----\nEXTENDS Integers\nINSTANCE Sub\nMidVal == Val\n====",
+        );
+        files.rejects("LOCAL Helper");
+    }
+}
+
+#[test]
+fn revision_private_definition_clashes_with_root_or_inherited_variable() {
+    // TLC 2.19 exits 12. Val is 99 and v is 0.
+    for (dep, defs, predicate) in
+        [("Sub", "VARIABLES x, v", "Val = 0"), ("Other", "VARIABLE x\nINSTANCE Sub", "v = 99")]
+    {
+        let files = Modules::new("paths_var");
+        files.write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nLOCAL v == 99\nVal == v\n====");
+        files.write("Other", "---- MODULE Other ----\nVARIABLE v\n====");
+        files.write("Wrapper",&format!("---- MODULE Wrapper ----\nEXTENDS Integers, {dep}\n{defs}\nInit == x = 0 /\\ v = 0\nNext == x' = x /\\ v' = v\nInv == x = 0 => {predicate}\n===="));
+        fs::write(files.0.join("Wrapper.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        files.rejects("LOCAL v");
+    }
+}
+
+#[test]
+fn revision_private_definitions_clash_between_plain_instances() {
+    // TLC 2.19 exits 12. Val1 is 100.
+    let files = collection_model(
+        "two_plain",
+        "",
+        "INSTANCE Sub1\nINSTANCE Sub2",
+        "Val1 = 200 /\\ Val2 = 200",
+        "",
+    );
+    for i in [1, 2] {
+        files.write(&format!("Sub{i}"),&format!("---- MODULE Sub{i} ----\nEXTENDS Integers\nLOCAL Helper == {i}00\nVal{i} == Helper\n===="));
+    }
+    files.rejects("LOCAL Helper");
+}
+
+#[test]
+fn revision_private_number_sets_survive_parent_declarations() {
+    // TLC 2.19 exits 0, 1 distinct and 2 generated in both cases.
+    for (set, value, parent, cfg) in [
+        ("Nat", "5", "MySet == {1,2}", ""),
+        ("Int", "(-5)", "CONSTANT MySet", "CONSTANT MySet = {1,2}"),
+    ] {
+        let files = collection_model(
+            "private_set",
+            "",
+            &format!("{parent}\nA == INSTANCE Sub"),
+            "A!Val",
+            cfg,
+        );
+        files.write("Sub",&format!("---- MODULE Sub ----\nEXTENDS Integers\nLOCAL MySet == {set}\nVal == {value} \\in MySet\n===="));
+        check_revision_model(&files, true);
+    }
+}
+
+#[test]
+fn revision_identical_instances_in_a_diamond_share_the_definition() {
+    // TLC 2.19 exits 0, 1 distinct and 2 generated.
+    for prefix in ["", "LOCAL "] {
+        let files = collection_model("same_with", ", H1, H2", "", "Val1 = 6 /\\ Val2 = 6", "");
+        files
+            .write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nCONSTANT c\nFoo == c + 1\n====");
+        for i in [1, 2] {
+            files.write(&format!("H{i}"),&format!("---- MODULE H{i} ----\nEXTENDS Integers\n{prefix}INSTANCE Sub WITH c <- 5\nVal{i} == Foo\n===="));
+        }
+        check_revision_model(&files, true);
+    }
+}
+
+#[test]
+fn revision_local_imports_are_internal_to_the_alias() {
+    // TLC 2.19 exits 0 for A!MidPub and 150 for the private paths.
+    for (leaf, import, path) in [
+        ("Pub == 1", "INSTANCE Leaf", "Pub"),
+        ("CONSTANT c\nPub == c", "INSTANCE Leaf WITH c <- 1", "Pub"),
+        ("Pub == 1", "B == INSTANCE Leaf", "B!Pub"),
+    ] {
+        for op in ["MidPub", path] {
+            let files = collection_model(
+                "local_import",
+                "",
+                "A == INSTANCE Mid",
+                &format!("A!{op} = 1"),
+                "",
+            );
+            files.write("Leaf", &format!("---- MODULE Leaf ----\n{leaf}\n===="));
+            files.write(
+                "Mid",
+                &format!("---- MODULE Mid ----\nLOCAL {import}\nMidPub == {path}\n===="),
+            );
+            if op == "MidPub" {
+                check_revision_model(&files, true);
+            } else {
+                let result = files.migrate().unwrap();
+                assert!(result.typecheck_errors.iter().any(|e| e.contains("Pub")), "{result:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn revision_public_recursive_declaration_exports_the_local_body() {
+    // TLC 2.19 exits 0, 1 distinct and 2 generated. RECURSIVE declares F publicly.
+    let files = collection_model("recursive_export", "", "A == INSTANCE Sub", "A!F(3) = 6", "");
+    files.write("Sub","---- MODULE Sub ----\nEXTENDS Integers\nRECURSIVE F(_)\nLOCAL F(n) == IF n = 0 THEN 0 ELSE n + F(n - 1)\nPub == F(3)\n====");
+    check_revision_model(&files, true);
+}
