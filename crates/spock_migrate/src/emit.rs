@@ -228,6 +228,15 @@ pub(super) fn emit_configured(
     let env = crate::infer::infer_module(&selected, cfg);
     let output = emit_layout(&selected, cfg, &env, opts, Some(module));
     if !output.typecheck_errors.is_empty()
+        && let Some(fixed) = crate::configured_records::comparisons(&selected, cfg)
+    {
+        let env = crate::infer::infer_module(&fixed, cfg);
+        let retry = emit_layout(&fixed, cfg, &env, opts, None);
+        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            return retry;
+        }
+    }
+    if !output.typecheck_errors.is_empty()
         && let Some(indexed) = indexed_set_rows(&selected)
     {
         let env = crate::infer::infer_module(&indexed, cfg);

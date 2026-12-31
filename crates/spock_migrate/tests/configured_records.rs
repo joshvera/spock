@@ -121,3 +121,40 @@ Bad == ~item.on"#);
         matches!(r.outcome,Outcome::InvariantViolated{name,trace,..} if name.ends_with("bad") && trace.len()==2)
     );
 }
+
+#[test]
+fn comparison_dispatch_never_orders_model_values_in_the_equality_mode() {
+    let src = r#"---- MODULE Modes ----
+EXTENDS Naturals
+CONSTANTS Mode, Values, Nil
+VARIABLE v
+Accept(x, y) == \/ x = Nil
+                \/ CASE Mode = "gt" -> x > y
+                     [] Mode = "eq" -> x = y
+                     [] OTHER -> FALSE
+Init == v = Nil
+Next == \E a \in Values : v' = a
+TypeOK == v \in Values \cup {Nil}
+Good == Accept(v,v)
+===="#;
+    let cfg = "CONSTANTS Mode = \"eq\" Values = {a,b} Nil = Nil\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Good\n";
+    for optimize in [false, true] {
+        let out = migrate_str(src, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+            .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let run = |s: &str| {
+            let p = spock_types::load("probe.spock", s, None).unwrap();
+            check(&p, &Options { workers: 1, ..Options::exact() })
+        };
+        let report = run(&out.code);
+        assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+        assert_eq!(report.distinct, 3);
+        let changed = out.code.replace("const MODE = \"eq\"", "const MODE = \"gt\"");
+        assert!(
+            matches!(run(&changed).outcome, Outcome::AssumptionViolated { .. }),
+            "{}",
+            out.code
+        );
+    }
+}

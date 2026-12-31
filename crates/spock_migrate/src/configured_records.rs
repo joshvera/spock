@@ -373,6 +373,97 @@ fn fold(
     })
 }
 
+/// A CASE dispatching among comparisons can legally compare model values
+/// for equality while its numeric ordering branches are unreachable. Avoid
+/// constraining the parameters to Int from those branches. Require a single
+/// configured selector and first-order comparisons with no local binders.
+pub(super) fn comparisons(module: &TlaModule, cfg: &TlcConfig) -> Option<TlaModule> {
+    use ExprKind::*;
+    use InfixOp::*;
+    let mut out = None;
+    let mut pinned = HashSet::new();
+    for c in module.constants.iter().filter(|c| c.arity == 0) {
+        let mut bindings = cfg.constants.iter().filter(|b| b.name == c.name);
+        let Some(binding) = bindings.next() else { continue };
+        let AssignKind::Value(CfgVal::Str(value)) = &binding.kind else { continue };
+        if binding.module.is_some() || bindings.next().is_some() {
+            continue;
+        }
+        for (index, def) in module.defs.iter().enumerate() {
+            if def.params.iter().any(|p| p.name == c.name) {
+                continue;
+            }
+            let operand = |x: &Expr| {
+                let Ident(n) = &x.kind else { return false };
+                def.params.iter().any(|p| p.arity == 0 && &p.name == n)
+            };
+            let compare = |e: &Expr| {
+                matches!(&e.kind, Bool(_))
+                    || matches!(&e.kind, Infix(Eq | Neq | Lt | Gt | Le | Ge, x, y) if operand(x) && operand(y))
+            };
+            let select = |e: &Expr| -> Option<Expr> {
+                let Case { arms, other } = &e.kind else { return None };
+                if !other.as_deref().is_none_or(compare) {
+                    return None;
+                }
+                let mut chosen = None;
+                for (guard, body) in arms {
+                    let Infix(Eq, x, y) = &guard.kind else { return None };
+                    let (Ident(name), Str(label)) = (&x.kind, &y.kind) else { return None };
+                    if *name != c.name || !compare(body) {
+                        return None;
+                    }
+                    if label == value && chosen.replace(body).is_some() {
+                        return None;
+                    }
+                }
+                chosen.or(other.as_deref()).cloned()
+            };
+            let current = out.as_ref().unwrap_or(module);
+            let body = &current.defs[index].body;
+            let mut changed = false;
+            let replacement = match &body.kind {
+                Case { .. } => {
+                    let Some(v) = select(body) else {
+                        continue;
+                    };
+                    v
+                }
+                DisjList(_) | ConjList(_) | Infix(Or | And, _, _) => {
+                    let result = map_expr_children_mut(body, &mut |e| {
+                        if let Some(v) = select(e) {
+                            changed = true;
+                            v
+                        } else {
+                            e.clone()
+                        }
+                    });
+                    if !changed {
+                        continue;
+                    }
+                    result
+                }
+                _ => continue,
+            };
+            let modified = out.get_or_insert_with(|| module.clone());
+            modified.defs[index].body = replacement;
+            if pinned.insert(c.name.clone()) {
+                let span = def.span;
+                let expr = Expr::new(
+                    Infix(
+                        Eq,
+                        Box::new(Expr::new(Ident(c.name.clone()), span)),
+                        Box::new(Expr::new(Str(value.clone()), span)),
+                    ),
+                    span,
+                );
+                modified.assumes.push(AssumeDecl { name: None, expr, span });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
