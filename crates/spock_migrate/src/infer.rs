@@ -5755,14 +5755,38 @@ fn infer_expr(
                 solver.previous_value = outer;
                 let unified_v = if matches!(upd.path.last(), Some(ExceptStep::Field(_))) {
                     solver.unify_field(&cur, &vt, env)
+                } else if !solver.string_enums
+                    && let Ty::Sum(name) = &cur
+                    && env.find_sum_variant(name, &solver.resolve(&vt)).is_some()
+                {
+                    // Store an injected variant without widening the source
+                    // parameter (it may also index a map or enter a set).
+                    cur
                 } else {
                     solver.unify(&cur, &vt)
                 };
                 if upd.path.len() == 1
                     && matches!(upd.path[0], ExceptStep::Index(_))
-                    && let Ty::Map(mk, _) = solver.resolve(&bt)
+                    && let Ty::Map(mk, old) = solver.resolve(&bt)
                 {
-                    solver.unify(&bt, &Ty::Map(mk, Box::new(unified_v)));
+                    // A map initialized with a string sentinel can later store
+                    // model values. A string and an identically spelled atom
+                    // are distinct TLA+ values, so tag both on the layout retry.
+                    if !solver.string_enums
+                        && solver.pass > 0
+                        && let ExprKind::Ident(name) = &base.kind
+                        && var_set.contains(name)
+                        && !locals.contains_key(name)
+                        && !env.typeok_covered_vars.contains(name)
+                        && let Ty::Var(id) = &bt
+                        && let next = solver.resolve_head(&vt)
+                        && matches!((&*old, &next), (Ty::Str, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str))
+                    {
+                        let ty = find_or_create_sum_type(&old, &next, "entry", env);
+                        solver.bind(*id, Ty::Map(mk, Box::new(ty)));
+                    } else {
+                        solver.unify(&bt, &Ty::Map(mk, Box::new(unified_v)));
+                    }
                 }
             }
             solver.resolve(&bt)

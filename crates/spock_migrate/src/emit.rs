@@ -520,7 +520,10 @@ fn emit_layout(
         && (!env.atom_types.is_empty()
             || env.vars.values().any(|ty| matches!(ty, Ty::Str | Ty::Struct(_))));
     let mixed_state = !env.atom_types.is_empty()
-        && env.vars.values().any(|ty| matches!(ty, Ty::Str | Ty::Atom(_)));
+        && env.vars.values().any(|ty| {
+            matches!(ty, Ty::Str | Ty::Atom(_))
+                || matches!(ty, Ty::Map(_, v) if matches!(&**v, Ty::Str | Ty::Atom(_)))
+        });
     if !typecheck_errors.is_empty()
         && em.unsupported_errors.is_empty()
         && (!env.enums.is_empty() || (original.is_some() && (mixed_fields || mixed_state)))
