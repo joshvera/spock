@@ -3270,7 +3270,6 @@ fn type_from_set_expr(
             // singleton demonstrates the range is too small. Both original
             // domains are still checked at every membership site.
             for (record, singleton) in [(&lt, rhs), (&rt, lhs)] {
-                let Ty::Struct(sn) = record else { continue };
                 let ExprKind::SetLit(items) = &singleton.kind else { continue };
                 let [item] = items.as_slice() else { continue };
                 let item = match &item.kind {
@@ -3284,6 +3283,24 @@ fn type_from_set_expr(
                     _ => item,
                 };
                 let ExprKind::RecordLit(values) = &item.kind else { continue };
+                // A singleton tag-only record can extend storage for a
+                // named union of record sets. Its original domain is still
+                // enumerated from the arms, excluding the extra constructor.
+                if let Ty::TaggedEnum(name) = record
+                    && let Some(tagged) = env.tagged_enums.get_mut(name)
+                    && let [(field, Expr { kind: ExprKind::Str(tag), .. })] = values.as_slice()
+                    && field == &tagged.tag_field
+                {
+                    let ctor = format!("{}{}", to_pascal(field), to_variant_name(tag));
+                    if !tagged.variants.iter().any(|v| &v.tla_tag == tag || v.ctor_name == ctor) {
+                        tagged.variants.push(TaggedVariant {
+                            tla_tag: tag.clone(),
+                            ctor_name: ctor,
+                            fields: Vec::new(),
+                        });
+                    }
+                }
+                let Ty::Struct(sn) = record else { continue };
                 let Some(sd) = env.structs.get(sn) else { continue };
                 if sd.fields.len() != values.len()
                     || !sd.fields.iter().all(|(k, _)| values.iter().any(|(f, _)| k == f))
