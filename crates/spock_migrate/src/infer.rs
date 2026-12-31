@@ -2463,7 +2463,21 @@ fn discover_named_types(
         }
         // Range expression: `0 .. N - 1` -> `type Node = 0..N;`, `1..2` -> `type ProcSet = 1..=2;`
         if let Some(range_ty) = try_range_type(&def.body, defs_by_name, env) {
-            let alias = to_pascal(&def.name);
+            let mut alias = to_pascal(&def.name);
+            // An ordinary TLA+ range such as Seq == 1..N must not shadow
+            // Spock's sequence type. Reserve names of later definitions too.
+            if matches!(
+                alias.as_str(),
+                "Bool" | "Int" | "Nat" | "Set" | "Map" | "Seq" | "Option" | "Temporal" | "Fairness"
+            ) {
+                alias.push_str("Range");
+                while env.aliases.contains_key(&alias)
+                    || module.defs.iter().any(|d| to_pascal(&d.name) == alias)
+                    || env.atom_types.values().any(|a| a.spock_name == alias)
+                {
+                    alias.push('_');
+                }
+            }
             env.aliases.insert(alias.clone(), range_ty);
             env.set_def_types.insert(def.name.clone(), Ty::Alias(alias));
             continue;

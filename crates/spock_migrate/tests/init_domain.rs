@@ -93,3 +93,27 @@ Next == UNCHANGED x
         assert_eq!(report.distinct as u64, 4);
     }
 }
+
+#[test]
+fn named_ranges_avoid_builtins_and_later_declarations() {
+    let module = r"---- MODULE Packet ----
+EXTENDS Naturals
+VARIABLES a,b
+Seq == 1..3
+SeqRange == 4..5
+Init == a \in Seq /\ b \in SeqRange
+Next == UNCHANGED <<a,b>>
+Good == a < b
+====";
+    for optimize in [true, false] {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
+        let out =
+            migrate_str(module, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let program = spock_types::load("packet.spock", &out.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+        assert_eq!(report.distinct as u64, 6);
+    }
+}
