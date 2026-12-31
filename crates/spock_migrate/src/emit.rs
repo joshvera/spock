@@ -5241,7 +5241,7 @@ impl<'a> Emitter<'a> {
             }
             let mut stmts = Vec::new();
             let mut inner = scope.clone();
-            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs, cur_body);
+            let (eager_defs, lazy_map) = self.action_let_bindings(&all_defs, cur_body, &[]);
             if !lazy_map.is_empty() {
                 for (g, refs) in &mut pending_guards {
                     *g = subst_expr(g, &lazy_map);
@@ -6533,7 +6533,8 @@ impl<'a> Emitter<'a> {
                 defs.extend(more);
                 cur_body = *body;
             }
-            let (zero_arg_defs, lazy) = self.action_let_bindings(&defs, &cur_body);
+            let (zero_arg_defs, lazy) =
+                self.action_let_bindings(&defs, &cur_body, &flat[..let_idx]);
             let body = if lazy.is_empty() { cur_body } else { subst_expr(&cur_body, &lazy) };
             let mut hoisted = Vec::new();
             let mut rest = Vec::new();
@@ -16172,6 +16173,7 @@ impl<'a> Emitter<'a> {
         &self,
         defs: &'d [OpDef],
         body: &Expr,
+        preceding: &[Expr],
     ) -> (Vec<&'d OpDef>, HashMap<String, Expr>) {
         // Work backwards from the action, including guards. An unused
         // definition can hide a failing choice arbitrarily far down a call
@@ -16195,7 +16197,35 @@ impl<'a> Emitter<'a> {
                 ExprKind::FuncApply { base, .. }
                 if matches!(&base.kind, ExprKind::Ident(n)
                     if matches!(self.env.vars.get(n), Some(Ty::Map(..) | Ty::Seq(_)))));
-            if partial_read
+            // A successful strict guard already evaluated the same read.
+            // Keep its LET binding shared. Inlining every dependent helper
+            // can otherwise multiply the size of a handler exponentially.
+            let already_read = partial_read
+                && preceding.iter().any(|guard| {
+                    if is_action_expr(guard, self.env) {
+                        return false;
+                    }
+                    let ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, lhs, _) = &guard.kind else {
+                        return false;
+                    };
+                    let mut read = lhs.as_ref();
+                    while let ExprKind::FieldAccess(base, _) = &read.kind {
+                        read = base;
+                    }
+                    fn indexed_name(expr: &Expr) -> Option<(&str, &str)> {
+                        let ExprKind::FuncApply { base, args } = &expr.kind else { return None };
+                        let [index] = args.as_slice() else { return None };
+                        match (&base.kind, &index.kind) {
+                            (ExprKind::Ident(map), ExprKind::Ident(key)) => Some((map, key)),
+                            _ => None,
+                        }
+                    }
+                    indexed_name(read).is_some_and(|(map, key)| {
+                        indexed_name(&def.body) == Some((map, key))
+                            && !defs.iter().any(|d| d.name == key || d.name == map)
+                    })
+                });
+            if (partial_read && !already_read)
                 || refs.iter().any(|name| lazy.contains_key(name))
                 || self.expr_may_choose(&def.body, 0)
             {

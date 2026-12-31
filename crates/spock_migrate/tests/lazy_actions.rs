@@ -87,3 +87,39 @@ Bound == key < 3
         }
     }
 }
+
+#[test]
+fn a_previously_demanded_state_lookup_stays_shared_through_action_lets() {
+    let source = r#"---- MODULE Shared ----
+EXTENDS Naturals
+VARIABLES m, key
+Init == m = [i \in 1..1 |-> [n |-> 1]] /\ key = 1
+Next == /\ m[key].n # 0
+        /\ LET res == m[key]
+               a == res.n + res.n
+               b == a + a
+               c == b + b
+           IN /\ key' = c + c
+              /\ UNCHANGED m
+Bound == key < 16
+===="#;
+    for optimize in [false, true] {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Bound";
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let out = migrate_str(source, Some(cfg), &opts).unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}", out.typecheck_errors);
+        assert_eq!(out.code.matches("self.m[self.key]").count(), 2, "{}", out.code);
+        let p = spock_types::load("shared.spock", &out.code, None).unwrap();
+        assert!(matches!(check(&p, &Options::exact()).outcome,
+            Outcome::InvariantViolated {trace,..} if trace.len()==2));
+
+        let guarded = source
+            .replace("key = 1", "key = 0")
+            .replace("m[key].n # 0", "(IF key = 1 THEN m[key].n # 0 ELSE TRUE)")
+            .replace("key' = c + c", "key' = IF key = 0 THEN 1 ELSE c + c");
+        let out = migrate_str(&guarded, Some(cfg), &opts).unwrap();
+        let p = spock_types::load("guarded.spock", &out.code, None).unwrap();
+        assert!(matches!(check(&p, &Options::exact()).outcome,
+            Outcome::InvariantViolated {trace,..} if trace.len()==3));
+    }
+}
