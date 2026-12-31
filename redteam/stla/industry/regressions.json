@@ -7568,6 +7568,133 @@
       "status": "clean-match",
       "reference": 0,
       "extended": true
+    },
+    "1c354f3242852760c588": {
+      "project": "informalsystems/modelator-py",
+      "module": "tests/resource/TlcTraceParse.tla",
+      "config": "tests/resource/TlcTraceParse.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "35b393510dcdaee39cab": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/StopToken.tla",
+      "config": "formal/tla/StopTokenNonBlocking.cfg",
+      "status": "early-witness",
+      "reference": 12
+    },
+    "36c81d1417087e39bb20": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_4node_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "3d09b0aa74cbc5345d49": {
+      "project": "informalsystems/modelator-py",
+      "module": "tests/resource/TlcMultipleTraceParse.tla",
+      "config": "tests/resource/TlcMultipleTraceParse.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "53824275ad20377794a5": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence7.tla",
+      "config": "rollcall/tla/Presence7_w1.cfg",
+      "status": "witness-match",
+      "reference": 12
+    },
+    "6302d91b104754a0d276": {
+      "project": "nvidia/hyperflare-inference",
+      "module": "verification/helios-lifecycle/CacheOwnership.tla",
+      "config": "verification/helios-lifecycle/CacheOwnership.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "65fefe69d44bec4c0aca": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_symmetric_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "7e5de8d5d8f7985818af": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/StopToken.tla",
+      "config": "formal/tla/StopToken.cfg",
+      "status": "clean-match",
+      "reference": 0
+    },
+    "8801c88a41ab4dbdde32": {
+      "project": "supabase/realtime",
+      "module": "rollcall/tla/Presence7.tla",
+      "config": "rollcall/tla/Presence7_live.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true
+    },
+    "8da3156f3f30ad9898b3": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_asymmetric_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "99ea01cb7f80949d297c": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_reconfig_bfs.cfg",
+      "status": "early-witness",
+      "reference": 11
+    },
+    "9aa8b5916aaf683c15fc": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_asymmetric_p2_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "bef29f5bc4fd97441916": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_853/kraft_kip_853.tla",
+      "config": "kraft/kip_853/kip853_issue1_partial_partition_livelock.cfg",
+      "status": "early-witness",
+      "reference": 12
+    },
+    "d2d5445061b4c292132a": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_4node_safety.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "d66754aa7bf5dd5f1ba5": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_issue2_lease_deadlock.cfg",
+      "status": "early-witness",
+      "reference": 11
+    },
+    "f2ae592af4f83e6fffca": {
+      "project": "vanlightly/kafka-tlaplus",
+      "module": "kraft/kip_996/kraft_kip_996.tla",
+      "config": "kraft/kip_996/kip996_asymmetric.cfg",
+      "status": "unreduced-deadlock",
+      "reference": 11,
+      "extended": true
+    },
+    "fdf8c0aefe35940757bc": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/StopToken.tla",
+      "config": "formal/tla/StopTokenNonAtomic.cfg",
+      "status": "early-witness",
+      "reference": 12
     }
   }
 }
