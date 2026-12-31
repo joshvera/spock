@@ -666,7 +666,6 @@ fn load_instance_module(
     }
     let mut sub = merge_extended_modules(loader.graph(inst_module)?);
     expand_aliased_instances_rec(&mut sub, loader, visited)?;
-    strip_unexpanded_let_instances(&mut sub);
     visited.remove(inst_module);
     Ok(sub)
 }
@@ -1083,13 +1082,11 @@ fn expand_aliased_instances_rec(
         )?;
     }
 
-    // Resolve lexical `INSTANCE TLC` aliases (top-level and `LET`) before inlining/hoisting
-    // moves expressions across `LET` boundaries, then strip remaining unexpanded `!instance!` defs.
-    strip_unexpanded_let_instances(merged);
-
     // Lower higher-order operator calls (e.g. `ChooseOne(S, LAMBDA x : ...)`) and hoist recursive
     // `LET f[x \in S] == ... f[y] ...` definitions into top-level recursive functions, and inline
     // non-recursive parameterized `LET F(x, y) == body IN tail` definitions.
+    // `inline_higher_order_ops` starts by resolving lexical `INSTANCE TLC` aliases and stripping
+    // unexpanded `!instance!` sentinels once.
     inline_higher_order_ops(merged);
     inline_let_op_defs(merged);
     hoist_recursive_let_funcs(merged);
