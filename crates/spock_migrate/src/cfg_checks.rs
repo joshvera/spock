@@ -277,8 +277,13 @@ struct BuiltinOverride<'a> {
     target_op: Option<InfixOp>,
 }
 
-fn rewrite_calls(expr: &Expr, overrides: &[BuiltinOverride<'_>]) -> Expr {
-    let out = crate::parse::map_expr_children_mut(expr, &mut |e| rewrite_calls(e, overrides));
+fn rewrite_calls(expr: &Expr, overrides: &[BuiltinOverride<'_>], ints: Option<&Expr>) -> Expr {
+    if matches!(expr.kind, ExprKind::IntSet)
+        && let Some(domain) = ints
+    {
+        return domain.clone();
+    }
+    let out = crate::parse::map_expr_children_mut(expr, &mut |e| rewrite_calls(e, overrides, ints));
     let item = overrides.iter().find(|item| match &out.kind {
         ExprKind::Apply { callee, .. } => {
             matches!(&callee.kind, ExprKind::Ident(n) if n == item.source)
@@ -309,7 +314,7 @@ fn rewrite_calls(expr: &Expr, overrides: &[BuiltinOverride<'_>]) -> Expr {
 /// Interpret a nullary definition override before inference. The emitter already
 /// handles constant assignments and calls with arguments, but references to
 /// a named state expression would otherwise still call its old definition.
-pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &mut TlcConfig) -> Result<(), String> {
     let arity = |name: &str| {
         module
             .defs
@@ -330,6 +335,7 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
     };
     let mut replace = Vec::new();
     let mut builtins = Vec::new();
+    let mut ints = None;
     for entry in &cfg.constants {
         let source = &entry.name;
         if let Some(scope) = &entry.module
@@ -361,6 +367,32 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
             return Err(format!(
                 ".cfg override {source} <- {target} requires {lhs} arguments, found {rhs}"
             ));
+        }
+        // Int is parsed as a built-in set, not a user-defined name. Substitute
+        // a closed finite domain before inference so function spaces, membership
+        // tests and ASSUME all use the same carrier without declaring a type Int.
+        if source == "Int"
+            && !module.defs.iter().any(|d| d.name == "Int")
+            && !module.constants.iter().any(|c| c.name == "Int")
+        {
+            let body = module.defs.iter().find(|d| d.name == *target).map(|d| &d.body);
+            let integer = |e: &Expr| {
+                matches!(e.kind, ExprKind::Int(_))
+                    || matches!(&e.kind, ExprKind::Prefix(PrefixOp::Neg, v) if matches!(v.kind, ExprKind::Int(_)))
+            };
+            let closed = match body.map(|e| &e.kind) {
+                Some(ExprKind::SetLit(xs)) => xs.iter().all(integer),
+                Some(ExprKind::Infix(InfixOp::Range, lo, hi)) => integer(lo) && integer(hi),
+                _ => false,
+            };
+            if !closed
+                || entry.module.is_some()
+                || cfg.constants.iter().filter(|a| a.name == "Int").count() != 1
+            {
+                return Err(format!("unsupported Int override Int <- {target}"));
+            }
+            ints = body.cloned();
+            continue;
         }
         let source_op = infix(module, source);
         let target_op = infix(module, target);
@@ -407,13 +439,16 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
     for (index, body) in replace {
         module.defs[index].body = body;
     }
-    if !builtins.is_empty() {
+    if !builtins.is_empty() || ints.is_some() {
         for def in &mut module.defs {
-            def.body = rewrite_calls(&def.body, &builtins);
+            def.body = rewrite_calls(&def.body, &builtins, ints.as_ref());
         }
         for assumption in &mut module.assumes {
-            assumption.expr = rewrite_calls(&assumption.expr, &builtins);
+            assumption.expr = rewrite_calls(&assumption.expr, &builtins, ints.as_ref());
         }
+    }
+    if ints.is_some() {
+        cfg.constants.retain(|entry| entry.name != "Int");
     }
     Ok(())
 }

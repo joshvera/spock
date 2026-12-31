@@ -203,3 +203,45 @@ Inv == x \notin {n \in Nat : 1 \div (x - 11) = 0}";
         assert_eq!(outcome(&negative, CFG, optimize), Outcome::Ok);
     }
 }
+
+#[test]
+fn configured_integer_carrier_controls_enumeration_and_membership() {
+    let cfg = format!("{CFG}CONSTANT Int <- Finite\n");
+    let module = r"Finite == DOMAIN_PLACEHOLDER
+Init == x \in [1..2 -> Int]
+Next == UNCHANGED x
+Inv == x[1] \in Int /\ 5 \notin Int";
+    for optimize in [true, false] {
+        for (carrier, count) in [("-1..1", 9), ("{-1,3}", 4)] {
+            let src = module.replace("DOMAIN_PLACEHOLDER", carrier);
+            let r = migrate_str(
+                &model(&src),
+                Some(&cfg),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+            let p = spock_types::load("bounded.spock", &r.code, None).unwrap();
+            let report = check(&p, &Options::exact());
+            assert_eq!(report.outcome, Outcome::Ok, "{}", r.code);
+            assert_eq!(report.distinct, count);
+            assert!(matches!(
+                outcome(&src.replace(r"5 \notin Int", r"5 \in Int"), &cfg, optimize),
+                Outcome::InvariantViolated { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn an_integer_override_cannot_use_the_carrier_it_replaces() {
+    let source = model(
+        r"Finite == {n \in Int : n >= 0}
+Init == x = 0
+Next == UNCHANGED x
+Inv == x \in Int",
+    );
+    let cfg = format!("{CFG}CONSTANT Int <- Finite\n");
+    let err = migrate_str(&source, Some(&cfg), &Default::default()).unwrap_err();
+    assert!(err.contains("Int <- Finite"), "{err}");
+}

@@ -29,11 +29,11 @@ pub fn migrate_str(
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
     let mut module = parse::resolve_source(tla_src)?;
-    let cfg = match cfg_src {
+    let mut cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
-    cfg_checks::apply_overrides(&mut module, &cfg)?;
+    cfg_checks::apply_overrides(&mut module, &mut cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     action::prepare_spec(&mut module, &cfg)?;
@@ -53,7 +53,7 @@ pub fn migrate_file(
     let mut merged = parse::load_resolved_module(tla_path)?;
 
     let inferred_cfg = tla_path.with_extension("cfg");
-    let cfg = if let Some(cp) = cfg_path {
+    let mut cfg = if let Some(cp) = cfg_path {
         let s = std::fs::read_to_string(cp).map_err(|e| format!("{}: {e}", cp.display()))?;
         cfg::parse_cfg(&s)?
     } else if inferred_cfg.exists() {
@@ -64,7 +64,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
-    cfg_checks::apply_overrides(&mut merged, &cfg)?;
+    cfg_checks::apply_overrides(&mut merged, &mut cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
     action::prepare_spec(&mut merged, &cfg)?;
