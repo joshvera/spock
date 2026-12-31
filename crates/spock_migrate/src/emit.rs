@@ -12642,6 +12642,36 @@ impl<'a> Emitter<'a> {
         format!("/* TODO: struct */ {{ {} }}", fs.join(", "))
     }
 
+    fn constant_overwrite(&self, first: &ExceptUpdate, last: &ExceptUpdate, scope: &Scope) -> bool {
+        let constant = |value: &Expr| match &value.kind {
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
+            ExprKind::Ident(n) if !scope.locals.contains_key(n) => self
+                .env
+                .consts
+                .get(n)
+                .is_some_and(|c| matches!(c.ty, Ty::Atom(_)) && c.model_value.is_some()),
+            _ => false,
+        };
+        let same_key = |a: &Expr, b: &Expr| match (&a.kind, &b.kind) {
+            (ExprKind::Ident(x), ExprKind::Ident(y)) => x == y && constant(a),
+            (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+            (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
+            (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
+            _ => false,
+        };
+        constant(&first.value)
+            && constant(&last.value)
+            && !first.path.is_empty()
+            && first.path.len() == last.path.len()
+            && first.path.iter().zip(&last.path).all(|pair| match pair {
+                (ExceptStep::Index(a), ExceptStep::Index(b)) => {
+                    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_key(x, y))
+                }
+                (ExceptStep::Field(a), ExceptStep::Field(b)) => a == b,
+                _ => false,
+            })
+    }
+
     fn emit_except(
         &mut self,
         base: &Expr,
@@ -12649,6 +12679,17 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        // A second constant write to the same path erases the first.
+        // The temporary value can belong to a different atom carrier.
+        // Restrict keys and both replacements to total values: no @,
+        // partial expression, or observable evaluation can be discarded.
+        if let ExprKind::Except { base: original, updates: prior } = &base.kind
+            && let ([first], [last]) = (prior.as_slice(), updates)
+            && matches!(self.guess_expr_ty(original, scope), Some(Ty::Map(_, _)))
+            && self.constant_overwrite(first, last, scope)
+        {
+            return self.emit_except(original, updates, scope, expected);
+        }
         let mut base_ty = expected.cloned().or_else(|| self.guess_expr_ty(base, scope));
         // Special case: `[te_val EXCEPT !.tag = "Other", ...]` where `base` is a `TaggedEnum`
         // (e.g. `opQ[proc][idx].req: Request`) and updating its tag field turns it into a
