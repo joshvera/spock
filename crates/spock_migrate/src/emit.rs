@@ -9594,7 +9594,16 @@ impl<'a> Emitter<'a> {
             other if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => other.render(),
             _ => "Int".to_string(),
         };
+        // Lifting an infinite function into a method must retain the
+        // application domain, even if its body never uses the argument.
+        // Demand the check here so an unselected caller branch stays lazy.
         let rendered = self.emit_expr(body, &scope, Some(&Ty::Int));
+        let rendered = if matches!(bounds[0].domain.kind, ExprKind::NatSet) {
+            let guard = fresh_local_name("_checked_nat_key", &scope);
+            format!("let {guard} = {sp} >= 0 || (choose _key in {{false}} {{ false }}); {rendered}")
+        } else {
+            rendered
+        };
         let indent = if is_method { "    " } else { "" };
         out.push_str(&format!(
             "{indent}fn {fname}({}) -> {ret} {{\n{indent}    {rendered}\n{indent}}}\n\n",

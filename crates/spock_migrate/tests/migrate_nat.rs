@@ -277,3 +277,26 @@ Inv == x \notin (Nat \cup {-1}) /\ ~({x} \subseteq (Nat \ {0}))";
         assert!(matches!(outcome(body, &cfg, optimize), Outcome::Ok));
     }
 }
+
+#[test]
+fn lifted_functions_demand_a_natural_key_only_at_application() {
+    for optimize in [true, false] {
+        for (domain, expr, fails) in [
+            ("Nat", "F[-1] = 3", true),
+            ("Nat", "F[x - 1] = 3", true),
+            ("Nat", "IF x = 0 THEN TRUE ELSE F[-1] = 3", false),
+            ("Nat", "F[0] = 3", false),
+            ("Int", "F[-1] = 3", false),
+        ] {
+            let source = format!(
+                "F == [i \\in {domain} |-> 3]\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}"
+            );
+            let actual = outcome(&source, CFG, optimize);
+            if fails {
+                assert!(matches!(actual, Outcome::Error { .. }), "{source}: {actual:?}");
+            } else {
+                assert_eq!(actual, Outcome::Ok, "{source}");
+            }
+        }
+    }
+}
