@@ -7738,6 +7738,31 @@ impl<'a> Emitter<'a> {
                             let local = fresh_local_name("_domain_record", scope);
                             format!("({{ let {local} = {s}; {{{keys}}} }})")
                         }
+                        Some(Ty::TaggedEnum(name))
+                            if let Some(te) = self.env.tagged_enums.get(&name) =>
+                        {
+                            // The tag is stored in the constructor but remains a
+                            // TLA+ field, including on payload-free variants.
+                            let arms = te
+                                .variants
+                                .iter()
+                                .map(|variant| {
+                                    let ctor = self.env.format_ctor(&name, &variant.ctor_name);
+                                    let pat = if variant.fields.is_empty() {
+                                        ctor
+                                    } else {
+                                        format!("{ctor} {{ .. }}")
+                                    };
+                                    let keys = std::iter::once(&te.tag_field)
+                                        .chain(variant.fields.iter().map(|(field, _)| field))
+                                        .map(|field| format!("{field:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("{pat} => ({{{keys}}})")
+                                })
+                                .collect::<Vec<_>>();
+                            format!("(match {s} {{ {} }})", arms.join(", "))
+                        }
                         Some(Ty::Sum(sn)) if let Some(sum) = self.env.record_sum(&sn) => {
                             let arms = sum
                                 .variants
@@ -9044,6 +9069,9 @@ impl<'a> Emitter<'a> {
                                 | Ty::Map(_, _)
                                 | Ty::Seq(_)
                                 | Ty::Set(_)
+                                | Ty::Tuple(_)
+                                | Ty::Struct(_)
+                                | Ty::TaggedEnum(_)
                                 | Ty::Str
                         ) || (matches!(fty, Ty::Sum(_)) && !fty.is_finite_type(self.env))
                         {
@@ -15589,7 +15617,7 @@ impl<'a> Emitter<'a> {
             {
                 Some(Ty::Map(k, _)) => Some(Ty::Set(k)),
                 Some(Ty::Seq(_)) | Some(Ty::Tuple(_)) => Some(Ty::Set(Box::new(Ty::Int))),
-                Some(Ty::Struct(_)) => Some(Ty::Set(Box::new(Ty::Str))),
+                Some(Ty::Struct(_) | Ty::TaggedEnum(_)) => Some(Ty::Set(Box::new(Ty::Str))),
                 Some(Ty::Sum(n)) if self.env.record_sum(&n).is_some() => {
                     Some(Ty::Set(Box::new(Ty::Str)))
                 }

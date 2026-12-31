@@ -4141,7 +4141,7 @@ fn infer_expr(
                 }
                 PrefixOp::Domain => {
                     let r_res = solver.resolve(&rt);
-                    if matches!(r_res, Ty::Struct(_))
+                    if matches!(r_res, Ty::Struct(_) | Ty::TaggedEnum(_))
                         || matches!(&r_res, Ty::Sum(n) if env.record_sum(n).is_some())
                     {
                         Ty::Set(Box::new(Ty::Str))
@@ -9049,7 +9049,7 @@ fn synthesize_tagged_enums_from_clashes(
         }
         // A PlusCal call stack has one frame shape per procedure. Different
         // procedures may share a shape, but a tag must identify one shape.
-        let tag_candidates = ["type", "kind", "tag", "mtype", "op", "procedure"];
+        let tag_candidates = ["type", "kind", "tag", "mtype", "op", "procedure", "t"];
         let mut chosen_tag: Option<String> = None;
         for cand in tag_candidates {
             let mut all_ok = true;
