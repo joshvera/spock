@@ -716,7 +716,7 @@ class Schema:
                 raise Unsupported
             self.active.remove(name)
             return ("mixed", {"VInt": ("Int",), "VAtom": ("atom", atoms)})
-        if (re.fullmatch(r"(?:Conditional|Product)Val[0-9]*", name)
+        if (re.fullmatch(r"(?:Conditional|Product|OverrideValue)Val[0-9]*", name)
                 and "| VInt " in definitions[0]):
             result = self.mixed_value(name, definitions[0])
             self.active.remove(name)

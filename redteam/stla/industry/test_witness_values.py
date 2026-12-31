@@ -66,6 +66,17 @@ struct Rec1 { crc: ConditionalVal, key: ProductVal, }
         self.check(ty, value + [["x", []]], printed, declarations=decl, expected=False)
         self.check(ty, value, printed, declarations=decl + decl, expected=False)
 
+    def test_override_preserves_integer_and_string_payloads(self):
+        declaration = "type OverrideValueVal =\n    | VInt { val: Int }\n    | VStr { val: String }\n\n"
+        ty = "Map<Int, OverrideValueVal>"
+        value = [[0, {"VInt": {"val": 42}}], [1, {"VStr": {"val": "42"}}]]
+        printed = '(0 :> 42 @@ 1 :> "42")'
+        self.check(ty, value, printed, declarations=declaration)
+        for bad in (printed.replace('"42"', '42'), printed.replace("1 :>", "0 :>"),
+                    printed.replace("42 @", '"42" @')):
+            self.check(ty, value, bad, declarations=declaration, expected=False)
+        self.check(ty, value, printed, declarations=declaration.replace("VInt", "VBool"), expected=False)
+
     def test_empty_function_has_no_keys_to_constrain(self):
         for key in ("String", "(String, Int)", "Bool", "Int"):
             ty = f"Map<{key}, Int>"
