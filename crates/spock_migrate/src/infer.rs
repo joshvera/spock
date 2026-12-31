@@ -1774,9 +1774,6 @@ fn infer_layout(
     // model is concrete. Only collect references if a signature has a gap.
     let referenced = std::cell::LazyCell::new(|| {
         let mut names = HashSet::new();
-        for def in &module.defs {
-            crate::action::free_idents(&def.body, &mut names);
-        }
         for assumption in &module.assumes {
             crate::action::free_idents(&assumption.expr, &mut names);
         }
@@ -1799,6 +1796,17 @@ fn infer_layout(
         }
         for roots in [&cfg.invariants, &cfg.properties, &cfg.constraints, &cfg.action_constraints] {
             names.extend(roots.iter().cloned());
+        }
+        // Follow the full syntactic dependency closure, including branches
+        // that cannot execute. A recursive helper outside this closure
+        // cannot make its own polymorphic signature relevant.
+        let mut pending: Vec<_> = names.iter().cloned().collect();
+        while let Some(name) = pending.pop() {
+            if let Some(def) = defs_by_name.get(&name) {
+                let mut deps = HashSet::new();
+                crate::action::free_idents(&def.body, &mut deps);
+                pending.extend(deps.into_iter().filter(|dep| names.insert(dep.clone())));
+            }
         }
         names
     });
