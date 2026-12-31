@@ -77,13 +77,69 @@ fn sequence(items: Vec<V>) -> V {
     V::Map(items.into_iter().enumerate().map(|(i, v)| (V::Int(i as i64 + 1), v)).collect())
 }
 
+// Keep string keys of maps literal. Only a Spock struct field was encoded
+// as an identifier, so only that case may use the inverse of to_snake.
+#[derive(Default)]
+pub struct RecordNames {
+    candidates: BTreeMap<String, Option<String>>,
+    pub used: BTreeMap<String, String>,
+}
+
+impl RecordNames {
+    pub fn observe(&mut self, value: &V) {
+        match value {
+            V::Map(entries) => {
+                for (key, value) in entries {
+                    if let V::String(source) = key {
+                        let name = to_snake(source);
+                        self.candidates
+                            .entry(name)
+                            .and_modify(|existing| {
+                                if existing.as_ref() != Some(source) {
+                                    *existing = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(source.clone()));
+                    }
+                    self.observe(key);
+                    self.observe(value);
+                }
+            }
+            V::Set(items) => {
+                for item in items {
+                    self.observe(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn resolve(&mut self, name: &str) -> Result<String, String> {
+        if self.candidates.is_empty() {
+            return Ok(name.to_owned());
+        }
+        let candidate = self.candidates.get(name).ok_or("missing reference record field")?;
+        let original = candidate.as_ref().ok_or("ambiguous reference record field")?;
+        if original != name {
+            if original.is_empty()
+                || !original.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err("invalid reference record field".into());
+            }
+            self.used.insert(name.to_owned(), original.clone());
+        }
+        Ok(original.clone())
+    }
+}
+
 pub fn translated(
     p: &Program,
     value: &Value,
     strings: &Strings,
     sentinel: Option<&str>,
+    names: &mut RecordNames,
 ) -> Result<V, String> {
-    let rec = |v| translated(p, v, strings, sentinel);
+    let mut rec = |v| translated(p, v, strings, sentinel, names);
     Ok(match value {
         Value::Bool(_) | Value::Int(_) | Value::String(_) | Value::Atom(..) => V::from_ir(p, value),
         Value::Set(xs) => {
@@ -108,11 +164,12 @@ pub fn translated(
             if fields.len() != values.len() {
                 return Err("invalid record".into());
             }
-            map(fields
-                .iter()
-                .zip(values)
-                .map(|(f, v)| Ok((V::String(f.name.clone()), rec(v)?)))
-                .collect::<Result<_, String>>()?)?
+            let mut entries = Vec::new();
+            for (f, v) in fields.iter().zip(values) {
+                let key = V::String(names.resolve(&f.name)?);
+                entries.push((key, translated(p, v, strings, sentinel, names)?));
+            }
+            map(entries)?
         }
         Value::Ctor(id, i, args) if p.def(*id).name.starts_with("Option<") => {
             let TypeDefKind::Variant(cs) = &p.def(*id).kind else {

@@ -165,20 +165,31 @@ fn compare() -> Result<Json, String> {
     }
     let input = fs::File::open("graph.dot").map_err(|e| e.to_string())?;
     let (reference, table) = dot(BufReader::new(input), &fields, expected)?;
+    let mut names = values::RecordNames::default();
     let labels = table.and_then(|table| {
-        g.states
-            .iter()
-            .map(|state| {
-                let vals = state
-                    .iter()
-                    .map(|v| values::translated(&p, v, &strings, sentinel))
-                    .collect::<Result<Vec<_>, _>>()?;
-                table
-                    .get(&vals)
-                    .copied()
-                    .ok_or_else(|| "state absent from reference labels".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()
+        const ABSENT: &str = "state absent from reference labels";
+        let decode = |names: &mut values::RecordNames| {
+            g.states
+                .iter()
+                .map(|state| {
+                    let vals = state
+                        .iter()
+                        .map(|v| values::translated(&p, v, &strings, sentinel, names))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    table.get(&vals).copied().ok_or_else(|| ABSENT.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        // Try literal equality first. Infer a single inverse across every
+        // reference state, never one independently for each pair of records.
+        let exact = decode(&mut names);
+        if matches!(&exact, Err(e) if e == ABSENT) {
+            for value in table.keys().flatten() {
+                names.observe(value);
+            }
+            return decode(&mut names);
+        }
+        exact
     });
     let identity = (0..expected as u32).collect::<Vec<_>>();
     let verified =
@@ -193,9 +204,11 @@ fn compare() -> Result<Json, String> {
         }
     };
     let stats = |a: &ExploredGraph| json!({"states":a.states.len(),"initial":a.initial_count,"depth":a.depth,"edges":a.succs.iter().map(Vec::len).sum::<usize>()});
-    Ok(
-        json!({"status":status,"spock":stats(&g),"tlc":stats(&reference),"label_issue":labels.err()}),
-    )
+    let mut report = json!({"status":status,"spock":stats(&g),"tlc":stats(&reference),"label_issue":labels.err()});
+    if verified && !names.used.is_empty() {
+        report["record_field_renamings"] = json!(names.used);
+    }
+    Ok(report)
 }
 
 fn main() {
@@ -273,6 +286,20 @@ mod tests {
         }
         assert!(values::metadata("  - sentinel name: ").is_err());
         assert!(values::metadata("").unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn invert_only_unambiguous_record_fields_across_the_entire_graph() {
+        let mut names = values::RecordNames::default();
+        let record = |s| values::state(s, &["x"]).unwrap().pop().unwrap();
+        names.observe(&record("x = {[onCall |-> 1, type |-> 2]}"));
+        assert_eq!(names.resolve("on_call").unwrap(), "onCall");
+        assert_eq!(names.resolve("kind").unwrap(), "type");
+        assert!(names.resolve("unknown").is_err());
+        assert_ne!(record("x = [onCall |-> 1]"), record("x = [onCall |-> 1, type |-> 2]"));
+        names.observe(&record("x = [on_call |-> 3, kind |-> 4]"));
+        assert!(names.resolve("on_call").is_err());
+        assert!(names.resolve("kind").is_err());
     }
 
     #[test]
