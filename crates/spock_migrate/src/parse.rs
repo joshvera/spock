@@ -475,6 +475,14 @@ impl ModuleLoader {
             // An unaliased INSTANCE implicitly substitutes matching outer
             // definitions. Record this before merging drops the VARIABLEs.
             let imported = &mut ordered[start..];
+            // Merging drops duplicate names. A private definition is never
+            // an implicit substitution for a declaration in the caller.
+            let parent = collect_top_declared_names(module);
+            for d in imported.iter().flat_map(|m| &m.defs) {
+                if d.is_local && parent.contains_key(&d.name) {
+                    return Err(format!("INSTANCE {name}: LOCAL {} conflicts with caller", d.name));
+                }
+            }
             let names: Vec<_> = imported
                 .iter()
                 .flat_map(|m| &m.variables)
@@ -1200,6 +1208,19 @@ fn expand_single_instance(
     let mut to_emit = Vec::new();
     let mut internal_param_ops: HashMap<String, String> = HashMap::new();
     for d in &sub.defs {
+        // Check before either the variable or definition shadowing path
+        // can discard the private binding used by the instance's body.
+        if d.is_local
+            && inst.alias.is_none()
+            && (parent_vars.contains(&d.name)
+                || parent_defs.contains(&d.name)
+                || parent_consts.contains(&d.name))
+        {
+            return Err(format!(
+                "INSTANCE {}: LOCAL {} conflicts with caller",
+                inst.module, d.name
+            ));
+        }
         if inst.alias.is_none()
             && let Some(orig) = sub_origins.get(&d.name)
         {

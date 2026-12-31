@@ -478,3 +478,47 @@ fn collection_instances_with_distinct_substitutions_cannot_share_a_definition() 
     }
     files.rejects("Tail");
 }
+
+#[test]
+fn scope_private_definition_cannot_be_replaced_by_a_parent_definition() {
+    // TLC 2.19 reaches 102 (rc 12 for {0,3}, rc 0 for {0,102}).
+    let files = Modules::new("private_def");
+    files.write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nCONSTANT c\nLOCAL Helper == 100\nVal == Helper + c\n====");
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    for value in [3, 102] {
+        files.write("Wrapper", &format!("---- MODULE Wrapper ----\nEXTENDS Integers\nVARIABLE x\nHelper == 1\nINSTANCE Sub WITH c <- 2\nInit == x = 0\nNext == x' = Val\nInv == x \\in {{0, {value}}}\n===="));
+        files.rejects("Helper");
+    }
+}
+
+#[test]
+fn scope_private_definition_cannot_be_replaced_by_a_parent_variable() {
+    // TLC 2.19 exits 12 on the initial state because Val is 99.
+    let files = Modules::new("private_var");
+    files.write(
+        "Sub",
+        "---- MODULE Sub ----\nEXTENDS Integers\nCONSTANT c\nLOCAL v == 99\nVal == v + c\n====",
+    );
+    files.write("Wrapper", "---- MODULE Wrapper ----\nEXTENDS Integers\nVARIABLE v\nINSTANCE Sub WITH c <- 0\nInit == v = 0\nNext == v' = v\nInv == Val = 0\n====");
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    files.rejects("LOCAL v");
+}
+
+#[test]
+fn scope_plain_instance_keeps_private_bindings_separate() {
+    // TLC 2.19 exits 12 even without an explicit WITH substitution.
+    let files = collection_model("plain_local", "", "Helper == 1\nINSTANCE Sub", "Val = 1", "");
+    files.write(
+        "Sub",
+        "---- MODULE Sub ----\nEXTENDS Integers\nLOCAL Helper == 100\nVal == Helper\n====",
+    );
+    files.rejects("Helper");
+}
