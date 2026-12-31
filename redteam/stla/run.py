@@ -242,6 +242,11 @@ def run_suite(options, revision):
     print(summarize(options.output))
     if options.regressions:
         verify(options.output, expected)
+        if options.suite == "cases":
+            from printed_values import verify_prints
+
+            count = verify_prints(options.output, options.spock, options.seconds, run)
+            print(f"{count} PrintT values matched")
 
 
 if __name__ == "__main__":

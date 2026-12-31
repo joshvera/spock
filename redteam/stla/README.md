@@ -6,6 +6,8 @@ The [external runner](external/README.md) checks the 434 TLC test-model and 194 
 
 The [industry suite](industry/README.md) separately covers models from the 60 public projects in the sTLA+ benchmark. It includes an offline regression test and a live comparison runner.
 
+See the [latest suite breakdown](PARITY.md) for verified outcomes, exclusions and open cases.
+
 ## Run on Linux
 
 Use Python 3.11 or later, util-linux `prlimit`, a built Spock CLI, and the [sTLA+ 1.12.0 executable](https://github.com/vjeux/stlaplus/releases/tag/v1.12.0). Set `STLA` to the absolute path to that executable. Run from a Spock checkout with a fresh output directory. The runner verifies and unpacks the [bundled sTLA+ inputs](upstream/NOTICE.md) into a private temporary directory for each suite. No sTLA+ source checkout is required.
@@ -43,6 +45,8 @@ for suite in files cases; do
     --spock target/release/spock --output "$out/$suite" --seconds 30
 done
 ```
+
+The offline cases run also checks the 122 successful `values.txt` expressions against the original sTLA+ `PrintT` output. A second Spock run stores the emitted expression in a typed field. An intentional violation produces two states that must contain the same expected value. An unexpected failure, missing output or changed fixture layout fails the test.
 
 The [manifest](regressions.json) binds each log to an input ID, the bundled snapshot and the reference executable digest. The runner checks the full selection before choosing its regression subset. Use the live comparison above to discover additional matches. After running both suites into fresh subdirectories named `files` and `cases`, run `python3 redteam/stla/capture.py /path/to/runs /path/to/new-archive`. The capture command refuses an incomplete inventory, offline results, a different input snapshot or a changed previous verdict. Review new matches before copying the two files into `redteam/stla` and rerun the offline tests.
 
