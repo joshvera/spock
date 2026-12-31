@@ -522,13 +522,13 @@ Spec == Init /\ [][Next]_item
                 fold(&condition.body, &flags, &HashMap::new()).unwrap().kind,
                 ExprKind::Bool(true)
             ));
-            let action = selected.defs.iter().find(|d| d.name == "Next").unwrap();
+            let action = selected.module.defs.iter().find(|d| d.name == "Next").unwrap();
             let mut refs = HashSet::new();
             free_idents(&action.body, &mut refs);
             assert!(refs.contains("Step"), "{:?}", action.body);
             assert!(refs.contains("On"));
             assert!(!refs.contains("Off"));
-            assert!(selected.defs.iter().any(|d| d.name == "Step"));
+            assert!(selected.module.defs.iter().any(|d| d.name == "Step"));
         }
     }
 }
