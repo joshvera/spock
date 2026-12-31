@@ -70,3 +70,26 @@ Good == IF enabled THEN votes > 0 /\ age * votes <= 2 ELSE age = 0 /\ votes = 0
         assert_eq!(report.distinct, 6);
     }
 }
+
+#[test]
+fn inlined_typeok_keeps_the_helpers_used_to_enumerate_init() {
+    let module = r"---- MODULE Limit ----
+EXTENDS Naturals
+VARIABLE x
+MaxLevel == 4
+TypeOK == x \in 0..MaxLevel
+Safe == TypeOK /\ x # 2
+Next == UNCHANGED x
+====";
+    for optimize in [false, true] {
+        let cfg = "INIT Safe\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
+        let out =
+            migrate_str(module, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let program = spock_types::load("limit.spock", &out.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+        assert_eq!(report.distinct as u64, 4);
+    }
+}

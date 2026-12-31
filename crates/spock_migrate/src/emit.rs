@@ -1254,6 +1254,23 @@ impl<'a> Emitter<'a> {
         }
 
         let defs_owned = self.defs_owned();
+        // TypeOK can disappear as a predicate but still supply the domains
+        // enumerated by Init. Keep helpers used by those expanded bindings.
+        if pre_skipped.iter().any(|name| is_type_invariant_name(name))
+            && let Some(init) = self.spec.init_op.as_deref().and_then(|n| self.defs.get(n))
+        {
+            let mut conjuncts = Vec::new();
+            self.expand_init_conjuncts_owned(&init.body, &mut conjuncts);
+            let mut ids = HashSet::new();
+            for c in conjuncts {
+                collect_referenced_ops(&c, &defs_owned, &mut ids);
+            }
+            for id in ids {
+                if self.defs.contains_key(id.as_str()) {
+                    enqueue(&id, &mut queue, &mut reachable);
+                }
+            }
+        }
         while let Some(cur) = queue.pop() {
             let Some(&def) = self.defs.get(cur.as_str()) else {
                 continue;
