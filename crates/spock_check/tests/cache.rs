@@ -1,7 +1,9 @@
 //! The cache answers a run only with the report of the same build on the same program and
 //! options (RFD0002): every edit that can change the answer misses, and nothing else does.
 
-use spock_check::{Cache, Checked, Source, cached_in, check, remember};
+use spock_check::{
+    Backend, Cache, Checked, Source, cached_in, cached_in_for, check, remember, remember_for,
+};
 use spock_engine::{Options, Outcome, Report};
 use spock_ir::Program;
 
@@ -250,5 +252,66 @@ fn search_limits_and_reductions_separate_single_and_suite_reports() {
         let hit = spock_check::check_in(&program, opts, Some(&session));
         assert!(cached(&hit));
         assert_eq!(answer(&hit.report), answer(&check(&program, opts, None).report));
+    }
+}
+
+#[test]
+fn cpu_and_gpu_backends_do_not_share_cache_entries() {
+    let program = load(SPEC, "a");
+    for opts in [
+        Options { por: true, ..options(1) },
+        Options { por: true, max_distinct: Some(2), ..options(1) },
+    ] {
+        let cpu_report = check(&program, &opts, None).report;
+        let mut gpu_report = check(&program, &opts, None).report;
+        gpu_report.distinct += 7;
+        gpu_report.generated += 11;
+        gpu_report.distinct_by_depth.clear();
+
+        // Order 1: CPU stored first -> GPU lookup must miss; storing GPU keeps both distinct.
+        let f1 = cache();
+        let s = f1.cache.session();
+        remember_for(&program, &opts, Backend::Cpu, &s, &cpu_report);
+        s.commit();
+        let s = f1.cache.session();
+        assert!(cached_in_for(&program, &opts, Backend::Gpu, &s).is_none());
+        assert_eq!(
+            answer(&cached_in_for(&program, &opts, Backend::Cpu, &s).unwrap().report),
+            answer(&cpu_report)
+        );
+        remember_for(&program, &opts, Backend::Gpu, &s, &gpu_report);
+        s.commit();
+        let s = f1.cache.session();
+        assert_eq!(
+            answer(&cached_in_for(&program, &opts, Backend::Cpu, &s).unwrap().report),
+            answer(&cpu_report)
+        );
+        assert_eq!(
+            answer(&cached_in_for(&program, &opts, Backend::Gpu, &s).unwrap().report),
+            answer(&gpu_report)
+        );
+
+        // Order 2: GPU stored first -> CPU lookup must miss; storing CPU keeps both distinct.
+        let f2 = cache();
+        let s = f2.cache.session();
+        remember_for(&program, &opts, Backend::Gpu, &s, &gpu_report);
+        s.commit();
+        let s = f2.cache.session();
+        assert!(cached_in_for(&program, &opts, Backend::Cpu, &s).is_none());
+        assert_eq!(
+            answer(&cached_in_for(&program, &opts, Backend::Gpu, &s).unwrap().report),
+            answer(&gpu_report)
+        );
+        remember_for(&program, &opts, Backend::Cpu, &s, &cpu_report);
+        s.commit();
+        let s = f2.cache.session();
+        assert_eq!(
+            answer(&cached_in_for(&program, &opts, Backend::Cpu, &s).unwrap().report),
+            answer(&cpu_report)
+        );
+        assert_eq!(
+            answer(&cached_in_for(&program, &opts, Backend::Gpu, &s).unwrap().report),
+            answer(&gpu_report)
+        );
     }
 }

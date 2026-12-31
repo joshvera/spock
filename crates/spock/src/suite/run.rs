@@ -368,13 +368,15 @@ fn explicit<'a>(
 ) -> CaseRun {
     let mut notes = Vec::new();
     // Timed searches use this invocation's clock and are never stored. The experimental
-    // packed CPU path must neither consume nor populate the regular result cache. Every
-    // other explicit check, including one the GPU completes, is answered from the report
-    // cache when the key matches (RFD0002). GPU and CPU share that key.
+    // packed CPU path must neither consume nor populate the regular result cache. GPU
+    // and CPU use separate cache keys (RFD0002) because GPU ignores `options.por`, stops
+    // at whole-frontier `--max-distinct` boundaries, and leaves `distinct_by_depth` empty.
     let session =
         if options.max_duration.is_none() && packed_cpu.is_none() { cache() } else { None };
-    if let Some(hit) =
-        session.and_then(|session| spock_check::cached_in(&loaded.program, options, session))
+    if gpu.is_some()
+        && let Some(hit) = session.and_then(|session| {
+            spock_check::cached_in_for(&loaded.program, options, spock_check::Backend::Gpu, session)
+        })
     {
         notes.extend(hit.source.note().map(|note| format!("spock: {note}")));
         let Loaded { program, expect, .. } = loaded;
@@ -409,8 +411,16 @@ fn explicit<'a>(
     };
     let (report, cached) = match gpu_report {
         Some(report) => {
-            if let Some(session) = session {
-                spock_check::remember(&loaded.program, options, session, &report);
+            if gpu.is_some()
+                && let Some(session) = session
+            {
+                spock_check::remember_for(
+                    &loaded.program,
+                    options,
+                    spock_check::Backend::Gpu,
+                    session,
+                    &report,
+                );
             }
             (report, false)
         }

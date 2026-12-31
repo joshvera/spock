@@ -191,13 +191,28 @@ fn encode(report: &Report) -> Option<Vec<u8>> {
     postcard::to_stdvec(&KeptRef { report, when: SystemTime::now() }).ok()
 }
 
-/// The stored report for this program and options, if `session` has one.
+/// Which execution backend produced a cached report (RFD0002).
 ///
-/// GPU and CPU share this key. A GPU `Checked` result is the same answer as the
-/// CPU engine (an ineligible model never stores a GPU report). The printed time
-/// is the run that first stored it, as for any other hit (RFD0002).
-pub fn cached_in(program: &Program, options: &Options, session: &Session<'_>) -> Option<Checked> {
-    let key = report_key(session.cache.build, program, options)?;
+/// CPU and GPU cannot share a cache entry: the GPU engine ignores partial-order
+/// reduction (`options.por`), stops at whole-frontier `--max-distinct` boundaries,
+/// and leaves `distinct_by_depth` empty, so its counts and stop messages can differ
+/// from the CPU engine for the same `Program` and `Options`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Backend {
+    Cpu,
+    Gpu,
+}
+
+/// The stored report for this program, options and backend, if `session` has one.
+///
+/// The printed time is the run that first stored it, as for any other hit (RFD0002).
+pub fn cached_in_for(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    session: &Session<'_>,
+) -> Option<Checked> {
+    let key = report_key(session.cache.build, program, options, backend)?;
     let (kept, refresh) = lookup(&session.snapshot, &key)?;
     if refresh {
         session.pending.lock().unwrap_or_else(|e| e.into_inner()).used.push(key);
@@ -205,12 +220,28 @@ pub fn cached_in(program: &Program, options: &Options, session: &Session<'_>) ->
     Some(Checked { report: kept.report, source: Source::Cache { when: kept.when } })
 }
 
-/// Remember a finished report on `session`. Engine failures, out-of-memory stops
-/// and timed searches are not answers and are not stored.
-pub fn remember(program: &Program, options: &Options, session: &Session<'_>, report: &Report) {
-    let Some(key) = report_key(session.cache.build, program, options) else { return };
+/// The stored CPU report for this program and options, if `session` has one.
+pub fn cached_in(program: &Program, options: &Options, session: &Session<'_>) -> Option<Checked> {
+    cached_in_for(program, options, Backend::Cpu, session)
+}
+
+/// Remember a finished report for `backend` on `session`. Engine failures,
+/// out-of-memory stops and timed searches are not answers and are not stored.
+pub fn remember_for(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    session: &Session<'_>,
+    report: &Report,
+) {
+    let Some(key) = report_key(session.cache.build, program, options, backend) else { return };
     let Some(bytes) = encode(report) else { return };
     session.pending.lock().unwrap_or_else(|e| e.into_inner()).added.push((key, bytes.into()));
+}
+
+/// Remember a finished CPU report on `session`.
+pub fn remember(program: &Program, options: &Options, session: &Session<'_>, report: &Report) {
+    remember_for(program, options, Backend::Cpu, session, report);
 }
 
 /// What a report depends on.
@@ -218,6 +249,7 @@ pub fn remember(program: &Program, options: &Options, session: &Session<'_>, rep
 struct Key<'a> {
     format: &'static str,
     build: BuildId,
+    backend: Backend,
     program: &'a Program,
     max_distinct: Option<u64>,
     max_generated: Option<u64>,
@@ -230,7 +262,12 @@ struct Key<'a> {
     sleep_after: u64,
 }
 
-fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Digest> {
+fn report_key(
+    build: BuildId,
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> Option<Digest> {
     // Name every option so a new limit or reduction cannot silently reuse
     // an incompatible result. Both single checks and suites use this key.
     let Options {
@@ -255,6 +292,7 @@ fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Di
     Digest::try_of(&Key {
         format: FORMAT,
         build,
+        backend,
         program,
         max_distinct,
         max_generated,
@@ -288,7 +326,7 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
     let Some(cache) = cache else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    let key = report_key(cache.build, program, options);
+    let key = report_key(cache.build, program, options, Backend::Cpu);
     // A program that doesn't serialize can't be keyed: it is checked without the cache.
     let Some(key) = key else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };

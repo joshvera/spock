@@ -484,3 +484,68 @@ fn explicit_wall_time_limits_are_distinct_from_symbolic_timeouts() {
     }
     assert_eq!(json(&["check", model]).0, 0);
 }
+
+#[test]
+fn cpu_and_gpu_never_poison_each_others_cache_with_por_or_max_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("por_cache.spock");
+    std::fs::write(
+        &spec,
+        "struct State { a: 0..=15, b: 0..=15, done_b: Bool }
+impl State {
+    action init() -> State { State { a: 0, b: 0, done_b: false } }
+    action step_a(self) -> State { require self.a < 15; Self { ..self, a: self.a + 1 } }
+    action step_b(self) -> State { require self.b < 15; Self { ..self, b: self.b + 1 } }
+    action finish_b(self) -> State { require self.b == 15 && !self.done_b; Self { ..self, done_b: true } }
+    action next(self) -> State { any { self.step_a(), self.step_b(), self.finish_b() } }
+    fn ok(self) -> Bool { self.a <= 15 && (!self.done_b || self.a <= 15) }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+",
+    )
+    .unwrap();
+    let spec_s = spec.to_str().unwrap();
+    let strip_time = |mut v: serde_json::Value| {
+        v.as_object_mut().unwrap().remove("seconds");
+        v
+    };
+    let run_json = |extra: &[&str]| {
+        let mut args = vec!["check", spec_s, "--json", "--no-config"];
+        args.extend_from_slice(extra);
+        let r = spock(&args);
+        let report: serde_json::Value = serde_json::from_str(&r.stdout)
+            .unwrap_or_else(|e| panic!("invalid json ({e}): {}\nstderr:\n{}", r.stdout, r.stderr));
+        (r.code, strip_time(report), r.stderr)
+    };
+
+    for limit in [&[][..], &["--max-distinct", "159"][..]] {
+        let (cpu_code, cpu_fresh, _) = run_json(&[&["--no-gpu", "--no-cache"], limit].concat());
+        let (gpu_code, gpu_fresh, _) = run_json(&[&["--gpu", "--no-cache"], limit].concat());
+
+        // Order 1: CPU first, then GPU, then CPU again, then GPU again.
+        let cache_a = dir.path().join(format!("cache_a_{}", limit.len()));
+        let ca = cache_a.to_str().unwrap();
+        let (c1_code, c1, _) = run_json(&[&["--no-gpu", "--cache-dir", ca], limit].concat());
+        let (g1_code, g1, g1_err) = run_json(&[&["--gpu", "--cache-dir", ca], limit].concat());
+        let (c2_code, c2, c2_err) = run_json(&[&["--no-gpu", "--cache-dir", ca], limit].concat());
+        let (g2_code, g2, _) = run_json(&[&["--gpu", "--cache-dir", ca], limit].concat());
+        assert_eq!((c1_code, &c1), (cpu_code, &cpu_fresh));
+        assert_eq!((g1_code, &g1), (gpu_code, &gpu_fresh), "stderr: {g1_err}");
+        assert_eq!((c2_code, &c2), (cpu_code, &cpu_fresh));
+        assert!(c2_err.contains("answered from the cache"), "{c2_err}");
+        assert_eq!((g2_code, &g2), (gpu_code, &gpu_fresh));
+
+        // Order 2: GPU first, then CPU, then GPU again, then CPU again.
+        let cache_b = dir.path().join(format!("cache_b_{}", limit.len()));
+        let cb = cache_b.to_str().unwrap();
+        let (g1_code, g1, _) = run_json(&[&["--gpu", "--cache-dir", cb], limit].concat());
+        let (c1_code, c1, c1_err) = run_json(&[&["--no-gpu", "--cache-dir", cb], limit].concat());
+        let (g2_code, g2, _) = run_json(&[&["--gpu", "--cache-dir", cb], limit].concat());
+        let (c2_code, c2, c2_err) = run_json(&[&["--no-gpu", "--cache-dir", cb], limit].concat());
+        assert_eq!((g1_code, &g1), (gpu_code, &gpu_fresh));
+        assert_eq!((c1_code, &c1), (cpu_code, &cpu_fresh), "stderr: {c1_err}");
+        assert_eq!((g2_code, &g2), (gpu_code, &gpu_fresh));
+        assert_eq!((c2_code, &c2), (cpu_code, &cpu_fresh));
+        assert!(c2_err.contains("answered from the cache"), "{c2_err}");
+    }
+}
