@@ -3314,7 +3314,8 @@ impl<'a> Emitter<'a> {
                     }
                     // Abstract actions can leave state fields unconstrained.
                     // A State update would silently copy them from the source.
-                    let mut guard_body = if self.projected_action(&expanded, vars) {
+                    let view = self.view_expr(vars, tscope);
+                    let mut guard_body = if self.projected_action(&expanded, view) {
                         let changing = Expr::new(
                             ExprKind::Stutter {
                                 no_stutter: true,
@@ -3327,7 +3328,6 @@ impl<'a> Emitter<'a> {
                     } else {
                         self.emit_enabled_body(&expanded, &scope, true)
                     };
-                    let view = self.view_expr(vars, tscope);
                     if self.constant_fair_view(view, tscope) {
                         // A fixed view can never change. Keep the left guard
                         // and evaluate the view only when it is demanded.
@@ -15182,18 +15182,30 @@ impl<'a> Emitter<'a> {
     // supplied by another conjunct. A full State update would require
     // those fields too, or accidentally restrict them to stuttering.
     fn projected_action(&self, action: &Expr, vars: &Expr) -> bool {
-        let ExprKind::Ident(v) = &vars.kind else { return false };
-        if !self.var_set.contains(v.as_str()) || self.complete_fair_action(action) {
+        if self.complete_fair_action(action) {
             return false;
         }
-        // For a partial CASE use the exact ENABLED search. A missing OTHER
-        // is an error. A disabled branch can never supply a witness.
-        if let ExprKind::Case { arms, other } = &action.kind {
-            let binds =
-                |e: &Expr| matches!(e.kind, ExprKind::Bool(false)) || Self::binds_field(e, v);
-            return arms.iter().all(|(_, a)| binds(a)) && other.as_deref().is_none_or(binds);
-        }
-        Self::binds_field(action, v)
+        // A tuple projection requires a witness for every component.
+        // Other fields may change on the same edge (e.g. a process step
+        // running alongside an independent action of another process).
+        let fields = match &vars.kind {
+            ExprKind::TupleLit(xs) if !xs.is_empty() => xs.as_slice(),
+            _ => std::slice::from_ref(vars),
+        };
+        fields.iter().all(|item| {
+            let ExprKind::Ident(v) = &item.kind else { return false };
+            if !self.var_set.contains(v.as_str()) {
+                return false;
+            }
+            // For a partial CASE use the exact ENABLED search. A missing OTHER
+            // is an error. A disabled branch can never supply a witness.
+            if let ExprKind::Case { arms, other } = &action.kind {
+                let binds =
+                    |e: &Expr| matches!(e.kind, ExprKind::Bool(false)) || Self::binds_field(e, v);
+                return arms.iter().all(|(_, a)| binds(a)) && other.as_deref().is_none_or(binds);
+            }
+            Self::binds_field(action, v)
+        })
     }
 
     fn constant_fair_view(&self, view: &Expr, scope: &Scope) -> bool {
@@ -15215,7 +15227,13 @@ impl<'a> Emitter<'a> {
             return true;
         }
         let expanded = self.inline_step_action(action, 8);
-        if self.projected_action(&expanded, &f.vars) {
+        let mut scope = Scope::new(false);
+        for bound in &f.binders {
+            for name in bound.pats.iter().flat_map(BoundPat::names) {
+                scope.locals.insert(name.to_owned(), to_snake(name));
+            }
+        }
+        if self.projected_action(&expanded, self.view_expr(&f.vars, &scope)) {
             return true;
         }
         let arms = split_disjuncts(&expanded);
@@ -15271,7 +15289,7 @@ impl<'a> Emitter<'a> {
             // Mixed disjunctions share a single enabledness test. For one
             // projected field each equality or choice determines that test.
             let expanded = self.inline_step_action(&f.action, 8);
-            if !self.projected_action(&expanded, &f.vars)
+            if !self.projected_action(&expanded, view)
                 && (self.var_set.len() != 1
                     || split_disjuncts(&expanded).iter().any(|a| {
                         self.is_step_pred_expr(a)
