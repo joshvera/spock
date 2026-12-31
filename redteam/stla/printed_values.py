@@ -21,14 +21,17 @@ def instrument(code):
         ty = "Set<E>"
     else:
         raise ValueError("unknown PrintT result type")
+    # The ordered Init emitter binds x before the PrintT guard. Archived
+    # migrations inline the same zero in the state constructor.
+    field = "x" if code.count("let x: Int = 0;\n        require {") == 1 else "x: 0"
     edits = [
         ("struct State {", "struct State {\n    observed: " + ty + ","),
         ("impl State {", "impl State {\n    fn observe(self) -> Bool { self.x == 0 }"),
         ('require {\n            let _print_args = (("value",',
          'let payload = {\n            let _print_args = (("value",'),
-        ("_print_args.1\n        };\n        State { x: 0 }",
+        ("_print_args.1\n        };\n        State { " + field + " }",
          "_print_args\n        };\n        require payload.1;\n"
-         "        State { x: 0, observed: payload.0.1 }"),
+         "        State { " + field + ", observed: payload.0.1 }"),
         ("model probe {", "model probe {\n    invariants = [State::observe];"),
     ]
     for old, new in edits:

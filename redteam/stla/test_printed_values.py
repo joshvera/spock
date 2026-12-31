@@ -33,6 +33,15 @@ impl State {
 }
 model probe {
 }'''
+        bound = original.replace("require {", "let x: Int = 0;\n        require {").replace(
+            "State { x: 0 }", "State { x }"
+        )
+        observed = instrument(bound)
+        self.assertIn("let x: Int = 0;", observed)
+        self.assertIn("State { x, observed: payload.0.1 }", observed)
+        self.assertIn("require payload.1;", observed)
+        with self.assertRaises(ValueError):
+            instrument(bound.replace("let x: Int = 0;", "let x: Int = 1;"))
         code = instrument(original)
         self.assertIn('(("value", e() + 1), true)', code)
         self.assertIn('observed: payload.0.1', code)
