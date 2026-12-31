@@ -12208,10 +12208,12 @@ impl<'a> Emitter<'a> {
             ExprKind::Infix(InfixOp::Cup, a, b) => {
                 let ta = self.emit_set_test(a, scope, test, depth + 1)?;
                 let tb = self.emit_set_test(b, scope, test, depth + 1)?;
+                let pair = fresh_local_name("_cup", scope);
                 Some(match test {
-                    SetTest::Finite | SetTest::Empty => format!("(({ta}) && ({tb}))"),
+                    SetTest::Finite | SetTest::Empty => {
+                        format!("{{ let {pair} = ({ta}, {tb}); {pair}.0 && {pair}.1 }}")
+                    }
                     SetTest::Factor => {
-                        let pair = fresh_local_name("_cup", scope);
                         format!(
                             "{{ let {pair} = ({ta}, {tb}); ({pair}.0.0 && {pair}.1.0, {pair}.0.1 && {pair}.1.1) }}"
                         )
@@ -12225,12 +12227,14 @@ impl<'a> Emitter<'a> {
                     SetTest::Finite if a_fin && b_fin => {
                         let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
                         let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
-                        Some(format!("(({fa}) && ({fb}))"))
+                        let pair = fresh_local_name("_cap", scope);
+                        Some(format!("{{ let {pair} = ({fa}, {fb}); {pair}.0 && {pair}.1 }}"))
                     }
                     SetTest::Finite if a_fin || b_fin => {
                         let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
                         let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
-                        Some(format!("(({fa}) || ({fb}))"))
+                        let pair = fresh_local_name("_cap", scope);
+                        Some(format!("{{ let {pair} = ({fa}, {fb}); {pair}.0 || {pair}.1 }}"))
                     }
                     SetTest::Empty if a_fin && b_fin => {
                         let value = self.emit_set_value(set, scope);
@@ -12250,17 +12254,20 @@ impl<'a> Emitter<'a> {
                     SetTest::Finite if a_fin && b_fin => {
                         let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
                         let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
-                        Some(format!("(({fa}) && ({fb}))"))
+                        let pair = fresh_local_name("_diff", scope);
+                        Some(format!("{{ let {pair} = ({fa}, {fb}); {pair}.0 && {pair}.1 }}"))
                     }
                     SetTest::Finite if a_fin => {
                         let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
                         let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
-                        Some(format!("(({fa}) && (({fb}) || true))"))
+                        let pair = fresh_local_name("_diff", scope);
+                        Some(format!("{{ let {pair} = ({fa}, {fb}); {pair}.0 }}"))
                     }
                     SetTest::Finite if b_fin => {
                         let fa = self.emit_set_test(a, scope, SetTest::Finite, depth + 1)?;
                         let fb = self.emit_set_test(b, scope, SetTest::Finite, depth + 1)?;
-                        Some(format!("(({fa}) && ({fb}))"))
+                        let pair = fresh_local_name("_diff", scope);
+                        Some(format!("{{ let {pair} = ({fa}, {fb}); {pair}.0 && {pair}.1 }}"))
                     }
                     SetTest::Empty if a_fin && b_fin => {
                         let value = self.emit_set_value(set, scope);
@@ -12545,16 +12552,16 @@ impl<'a> Emitter<'a> {
                 let value = self.emit_expr(&args[i], scope, expected);
                 return format!("({value})");
             }
-            // These ordinary lowerings use placeholders or predicates. They
-            // cannot stand in for an evaluated TLC value or assertion here.
+            // These ordinary lowerings still use placeholders, so they cannot
+            // stand in for an evaluated TLC value inside Print. (`Assert` and
+            // `IsFiniteSet` are lowered faithfully via singleton `choose` and
+            // `emit_set_test`, respectively.)
             if scope.in_print
                 && matches!(
                     fname.as_str(),
-                    "Assert"
-                        | "TLCSet"
+                    "TLCSet"
                         | "TLCGet"
                         | "JsonSerialize"
-                        | "IsFiniteSet"
                         | "PrettyPrint"
                         | "IsStrictlyTotallyOrderedUnder"
                 )

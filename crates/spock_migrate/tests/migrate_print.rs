@@ -56,7 +56,7 @@ fn print_preserves_short_circuiting_and_returns_the_second_argument() {
 
 #[test]
 fn print_refuses_values_that_would_be_replaced_with_placeholders() {
-    for arg in ["Nat", r#"Assert(FALSE, "error")"#] {
+    for arg in ["Nat", "TLCGet(1)", r#"PrettyPrint(1)"#] {
         let tla = format!(
             "---- MODULE Logging ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ Print({arg}, TRUE)\nNext == UNCHANGED x\n===="
         );
@@ -65,6 +65,164 @@ fn print_refuses_values_that_would_be_replaced_with_placeholders() {
         assert!(result.typecheck_errors.iter().any(|e| e.contains("Print")), "{arg}: {result:?}");
         assert!(spock_types::load("logging.spock", &result.code, None).is_err());
     }
+}
+
+#[test]
+fn print_evaluates_assert_and_isfiniteset_faithfully() {
+    // Assert(FALSE, "error") inside Print raises a runtime error (matching TLC rc=75).
+    for init_body in [
+        r#"Print(Assert(FALSE, "error"), TRUE)"#,
+        r#"PrintT(Assert(FALSE, "e"))"#,
+        r#"PrintT(<<"value", Assert(FALSE, "e")>>)"#,
+    ] {
+        let tla = format!(
+            "---- MODULE Logging ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ {init_body}\nNext == UNCHANGED x\n===="
+        );
+        let res =
+            migrate_str(&tla, Some("INIT Init\nNEXT Next\n"), &MigrateOptions::default()).unwrap();
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "{init_body}: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        let program = spock_types::load("logging.spock", &res.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
+        assert!(
+            matches!(report.outcome, Outcome::Error { .. }),
+            "{init_body}: expected runtime error, got {:?}\n{}",
+            report.outcome,
+            res.code
+        );
+    }
+
+    // Direct, helper-indirected, and tuple-wrapped Assert inside Print/PrintT.
+    for defs in [
+        r"Safe == PrintT(Assert(TRUE, 1))",
+        r"Safe == Print(Assert(TRUE, 1), TRUE)",
+        r"E == Assert(TRUE, 1)
+Safe == PrintT(E)",
+        r#"Safe == PrintT(<<"value", Assert(TRUE, 1)>>)"#,
+        r#"E == Assert(TRUE, 1)
+Safe == PrintT(<<"value", E>>)"#,
+        // Undemanded Assert(FALSE, ..) must not raise.
+        r#"Safe == IF x = 0 THEN TRUE ELSE Print(Assert(FALSE, "e"), TRUE)"#,
+        r#"Safe == x = 0 \/ Print(Assert(FALSE, "e"), TRUE)"#,
+    ] {
+        assert_eq!(run(defs), Outcome::Ok, "{defs}");
+    }
+
+    for defs in [
+        r#"Safe == Print(Assert(FALSE, "e"), TRUE)"#,
+        r#"E == Assert(FALSE, "e")
+Safe == PrintT(E)"#,
+        r#"Safe == PrintT(<<"value", Assert(FALSE, "e")>>)"#,
+        r#"E == Assert(FALSE, "e")
+Safe == PrintT(<<"value", E>>)"#,
+    ] {
+        let outcome = run(defs);
+        assert!(matches!(outcome, Outcome::Error { .. }), "{defs}: {outcome:?}");
+    }
+
+    for defs in [
+        r"Safe == PrintT(Assert(TRUE, 1 \div x))",
+        r"Safe == Print(Assert(TRUE, 1 \div x), TRUE)",
+        r"E == Assert(TRUE, 1 \div x)
+Safe == PrintT(E)",
+        r#"Safe == PrintT(<<"value", Assert(TRUE, 1 \div x)>>)"#,
+        r#"E == Assert(TRUE, 1 \div x)
+Safe == PrintT(<<"value", E>>)"#,
+    ] {
+        let outcome = run(defs);
+        assert!(
+            matches!(&outcome, Outcome::Error { message, .. } if message.contains("zero")),
+            "{defs}: {outcome:?}"
+        );
+    }
+
+    // IsFiniteSet inside PrintT: decidable finite/infinite cases match TLC, demanded errors raise,
+    // and undecidable arguments remain refused at migration.
+    let run_fs = |defs: &str| {
+        let tla = format!(
+            "---- MODULE Logging ----\nEXTENDS TLC, Integers, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{defs}\n===="
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
+        let res = migrate_str(&tla, Some(cfg), &MigrateOptions::default()).unwrap();
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "{defs}: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        let program = spock_types::load("logging.spock", &res.code, None).unwrap();
+        check(&program, &Options { workers: 1, ..Options::exact() }).outcome
+    };
+
+    for defs in [
+        r#"Safe == PrintT(<<"value", IsFiniteSet(Nat)>>)"#,
+        r#"Safe == PrintT(<<"value", IsFiniteSet({1})>>)"#,
+        r#"Safe == PrintT(<<"value", IsFiniteSet(SUBSET Nat)>>)"#,
+        r#"Safe == PrintT(<<"value", IsFiniteSet(STRING)>>)"#,
+    ] {
+        assert_eq!(run_fs(defs), Outcome::Ok, "{defs}");
+    }
+
+    for defs in [
+        r"Safe == PrintT(IsFiniteSet({1 \div x}))",
+        r"Safe == PrintT(IsFiniteSet({1 \div x} \cap {}))",
+        r"Safe == PrintT(IsFiniteSet({} \cap {1 \div x}))",
+        r"Safe == PrintT(IsFiniteSet({} \cap ({1 \div x} \cup Nat)))",
+    ] {
+        let outcome = run_fs(defs);
+        assert!(
+            matches!(&outcome, Outcome::Error { message, .. } if message.contains("zero")),
+            "{defs}: {outcome:?}"
+        );
+    }
+
+    let undecidable_tla = r#"---- MODULE UndecidableFS ----
+EXTENDS TLC, Integers, FiniteSets
+VARIABLE x
+Init == x = 0 /\ PrintT(IsFiniteSet({n \in Nat : n > x}))
+Next == UNCHANGED x
+===="#;
+    let undecidable =
+        migrate_str(undecidable_tla, Some("INIT Init\nNEXT Next\n"), &MigrateOptions::default())
+            .unwrap();
+    assert!(!undecidable.typecheck_errors.is_empty(), "{}", undecidable.code);
+
+    // User-defined Assert (with aliased INSTANCE TLC) and user-defined IsFiniteSet use user defs.
+    let user_assert_tla = r#"---- MODULE UserAssert ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Assert(c, m) == 42
+Init == x = 0
+Next == UNCHANGED x
+Safe == T!Print(Assert(FALSE, "e"), Assert(FALSE, "e") = 42)
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
+    let ua = migrate_str(user_assert_tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(ua.typecheck_errors.is_empty(), "{:?}\n{}", ua.typecheck_errors, ua.code);
+    let ua_prog = spock_types::load("user_assert.spock", &ua.code, None).unwrap();
+    let ua_rep = check(&ua_prog, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(ua_rep.outcome, Outcome::Ok);
+    assert_eq!(ua_rep.distinct, 1);
+
+    let user_fs_tla = r#"---- MODULE UserFS ----
+EXTENDS TLC, Integers
+VARIABLE x
+IsFiniteSet(S) == FALSE
+Init == x = 0
+Next == UNCHANGED x
+Safe == Print(IsFiniteSet({1}), IsFiniteSet({1}) = FALSE)
+===="#;
+    let ufs = migrate_str(user_fs_tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(ufs.typecheck_errors.is_empty(), "{:?}\n{}", ufs.typecheck_errors, ufs.code);
+    let ufs_prog = spock_types::load("user_fs.spock", &ufs.code, None).unwrap();
+    let ufs_rep = check(&ufs_prog, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(ufs_rep.outcome, Outcome::Ok);
+    assert_eq!(ufs_rep.distinct, 1);
 }
 
 #[test]

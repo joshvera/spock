@@ -5226,12 +5226,14 @@ fn infer_expr(
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
                     }
                     "TLCEval" if arg_tys.len() == 1 => return arg_tys[0].clone(),
-                    "Assert" if arg_tys.len() == 2 => {
+                    "Assert" if arg_tys.len() == 2 && !defs.contains_key("Assert") => {
                         solver.unify(&arg_tys[0], &Ty::Bool);
                         return Ty::Bool;
                     }
-                    "IsFiniteSet"
-                    | "PrintT"
+                    "IsFiniteSet" if !defs.contains_key("IsFiniteSet") => {
+                        return Ty::Bool;
+                    }
+                    "PrintT"
                     | "IsDyadicRational"
                     | "JsonSerialize"
                     | "TLCSet"
@@ -6079,6 +6081,28 @@ fn infer_expr(
         ExprKind::ModuleRef { prefix, op } => {
             if let Some(sub) = resolve_subexpr_ref(prefix, op, defs) {
                 return infer_expr(sub, locals, defs, op_sigs, var_set, env, solver);
+            }
+            let op_name = match &op.kind {
+                ExprKind::Ident(n) => Some(n.as_str()),
+                ExprKind::Apply { callee, .. } => match &callee.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if matches!(
+                op_name,
+                Some(
+                    "PrintT"
+                        | "Print"
+                        | "Assert"
+                        | "ToString"
+                        | "TLCGet"
+                        | "TLCSet"
+                        | "RandomElement"
+                )
+            ) {
+                return infer_expr(op, locals, defs, op_sigs, var_set, env, solver);
             }
             solver.fresh()
         }
