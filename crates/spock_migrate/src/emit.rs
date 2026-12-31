@@ -8408,6 +8408,11 @@ impl<'a> Emitter<'a> {
                     return local.clone();
                 }
                 let mut b = self.emit_expr(base, scope, None);
+                // A record literal used as a match subject needs a boundary
+                // between its constructor and the subsequent match arms.
+                if matches!(base.kind, ExprKind::RecordLit(_)) {
+                    b = format!("({b})");
+                }
                 let mut bty = self.guess_expr_ty(base, scope);
                 if let Some(Ty::Option(inner)) = &bty {
                     if let Ty::Struct(stn) = inner.as_ref() {

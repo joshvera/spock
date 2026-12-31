@@ -90,3 +90,27 @@ Bad == \A i \in 1..2 : snap.obs[i][1] = "a"
         Some(1),
     );
 }
+
+#[test]
+fn membership_of_a_message_value_uses_the_complete_tagged_set() {
+    let source = r#"---- MODULE Inbox ----
+EXTENDS Naturals
+VARIABLES msgs
+Packets == [kind : {"read"}, key : 1..2] \cup [kind : {"write"}, key : 1..2, val : 1..2]
+TypeOK == msgs \subseteq Packets
+Init == msgs = {}
+Send(m) == /\ m.key = 1
+           /\ msgs' = msgs \cup {m}
+Next == Send([kind |-> "read", key |-> 1]) \/ Send([kind |-> "write", key |-> 1, val |-> 2])
+Present(m) == m \in msgs
+Good == TypeOK /\ \A m \in msgs : Present(m)
+Bad == \A m \in Packets : ~Present(m)
+===="#;
+    verify(source, "Good", |o| matches!(o, Outcome::Ok), Some(4));
+    verify(
+        source,
+        "Bad",
+        |o| matches!(o,Outcome::InvariantViolated{trace,..} if trace.len()==2),
+        None,
+    );
+}

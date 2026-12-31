@@ -824,6 +824,14 @@ pub fn analyze_tag_set_splitting(
         // `Set<Message>` would mismatch the split per-tag struct bucket `Set<MessageP1a>`.
         fn has_unsplit_use(e: &Expr, var: &str) -> bool {
             match &e.kind {
+                // A computed message can refer to any variant. Membership
+                // cannot be tested by unioning sets of distinct payload types.
+                ExprKind::Infix(InfixOp::In | InfixOp::NotIn, item, set)
+                    if matches!(&set.kind, ExprKind::Ident(name) if name == var)
+                        && !matches!(&item.kind, ExprKind::RecordLit(_)) =>
+                {
+                    true
+                }
                 // Multi-element set literal union `msgs' = msgs \cup {m1, m2}`
                 ExprKind::Infix(InfixOp::Cup, a, b) => {
                     let is_multi_add = |v_e: &Expr, s_e: &Expr| {
