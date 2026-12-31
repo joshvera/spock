@@ -11806,9 +11806,9 @@ impl<'a> Emitter<'a> {
                     match f_ty {
                         Some(Ty::Seq(et)) => {
                             let et_s = et.render();
+                            let step = emit_fold_step(self, "_s[_i]", &et, "_acc");
                             let idx = self.extra_helpers.len();
                             let hname = format!("_fold_seq_{idx}");
-                            let step = emit_fold_step(self, "_s[_i]", &et, "_acc");
                             let code = format!(
                                 "fn {hname}(_s: Seq<{et_s}>, _i: Int, _acc: {acc_ty_s}) -> {acc_ty_s} {{\n    if _i >= _s.len() {{ _acc }} else {{ {hname}(_s, _i + 1, {step}) }}\n}}"
                             );
@@ -11818,9 +11818,9 @@ impl<'a> Emitter<'a> {
                         Some(Ty::Map(kt, vt)) => {
                             let kt_s = kt.render();
                             let vt_s = vt.render();
+                            let step = emit_fold_step(self, "_m[_k]", &vt, "_acc");
                             let idx = self.extra_helpers.len();
                             let hname = format!("_fold_map_{idx}");
-                            let step = emit_fold_step(self, "_m[_k]", &vt, "_acc");
                             let code = format!(
                                 "fn {hname}(_m: Map<{kt_s}, {vt_s}>, _ks: Set<{kt_s}>, _acc: {acc_ty_s}) -> {acc_ty_s} {{\n    if _ks.is_empty() {{ _acc }} else {{\n        let _k = choose _x in _ks {{ true }};\n        {hname}(_m, _ks - {{_k}}, {step})\n    }}\n}}"
                             );
