@@ -5379,6 +5379,12 @@ fn infer_expr(
                 ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(0))
             ) {
                 Ty::Range { lo: "0".into(), hi: "__zseq__".into(), inclusive: true }
+            } else if let ExprKind::Ident(p) = &domain.kind
+                && let Some(lt) = locals.get(p)
+            {
+                let elem = solver.fresh();
+                solver.unify(lt, &Ty::Set(Box::new(elem.clone())));
+                solver.resolve(&elem)
             } else {
                 type_from_set_expr(domain, "key", defs, env, solver)
             };
