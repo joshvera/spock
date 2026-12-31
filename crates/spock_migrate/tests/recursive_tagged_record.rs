@@ -16,7 +16,7 @@ Good == Depth(tree) \in 0..2
 Bad == Depth(tree) < 2
 ===="#;
     let parsed = spock_migrate::parse::parse_tla(src).unwrap();
-    let env = spock_migrate::infer::infer_module(&parsed, &Default::default());
+    let env = spock_migrate::infer::infer_module(&parsed, &Default::default(), &Default::default());
     assert!(!env.vars["tree"].is_finite_type(&env));
     for optimize in [true, false] {
         for property in ["Good", "Bad"] {

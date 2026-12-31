@@ -16,7 +16,7 @@ Changes(old, new) == [kind |-> "changed", added |-> new \ old, removed |-> old \
     )
     .unwrap();
     let cfg = parse_cfg("CONSTANT Refs = {a,b}\n").unwrap();
-    let env = infer_module(&spec, &cfg);
+    let env = infer_module(&spec, &cfg, &Default::default());
     assert!(env.diagnostics.is_empty(), "{:?}", env.diagnostics);
     let expected = Ty::Set(Box::new(Ty::Atom("Refs".into())));
     assert_eq!(
@@ -37,7 +37,7 @@ Changes(old,new) == [kind |-> "delta", added |-> new \ old]
     )
     .unwrap();
     let cfg = parse_cfg("CONSTANTS A = {a1, a2} B = {b1, b2}\n").unwrap();
-    let env = infer_module(&spec, &cfg);
+    let env = infer_module(&spec, &cfg, &Default::default());
     assert!(
         env.diagnostics.iter().any(|d| d.message.contains("param old of Changes")),
         "{:?}",

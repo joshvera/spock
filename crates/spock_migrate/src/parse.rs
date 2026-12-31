@@ -782,11 +782,11 @@ fn check_expr_alias_collisions<'a>(
             }
             Ok(())
         }
-        ExprKind::Fairness { vars, action, instance, .. } => {
+        ExprKind::Fairness { vars, action, instance_guard, .. } => {
             check_expr_alias_collisions(vars, aliases, declared)?;
             check_expr_alias_collisions(action, aliases, declared)?;
-            for e in instance {
-                check_expr_alias_collisions(e, aliases, declared)?;
+            if let Some(guard) = instance_guard {
+                check_expr_alias_collisions(guard, aliases, declared)?;
             }
             Ok(())
         }
@@ -4800,7 +4800,6 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                         instance_guard: None,
                         vars: Box::new(lower_expr(kids[0], src)),
                         action: Box::new(lower_expr(kids[1], src)),
-                        instance: Vec::new(),
                     },
                     sp,
                 )

@@ -101,7 +101,7 @@ Other == Cases
     )
     .unwrap();
     let cfg = parse_cfg("CONSTANT Cases <- Empty\n").unwrap();
-    let env = infer_module(&source, &cfg);
+    let env = infer_module(&source, &cfg, &Default::default());
     assert!(env.empty_quantifier_domains.is_empty());
     assert!(env.diagnostics.iter().any(|d| d.message.contains("const Cases")));
 }
