@@ -1382,8 +1382,10 @@ fn expand_single_instance(
                 || parent_consts.contains(&d.name)
                 || parent_vars.contains(&d.name))
         {
+            let origin =
+                sub_origins.get(&d.name).map(|name| format!(" ({name})")).unwrap_or_default();
             return Err(format!(
-                "ambiguous unaliased INSTANCE definition {} from {}. Use a named instance, A == INSTANCE {} WITH ...",
+                "ambiguous unaliased INSTANCE definition {}{origin} from {}. Use a named instance, A == INSTANCE {} WITH ...",
                 d.name, inst.module, inst.module
             ));
         }
