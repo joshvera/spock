@@ -11625,6 +11625,134 @@ impl<'a> Emitter<'a> {
         if needs_parens { format!("({s})") } else { s }
     }
 
+    /// True if `expr` (or any operator it calls) contains an infinite set, a `.cfg`
+    /// override, an action, or a `Print`-sensitive builtin that requires call-site
+    /// inlining under `scope.in_print` rather than a normal function call.
+    fn expr_needs_print_inlining(&self, expr: &Expr, seen: &mut HashSet<String>) -> bool {
+        match &expr.kind {
+            ExprKind::NatSet | ExprKind::IntSet | ExprKind::StrSet => true,
+            ExprKind::Ident(n) => {
+                if n == "IOEnv" || self.env.cfg_overrides.contains_key(n) {
+                    return true;
+                }
+                if seen.insert(n.clone())
+                    && let Some(&def) = self.defs.get(n.as_str())
+                {
+                    return is_action_expr(&def.body, self.env)
+                        || self.expr_needs_print_inlining(&def.body, seen);
+                }
+                false
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(n) = &callee.kind {
+                    if matches!(
+                        n.as_str(),
+                        "Print"
+                            | "PrintT"
+                            | "Assert"
+                            | "RandomElement"
+                            | "TLCSet"
+                            | "TLCGet"
+                            | "JsonSerialize"
+                            | "IsFiniteSet"
+                            | "PrettyPrint"
+                            | "IsStrictlyTotallyOrderedUnder"
+                    ) || self.env.cfg_overrides.contains_key(n)
+                    {
+                        return true;
+                    }
+                    if seen.insert(n.clone())
+                        && let Some(&def) = self.defs.get(n.as_str())
+                        && (is_action_expr(&def.body, self.env)
+                            || self.expr_needs_print_inlining(&def.body, seen))
+                    {
+                        return true;
+                    }
+                } else if self.expr_needs_print_inlining(callee, seen) {
+                    return true;
+                }
+                args.iter().any(|a| self.expr_needs_print_inlining(a, seen))
+            }
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Str(_)
+            | ExprKind::BoolSet
+            | ExprKind::PrevFuncVal
+            | ExprKind::Unsupported(_) => false,
+            ExprKind::Prefix(_, inner)
+            | ExprKind::Postfix(_, inner)
+            | ExprKind::FieldAccess(inner, _)
+            | ExprKind::UnboundedQuant { body: inner, .. }
+            | ExprKind::TemporalQuant { body: inner, .. }
+            | ExprKind::Lambda { body: inner, .. } => self.expr_needs_print_inlining(inner, seen),
+            ExprKind::ModuleRef { op, .. } => self.expr_needs_print_inlining(op, seen),
+            ExprKind::Infix(op, lhs, rhs) => {
+                (matches!(op, InfixOp::In | InfixOp::NotIn)
+                    && matches!(rhs.kind, ExprKind::BoolSet))
+                    || self.expr_needs_print_inlining(lhs, seen)
+                    || self.expr_needs_print_inlining(rhs, seen)
+            }
+            ExprKind::FuncSet { domain: lhs, codomain: rhs }
+            | ExprKind::Fairness { vars: lhs, action: rhs, .. }
+            | ExprKind::Stutter { vars: lhs, action: rhs, .. } => {
+                self.expr_needs_print_inlining(lhs, seen)
+                    || self.expr_needs_print_inlining(rhs, seen)
+            }
+            ExprKind::ConjList(xs)
+            | ExprKind::DisjList(xs)
+            | ExprKind::SetLit(xs)
+            | ExprKind::TupleLit(xs) => xs.iter().any(|x| self.expr_needs_print_inlining(x, seen)),
+            ExprKind::FuncApply { base, args } => {
+                self.expr_needs_print_inlining(base, seen)
+                    || args.iter().any(|a| self.expr_needs_print_inlining(a, seen))
+            }
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::SetMap { expr: body, bounds }
+            | ExprKind::FuncLit { bounds, body } => {
+                bounds.iter().any(|b| self.expr_needs_print_inlining(&b.domain, seen))
+                    || self.expr_needs_print_inlining(body, seen)
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                domain.as_ref().is_some_and(|d| self.expr_needs_print_inlining(d, seen))
+                    || self.expr_needs_print_inlining(body, seen)
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                self.expr_needs_print_inlining(cond, seen)
+                    || self.expr_needs_print_inlining(then_br, seen)
+                    || self.expr_needs_print_inlining(else_br, seen)
+            }
+            ExprKind::Case { arms, other } => {
+                arms.iter().any(|(g, v)| {
+                    self.expr_needs_print_inlining(g, seen)
+                        || self.expr_needs_print_inlining(v, seen)
+                }) || other.as_ref().is_some_and(|o| self.expr_needs_print_inlining(o, seen))
+            }
+            ExprKind::Let { defs, body } => {
+                defs.iter().any(|d| self.expr_needs_print_inlining(&d.body, seen))
+                    || self.expr_needs_print_inlining(body, seen)
+            }
+            ExprKind::SetFilter { bound, filter } => {
+                self.expr_needs_print_inlining(&bound.domain, seen)
+                    || self.expr_needs_print_inlining(filter, seen)
+            }
+            ExprKind::RecordLit(fields) | ExprKind::RecordSet(fields) => {
+                fields.iter().any(|(_, v)| self.expr_needs_print_inlining(v, seen))
+            }
+            ExprKind::Except { base, updates } => {
+                self.expr_needs_print_inlining(base, seen)
+                    || updates.iter().any(|u| {
+                        self.expr_needs_print_inlining(&u.value, seen)
+                            || u.path.iter().any(|step| match step {
+                                crate::ast::ExceptStep::Index(xs) => {
+                                    xs.iter().any(|x| self.expr_needs_print_inlining(x, seen))
+                                }
+                                crate::ast::ExceptStep::Field(_) => false,
+                            })
+                    })
+            }
+        }
+    }
+
     fn inline_print_helper(
         &mut self,
         def: &OpDef,
@@ -12443,7 +12571,16 @@ impl<'a> Emitter<'a> {
                         "cannot evaluate action {fname} as a Print expression"
                     ));
                 }
-                return self.inline_print_helper(def, args, scope, expected);
+                let can_call_recursive_directly = def.is_recursive
+                    && !self.print_wrappers.contains(fname)
+                    && !self.env.cfg_overrides.contains_key(fname)
+                    && !self.expr_needs_print_inlining(
+                        &def.body,
+                        &mut HashSet::from([def.name.clone()]),
+                    );
+                if !can_call_recursive_directly {
+                    return self.inline_print_helper(def, args, scope, expected);
+                }
             }
             // Call synthesized field-passing helper when inside `init` or another field-passing helper.
             if !scope.in_state_method

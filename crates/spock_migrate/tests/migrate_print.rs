@@ -109,3 +109,35 @@ Safe == Print(Value, TRUE)
         result.code
     );
 }
+
+#[test]
+fn pure_recursive_helper_inside_print_emits_call_while_unsafe_recursive_helper_is_refused() {
+    let ok_tla = r#"---- MODULE RecPrint ----
+EXTENDS Integers, FiniteSets, TLC
+VARIABLE x
+RECURSIVE Sum(_)
+Sum(S) == IF S = {} THEN 0 ELSE LET m == CHOOSE m \in S : \A n \in S : m <= n IN m + Sum(S \ {m})
+Init == x = 0
+Next == UNCHANGED x
+Safe == PrintT(<<x, Sum({1, 2, 3})>>)
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
+    let res = migrate_str(ok_tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+    let program = spock_types::load("rec_print.spock", &res.code, None).unwrap();
+    let report = check(&program, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!(report.distinct, 1);
+
+    let bad_tla = r#"---- MODULE BadRecPrint ----
+EXTENDS Integers, TLC
+VARIABLE x
+RECURSIVE Bad(_)
+Bad(n) == IF n <= 0 THEN (1 \div n) \in Int ELSE Bad(n - 1)
+Init == x = 0
+Next == UNCHANGED x
+Safe == PrintT(Bad(x))
+===="#;
+    let bad = migrate_str(bad_tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(!bad.typecheck_errors.is_empty(), "{}", bad.code);
+}
