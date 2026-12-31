@@ -1252,7 +1252,10 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
             // An operator that only packages its arguments as a tuple can
             // be polymorphic even in a single expression, e.g. (a ++ b) ++ c.
             // Keep every argument exactly once and in evaluation order.
-            let tuple_constructor = matches!(&d.body.kind, ExprKind::TupleLit(items)
+            // A configured replacement is itself a type-inference root.
+            // Keep calls visible so its parameter types remain constrained.
+            let tuple_constructor = !overrides.values().any(|name| name == &d.name)
+                && matches!(&d.body.kind, ExprKind::TupleLit(items)
                 if !items.is_empty()
                     && items.len() == d.params.len()
                     && items.iter().zip(&d.params).all(|(item, param)|
