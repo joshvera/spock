@@ -90,3 +90,33 @@ Bad == ~(\E m \in msgs : m.kind = "A")
         );
     }
 }
+
+#[test]
+fn helper_infers_set_elements_from_an_optional_record_field() {
+    let src = r"---- MODULE Pending ----
+EXTENDS FiniteSets
+CONSTANTS Servers, Nil
+VARIABLES m, used
+Pending == [tags: SUBSET Servers]
+TypeOK == /\ m \in [Servers -> Pending \cup {Nil}] /\ used \in SUBSET Servers
+Init == /\ m = [s \in Servers |-> Nil] /\ used = {}
+Load(s) == /\ m' = [m EXCEPT ![s] = [tags |-> {s}]] /\ UNCHANGED used
+Singleton(tags) == Cardinality(tags) = 1
+Read(s) == /\ m[s] # Nil /\ Singleton(m[s].tags) /\ used' = {s} /\ UNCHANGED m
+Next == \E s \in Servers : Load(s) \/ Read(s)
+Empty == used = {}
+====";
+    let cfg =
+        "CONSTANTS Servers = {s1,s2}\nNil = Nil\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Empty\n";
+    for optimize in [true, false] {
+        let out = migrate_str(src, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+            .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}\n{}", out.diagnostics, out.code);
+        let p = spock_types::load("pending.spock", &out.code, None).unwrap();
+        match check(&p, &Options { workers: 1, ..Options::exact() }).outcome {
+            Outcome::InvariantViolated { trace, .. } => assert_eq!(trace.len(), 3),
+            other => panic!("{other:?}\n{}", out.code),
+        }
+    }
+}

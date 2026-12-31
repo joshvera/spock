@@ -5727,6 +5727,14 @@ fn infer_expr(
                     }
                 }
                 Ty::Option(inner) => {
+                    // Projection on an absent record fails. A successful
+                    // projection has exactly the declared type of the field.
+                    if let Ty::Struct(name) = inner.as_ref()
+                        && let Some(record) = env.structs.get(name)
+                        && let Some((_, field_ty)) = record.fields.iter().find(|(k, _)| k == field)
+                    {
+                        return field_ty.clone();
+                    }
                     if let Ty::Sum(sname) = inner.as_ref()
                         && let Some(sd) = env.sums.get(sname)
                     {
