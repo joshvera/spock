@@ -13,10 +13,23 @@ def key(case):
     return hashlib.sha256((case["project"] + "/" + case["config"] + "\n" + case["module"]).encode()).hexdigest()[:20]
 
 
+MAX_DOT_MIB = 4096
+
+
+def file_limit_mib(args, requested, *, spock, sandbox):
+    # The large corpus graphs can exceed 1 GiB. Keep the standard cap
+    # for the checker and for ordinary reference runs, including traces.
+    dot = (sandbox and not spock and "-dump" in args
+           and list(args[args.index("-dump") + 1:][:2]) == ["dot", "graph.dot"])
+    maximum = MAX_DOT_MIB if dot else 1024
+    if type(requested) is not int or not 1 <= requested <= maximum:
+        raise ValueError(f"expected an output limit of 1 to {maximum} MiB")
+    return requested
+
+
 def invoke(exe, args, folder, seconds, *, spock, sandbox=True, spock_gib=4, file_mib=8):
     """Include process startup and shutdown. Keep the model directory private."""
-    if type(file_mib) is not int or not 1 <= file_mib <= 1024:
-        raise ValueError("expected an output limit of 1 to 1024 MiB")
+    file_mib = file_limit_mib(args, file_mib, spock=spock, sandbox=sandbox)
     limits = ["prlimit", "--core=0", "--stack=33554432", f"--fsize={file_mib << 20}"]
     if spock:
         if type(spock_gib) is not int or spock_gib < 1:

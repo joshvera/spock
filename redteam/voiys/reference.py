@@ -16,7 +16,7 @@ from zipfile import ZipFile
 from corpus import REVISION, SPLITS, load
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "stla" / "industry"))
-from runner import invoke, populate
+from runner import MAX_DOT_MIB, invoke, populate
 
 
 KEYWORDS = set("""CONSTANT CONSTANTS INIT NEXT SPECIFICATION INVARIANT INVARIANTS
@@ -154,7 +154,7 @@ def main():
         if set(args.pair).difference(names):
             parser.error("select positive pairs from the manifest")
         names = list(dict.fromkeys(args.pair))
-    if min(args.jobs, args.seconds, args.file_mib) < 1 or args.file_mib > 1024:
+    if min(args.jobs, args.seconds, args.file_mib) < 1 or args.file_mib > MAX_DOT_MIB:
         parser.error("invalid resource limits")
     library = community_sources(args.community)
     dest.mkdir(parents=True)

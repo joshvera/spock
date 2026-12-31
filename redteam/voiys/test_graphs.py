@@ -7,9 +7,24 @@ import unittest
 from layouts import grade_diff
 from graphs import index, verify, verify_reference
 from reference import closed_graph, graph_config, REVISION
+from runner import file_limit_mib
 
 
 class GraphTests(unittest.TestCase):
+    def test_large_output_limit_is_only_for_sandboxed_dot_exports(self):
+        dot = ["tlc", "-dump", "dot", "graph.dot", "-config", "model.cfg"]
+        self.assertEqual(file_limit_mib(dot, 4096, spock=False, sandbox=True), 4096)
+        for limit in (True, 0, -1, 4097, 2.0):
+            with self.assertRaises(ValueError):
+                file_limit_mib(dot, limit, spock=False, sandbox=True)
+        for args, spock, sandbox in [
+            (dot, True, True), (dot, False, False), (["tlc"], False, True),
+            (["-dump", "json", "graph.dot"], False, True),
+            (["-dump", "dot", "trace.dot"], False, True),
+        ]:
+            with self.assertRaises(ValueError):
+                file_limit_mib(args, 1025, spock=spock, sandbox=sandbox)
+
     def test_remove_only_observers_even_with_multiline_lists(self):
         original = ('INIT Init NEXT Next\n'
                     'INVARIANTS Good\n  AlsoGood\n'
