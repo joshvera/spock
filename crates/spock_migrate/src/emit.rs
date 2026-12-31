@@ -13247,7 +13247,7 @@ impl<'a> Emitter<'a> {
         }
         let ret = result.map_or_else(|| "true".into(), |e| self.emit_expr(e, scope, expected));
         let name = fresh_local_name("_print_args", scope);
-        format!("{{ let {name} = {logged}; {ret} }}")
+        format!("{{ let {name} = ({logged}, {ret}); {name}.1 }}")
     }
 
     /// True only when `set` is structurally guaranteed finite in every state
