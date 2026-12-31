@@ -52,3 +52,20 @@ Bad == s[1] = 3
         2,
     );
 }
+
+#[test]
+fn quantified_suffixes_preserve_exact_length_and_one_based_indices() {
+    verify(
+        r"---- MODULE Suffixes ----
+EXTENDS Integers, Sequences
+VARIABLE s
+Init == s = <<3>>
+Next == UNCHANGED s
+Good == /\ \A k \in 0..2 : \A tail \in [1..k -> {1,2}] :
+                Len(s \o tail) = k + 1
+        /\ \E t \in [1..2 -> {1,2}] : Len(t) = 2 /\ t[1] = 2 /\ t[2] = 1
+Bad == \A t \in [1..2 -> {1,2}] : Len(t) = 2 /\ t[1] = 2
+====",
+        1,
+    );
+}

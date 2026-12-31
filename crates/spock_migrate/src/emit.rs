@@ -13211,7 +13211,24 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        let bs = self.emit_binders_into(bounds, scope, &mut inner);
+        // A quantified function over 1..k is a sequence if its body uses
+        // sequence operations. Carry that choice into the binder and its
+        // domain together, so subscripts still address the same positions.
+        let bs = if let [bound] = bounds
+            && let [pat @ BoundPat::Ident(name)] = bound.pats.as_slice()
+            && let ExprKind::FuncSet { domain, codomain } = &bound.domain.kind
+            && let ExprKind::Infix(InfixOp::Range, lo, _) = &domain.kind
+            && matches!(lo.kind, ExprKind::Int(1))
+            && needs_sequence(body, name, self.env)
+            && let Some(Ty::Set(elem)) = self.guess_expr_ty(codomain, scope)
+        {
+            let seq = Ty::Seq(elem);
+            let var = bind_pat_typed(pat, &seq, &mut inner);
+            let domain = self.emit_expr(&bound.domain, scope, Some(&Ty::Set(Box::new(seq))));
+            format!("{var} in {domain}")
+        } else {
+            self.emit_binders_into(bounds, scope, &mut inner)
+        };
         let b = self.emit_expr(body, &inner, Some(&Ty::Bool));
         format!("{kw} {bs} {{ {b} }}")
     }
