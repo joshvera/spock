@@ -3,6 +3,7 @@
 These are the tools from the red-team audits of November–December 2026, packaged for
 everyday development:
 - the differential oracle;
+- the [voiys corpus comparison](voiys/README.md) for TLA+ migration, TLC verdicts and must-reject cases;
 - eight fuzzers;
 - the z3 tap, cross-check and query reducers;
 - the spock_gpu (RFD0010) driver, strict regression, fuzzer, corpus runner, scale checks and benchmark, for Metal and CUDA (`gpu/`, see `gpu/README.md`);
