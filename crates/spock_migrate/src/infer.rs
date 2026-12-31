@@ -5385,9 +5385,17 @@ fn infer_expr(
                             // EXCEPT consumes an index. Inferring its domain
                             // must not narrow an optional state variable used
                             // as the index to a permanently present value.
-                            let k = match solver.resolve_head(&k) {
-                                opt @ Ty::Option(_) => opt,
-                                _ => k,
+                            // A bound key still needs its domain constraint,
+                            // even when a call site can also supply a sentinel.
+                            let k = if let [arg] = args.as_slice()
+                                && let ExprKind::Ident(name) = &arg.kind
+                                && var_set.contains(name)
+                                && !locals.contains_key(name)
+                                && let opt @ Ty::Option(_) = solver.resolve_head(&k)
+                            {
+                                opt
+                            } else {
+                                k
                             };
                             let v = solver.fresh();
                             if let Ty::Seq(inner) = cur {
