@@ -595,11 +595,7 @@ fn strip_unexpanded_let_instances_expr(expr: &Expr, tlc_aliases: &HashSet<String
                 })
                 .collect();
             let new_body = strip_unexpanded_let_instances_expr(body, &inner_aliases);
-            if new_defs.is_empty() {
-                new_body
-            } else {
-                Expr::new(ExprKind::Let { defs: new_defs, body: Box::new(new_body) }, expr.span)
-            }
+            Expr::new(ExprKind::Let { defs: new_defs, body: Box::new(new_body) }, expr.span)
         }
         ExprKind::ModuleRef { prefix, op } => {
             let rewritten_op = strip_unexpanded_let_instances_expr(op, tlc_aliases);
