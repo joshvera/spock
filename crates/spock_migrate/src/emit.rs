@@ -89,6 +89,7 @@ struct Emitter<'a> {
     /// Whether the module uses bitwise XOR (`a ^^ b` from `Bitwise`).
     uses_bitxor: bool,
     /// Bounded-sequence recursive helpers keyed by rendered element type `T` -> fn name.
+    seqs_exact_helpers: BTreeMap<String, String>,
     seqs_upto_helpers: BTreeMap<String, String>,
     /// Sequence-builder helpers `fn _seq_from_N(n: Int, f: fn(Int) -> T) -> Seq<T>` keyed by `T`.
     seq_from_helpers: BTreeMap<String, String>,
@@ -433,6 +434,7 @@ fn emit_layout(
         unsupported_errors: Vec::new(),
         uses_pow: false,
         uses_bitxor: false,
+        seqs_exact_helpers: BTreeMap::new(),
         seqs_upto_helpers: BTreeMap::new(),
         seq_from_helpers: BTreeMap::new(),
         select_seq_helpers: BTreeMap::new(),
@@ -1015,6 +1017,12 @@ impl<'a> Emitter<'a> {
         for (elem_ty, fn_name) in &self.select_seq_helpers {
             out.push_str(&format!(
                 "fn {fn_name}(s: Seq<{elem_ty}>, f: fn({elem_ty}) -> Bool) -> Seq<{elem_ty}> {{\n    if s.is_empty() {{\n        []\n    }} else {{\n        let rest = {fn_name}(s.tail(), f);\n        if f(s.head()) {{ [s.head()] ++ rest }} else {{ rest }}\n    }}\n}}\n\n"
+            ));
+        }
+
+        for (elem_ty, fn_name) in &self.seqs_exact_helpers {
+            out.push_str(&format!(
+                "fn {fn_name}(elems: Set<{elem_ty}>, k: Int) -> Set<Seq<{elem_ty}>> {{\n    if k <= 0 {{\n        {{[]}}\n    }} else {{\n        let prev = {fn_name}(elems, k - 1);\n        {{s.push(x) for s in prev, x in elems}}\n    }}\n}}\n\n"
             ));
         }
 
@@ -4590,8 +4598,13 @@ impl<'a> Emitter<'a> {
 
     // Choices assign a value just like deterministic updates. In particular
     // a domain of T supplies Some(t) when the destination is Option<T>.
-    fn option_choice_set(&mut self, dom: &Expr, ty: Option<&Ty>, scope: &Scope) -> Option<String> {
-        let ty @ Ty::Option(_) = ty? else { return None };
+    fn typed_choice_set(&mut self, dom: &Expr, ty: Option<&Ty>, scope: &Scope) -> Option<String> {
+        let ty = ty?;
+        if !matches!(ty, Ty::Option(_))
+            && !(matches!(ty, Ty::Seq(_)) && matches!(dom.kind, ExprKind::FuncSet { .. }))
+        {
+            return None;
+        }
         Some(self.emit_expr(dom, scope, Some(&Ty::Set(Box::new(ty.clone())))))
     }
 
@@ -4601,7 +4614,7 @@ impl<'a> Emitter<'a> {
         vty: Option<&Ty>,
         scope: &Scope,
     ) -> Option<String> {
-        if let Some(set) = self.option_choice_set(dom, vty, scope) {
+        if let Some(set) = self.typed_choice_set(dom, vty, scope) {
             return Some(set);
         }
         match &dom.kind {
@@ -5108,7 +5121,10 @@ impl<'a> Emitter<'a> {
                 let key = format!("case-{v}");
                 let ty = self.env.vars.get(v);
                 let val = if *op == InfixOp::In {
-                    format!("one_of({})", self.emit_set_value(rhs, scope))
+                    let domain = self
+                        .typed_choice_set(rhs, ty, scope)
+                        .unwrap_or_else(|| self.emit_set_value(rhs, scope));
+                    format!("one_of({domain})")
                 } else {
                     self.emit_expr(rhs, scope, ty)
                 };
@@ -6532,7 +6548,7 @@ impl<'a> Emitter<'a> {
                 for (v, dom) in &kept_choices {
                     let next_local = format!("{}_next", self.var_names[v]);
                     let dom_s = self
-                        .option_choice_set(dom, self.env.vars.get(v), &local_scope)
+                        .typed_choice_set(dom, self.env.vars.get(v), &local_scope)
                         .unwrap_or_else(|| self.emit_set_value(dom, &local_scope));
                     // An empty choice has no element from which to infer the type.
                     let ty = self
@@ -7856,8 +7872,8 @@ impl<'a> Emitter<'a> {
                 format!("{{ {key_s} -> {val_s} for {bs} }}")
             }
             ExprKind::FuncSet { domain, codomain } => {
-                // If `Set<Seq<T>>` is expected for `[1..N -> S]` (e.g. N-Queens `Solutions`),
-                // lower to `{ _s for _s in _seqs_upto(S, N) if _s.len() == N }`!
+                // A function over 1..N used as a sequence has exactly N entries.
+                // A nonpositive N produces the singleton containing the empty sequence.
                 if let Some(Ty::Set(inner)) = expected
                     && let Ty::Seq(et) = inner.as_ref()
                     && let ExprKind::Infix(InfixOp::Range, dlo, dhi) = &domain.kind
@@ -7872,17 +7888,15 @@ impl<'a> Emitter<'a> {
                         (**et).clone()
                     };
                     let elem_ty_str = eff_et.render();
-                    let idx = self.seqs_upto_helpers.len();
+                    let idx = self.seqs_exact_helpers.len();
                     let helper = self
-                        .seqs_upto_helpers
+                        .seqs_exact_helpers
                         .entry(elem_ty_str)
-                        .or_insert_with(|| format!("_seqs_upto_{idx}"))
+                        .or_insert_with(|| format!("_seqs_exact_{idx}"))
                         .clone();
                     let s_str = self.emit_set_value(codomain, scope);
                     let hi_s = self.emit_expr(dhi, scope, Some(&Ty::Int));
-                    return format!(
-                        "{{ _s for _s in {helper}({s_str}, {hi_s}) if _s.len() == {hi_s} }}"
-                    );
+                    return format!("{helper}({s_str}, {hi_s})");
                 }
                 let d = self.emit_set_value(domain, scope);
                 let val_set_ty = match expected {
