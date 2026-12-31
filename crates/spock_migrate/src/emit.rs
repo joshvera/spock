@@ -15926,11 +15926,27 @@ impl<'a> Emitter<'a> {
         {
             return self.emit_except(original, updates, scope, expected);
         }
-        let mut base_ty = expected.cloned().or_else(|| self.guess_expr_ty(base, scope));
+        let source_ty = self.guess_expr_ty(base, scope);
+        let mut base_ty = expected.cloned().or_else(|| source_ty.clone());
+        // Both tagged paths rebuild the record in one pass. A repeated field
+        // would need the previous write's value for @, even across tag changes.
+        if updates.len() > 1
+            && (matches!(source_ty, Some(Ty::TaggedEnum(_)))
+                || matches!(base_ty, Some(Ty::TaggedEnum(_))))
+        {
+            let mut fields = HashSet::new();
+            for update in updates {
+                if let [ExceptStep::Field(field)] = update.path.as_slice()
+                    && !fields.insert(field)
+                {
+                    return self.unresolved_expr(format!("repeated tagged EXCEPT field `{field}`"));
+                }
+            }
+        }
         // Special case: `[te_val EXCEPT !.tag = "Other", ...]` where `base` is a `TaggedEnum`
         // (e.g. `opQ[proc][idx].req: Request`) and updating its tag field turns it into a
         // `Struct` (e.g. `FreeRegValue { adr, val, op: Op::Free }`, optionally wrapped in `Sum`)!
-        if let Some(Ty::TaggedEnum(tn)) = self.guess_expr_ty(base, scope)
+        if let Some(Ty::TaggedEnum(tn)) = source_ty
             && let Some(te) = self.env.tagged_enums.get(&tn).cloned()
             && updates
                 .iter()
