@@ -538,26 +538,277 @@ fn decode_let_instance(def: &OpDef) -> Option<InstanceDef> {
     })
 }
 
+/// Refuse any module where an `INSTANCE` alias is declared again while in scope, by anything
+/// (another `INSTANCE`, bound variable, `LAMBDA` or operator parameter, `LET` binding, top-level
+/// definition, `CONSTANT`, or `VARIABLE`, including through `EXTENDS` / unaliased `INSTANCE`).
+///
+/// For a top-level alias the scope is the whole module. For a `LET` alias it is the rest of that
+/// `LET` and its body, so two separate `LET`s that both use the same alias remain valid.
+fn check_instance_alias_collisions(module: &TlaModule) -> Result<(), String> {
+    fn collide(alias: &str) -> String {
+        format!("INSTANCE alias `{alias}` is declared more than once in scope")
+    }
+
+    let mut top_aliases: HashSet<&str> = HashSet::new();
+    for inst in &module.instances {
+        if let Some(alias) = inst.alias.as_deref()
+            && !top_aliases.insert(alias)
+        {
+            return Err(collide(alias));
+        }
+    }
+
+    let mut top_declared: HashSet<&str> = top_aliases.clone();
+    for c in &module.constants {
+        if top_aliases.contains(c.name.as_str()) {
+            return Err(collide(&c.name));
+        }
+        top_declared.insert(c.name.as_str());
+    }
+    for v in &module.variables {
+        if top_aliases.contains(v.as_str()) {
+            return Err(collide(v));
+        }
+        top_declared.insert(v.as_str());
+    }
+    for d in &module.defs {
+        if top_aliases.contains(d.name.as_str()) {
+            return Err(collide(&d.name));
+        }
+        top_declared.insert(d.name.as_str());
+    }
+
+    for inst in &module.instances {
+        let mut sub_declared = top_declared.clone();
+        for p in &inst.params {
+            if top_aliases.contains(p.name.as_str()) {
+                return Err(collide(&p.name));
+            }
+            sub_declared.insert(p.name.as_str());
+        }
+        for (_, rhs) in &inst.substitutions {
+            check_expr_alias_collisions(rhs, &top_aliases, &sub_declared)?;
+        }
+    }
+
+    for d in &module.defs {
+        let mut def_declared = top_declared.clone();
+        for p in &d.params {
+            if top_aliases.contains(p.name.as_str()) {
+                return Err(collide(&p.name));
+            }
+            def_declared.insert(p.name.as_str());
+        }
+        check_expr_alias_collisions(&d.body, &top_aliases, &def_declared)?;
+    }
+
+    for a in &module.assumes {
+        check_expr_alias_collisions(&a.expr, &top_aliases, &top_declared)?;
+    }
+
+    Ok(())
+}
+
+fn check_expr_alias_collisions<'a>(
+    expr: &'a Expr,
+    aliases: &HashSet<&'a str>,
+    declared: &HashSet<&'a str>,
+) -> Result<(), String> {
+    fn collide(alias: &str) -> String {
+        format!("INSTANCE alias `{alias}` is declared more than once in scope")
+    }
+
+    match &expr.kind {
+        ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Str(_)
+        | ExprKind::NatSet
+        | ExprKind::IntSet
+        | ExprKind::BoolSet
+        | ExprKind::StrSet
+        | ExprKind::Ident(_)
+        | ExprKind::PrevFuncVal
+        | ExprKind::Unsupported(_) => Ok(()),
+        ExprKind::Prefix(_, a) | ExprKind::Postfix(_, a) | ExprKind::FieldAccess(a, _) => {
+            check_expr_alias_collisions(a, aliases, declared)
+        }
+        ExprKind::ModuleRef { op, .. } => check_expr_alias_collisions(op, aliases, declared),
+        ExprKind::Infix(_, a, b)
+        | ExprKind::FuncSet { domain: a, codomain: b }
+        | ExprKind::Stutter { action: a, vars: b, .. } => {
+            check_expr_alias_collisions(a, aliases, declared)?;
+            check_expr_alias_collisions(b, aliases, declared)
+        }
+        ExprKind::Apply { callee, args } | ExprKind::FuncApply { base: callee, args } => {
+            check_expr_alias_collisions(callee, aliases, declared)?;
+            for arg in args {
+                check_expr_alias_collisions(arg, aliases, declared)?;
+            }
+            Ok(())
+        }
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => {
+            for x in xs {
+                check_expr_alias_collisions(x, aliases, declared)?;
+            }
+            Ok(())
+        }
+        ExprKind::RecordLit(fields) | ExprKind::RecordSet(fields) => {
+            for (_, v) in fields {
+                check_expr_alias_collisions(v, aliases, declared)?;
+            }
+            Ok(())
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            check_expr_alias_collisions(cond, aliases, declared)?;
+            check_expr_alias_collisions(then_br, aliases, declared)?;
+            check_expr_alias_collisions(else_br, aliases, declared)
+        }
+        ExprKind::Case { arms, other } => {
+            for (g, v) in arms {
+                check_expr_alias_collisions(g, aliases, declared)?;
+                check_expr_alias_collisions(v, aliases, declared)?;
+            }
+            if let Some(o) = other {
+                check_expr_alias_collisions(o, aliases, declared)?;
+            }
+            Ok(())
+        }
+        ExprKind::Except { base, updates } => {
+            check_expr_alias_collisions(base, aliases, declared)?;
+            for u in updates {
+                for step in &u.path {
+                    if let ExceptStep::Index(args) = step {
+                        for arg in args {
+                            check_expr_alias_collisions(arg, aliases, declared)?;
+                        }
+                    }
+                }
+                check_expr_alias_collisions(&u.value, aliases, declared)?;
+            }
+            Ok(())
+        }
+        ExprKind::Fairness { vars, action, instance, .. } => {
+            check_expr_alias_collisions(vars, aliases, declared)?;
+            check_expr_alias_collisions(action, aliases, declared)?;
+            for e in instance {
+                check_expr_alias_collisions(e, aliases, declared)?;
+            }
+            Ok(())
+        }
+        ExprKind::Let { defs, body } => {
+            let mut let_aliases = aliases.clone();
+            let mut let_declared = declared.clone();
+            for d in defs {
+                if let Some(suffix) = d.name.strip_prefix(LET_INSTANCE_PREFIX) {
+                    let mut sub_declared = let_declared.clone();
+                    for p in &d.params {
+                        if let_aliases.contains(p.name.as_str()) {
+                            return Err(collide(&p.name));
+                        }
+                        sub_declared.insert(p.name.as_str());
+                    }
+                    check_expr_alias_collisions(&d.body, &let_aliases, &sub_declared)?;
+                    if !suffix.is_empty() {
+                        if let_aliases.contains(suffix) || let_declared.contains(suffix) {
+                            return Err(collide(suffix));
+                        }
+                        let_aliases.insert(suffix);
+                        let_declared.insert(suffix);
+                    }
+                } else {
+                    if let_aliases.contains(d.name.as_str()) {
+                        return Err(collide(&d.name));
+                    }
+                    let mut def_declared = let_declared.clone();
+                    def_declared.insert(d.name.as_str());
+                    for p in &d.params {
+                        if let_aliases.contains(p.name.as_str()) {
+                            return Err(collide(&p.name));
+                        }
+                        def_declared.insert(p.name.as_str());
+                    }
+                    check_expr_alias_collisions(&d.body, &let_aliases, &def_declared)?;
+                    let_declared.insert(d.name.as_str());
+                }
+            }
+            check_expr_alias_collisions(body, &let_aliases, &let_declared)
+        }
+        ExprKind::Quant { bounds, body, .. }
+        | ExprKind::SetMap { expr: body, bounds }
+        | ExprKind::FuncLit { bounds, body } => {
+            let mut inner_declared = declared.clone();
+            for b in bounds {
+                check_expr_alias_collisions(&b.domain, aliases, &inner_declared)?;
+                for pat in &b.pats {
+                    for name in pat.names() {
+                        if aliases.contains(name) {
+                            return Err(collide(name));
+                        }
+                        inner_declared.insert(name);
+                    }
+                }
+            }
+            check_expr_alias_collisions(body, aliases, &inner_declared)
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            check_expr_alias_collisions(&bound.domain, aliases, declared)?;
+            let mut inner_declared = declared.clone();
+            for pat in &bound.pats {
+                for name in pat.names() {
+                    if aliases.contains(name) {
+                        return Err(collide(name));
+                    }
+                    inner_declared.insert(name);
+                }
+            }
+            check_expr_alias_collisions(filter, aliases, &inner_declared)
+        }
+        ExprKind::UnboundedQuant { vars, body, .. }
+        | ExprKind::TemporalQuant { vars, body, .. } => {
+            let mut inner_declared = declared.clone();
+            for v in vars {
+                if aliases.contains(v.as_str()) {
+                    return Err(collide(v));
+                }
+                inner_declared.insert(v.as_str());
+            }
+            check_expr_alias_collisions(body, aliases, &inner_declared)
+        }
+        ExprKind::Choose { pat, domain, body } => {
+            if let Some(dom) = domain {
+                check_expr_alias_collisions(dom, aliases, declared)?;
+            }
+            let mut inner_declared = declared.clone();
+            for name in pat.names() {
+                if aliases.contains(name) {
+                    return Err(collide(name));
+                }
+                inner_declared.insert(name);
+            }
+            check_expr_alias_collisions(body, aliases, &inner_declared)
+        }
+        ExprKind::Lambda { params, body } => {
+            let mut inner_declared = declared.clone();
+            for p in params {
+                if aliases.contains(p.as_str()) {
+                    return Err(collide(p));
+                }
+                inner_declared.insert(p.as_str());
+            }
+            check_expr_alias_collisions(body, aliases, &inner_declared)
+        }
+    }
+}
+
 fn tlc_instance_aliases(module: &TlaModule) -> HashSet<String> {
-    let shadowed: HashSet<&str> = module
-        .defs
-        .iter()
-        .map(|d| d.name.as_str())
-        .chain(module.constants.iter().map(|c| c.name.as_str()))
-        .chain(module.variables.iter().map(String::as_str))
-        .chain(module.instances.iter().filter_map(|i| {
-            let is_plain_tlc =
-                i.module == "TLC" && i.params.is_empty() && i.substitutions.is_empty();
-            (!is_plain_tlc).then_some(i.alias.as_deref()).flatten()
-        }))
-        .collect();
     module
         .instances
         .iter()
         .filter(|i| i.module == "TLC" && i.params.is_empty() && i.substitutions.is_empty())
-        .filter_map(|i| i.alias.as_ref())
-        .filter(|alias| !shadowed.contains(alias.as_str()))
-        .cloned()
+        .filter_map(|i| i.alias.clone())
         .collect()
 }
 
@@ -566,19 +817,13 @@ fn strip_unexpanded_let_instances_expr(expr: &Expr, tlc_aliases: &HashSet<String
         ExprKind::Let { defs, body } => {
             let mut inner_aliases = tlc_aliases.clone();
             for d in defs {
-                if let Some(inst) = decode_let_instance(d) {
-                    if let Some(alias) = inst.alias {
-                        if inst.module == "TLC"
-                            && inst.params.is_empty()
-                            && inst.substitutions.is_empty()
-                        {
-                            inner_aliases.insert(alias);
-                        } else {
-                            inner_aliases.remove(&alias);
-                        }
-                    }
-                } else {
-                    inner_aliases.remove(&d.name);
+                if let Some(inst) = decode_let_instance(d)
+                    && let Some(alias) = inst.alias
+                    && inst.module == "TLC"
+                    && inst.params.is_empty()
+                    && inst.substitutions.is_empty()
+                {
+                    inner_aliases.insert(alias);
                 }
             }
             let new_defs: Vec<OpDef> = defs
@@ -586,11 +831,7 @@ fn strip_unexpanded_let_instances_expr(expr: &Expr, tlc_aliases: &HashSet<String
                 .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
                 .map(|d| {
                     let mut nd = d.clone();
-                    let mut def_aliases = inner_aliases.clone();
-                    for p in &nd.params {
-                        def_aliases.remove(&p.name);
-                    }
-                    nd.body = strip_unexpanded_let_instances_expr(&d.body, &def_aliases);
+                    nd.body = strip_unexpanded_let_instances_expr(&d.body, &inner_aliases);
                     nd
                 })
                 .collect();
@@ -627,11 +868,7 @@ fn strip_unexpanded_let_instances_expr(expr: &Expr, tlc_aliases: &HashSet<String
 fn strip_unexpanded_let_instances(module: &mut TlaModule) {
     let aliases = tlc_instance_aliases(module);
     for d in &mut module.defs {
-        let mut def_aliases = aliases.clone();
-        for p in &d.params {
-            def_aliases.remove(&p.name);
-        }
-        d.body = strip_unexpanded_let_instances_expr(&d.body, &def_aliases);
+        d.body = strip_unexpanded_let_instances_expr(&d.body, &aliases);
     }
     for a in &mut module.assumes {
         a.expr = strip_unexpanded_let_instances_expr(&a.expr, &aliases);
@@ -880,12 +1117,13 @@ fn expand_let_instances_in_expr(
             updated_ld.body = rew_body;
             if let Some(inst) = decode_let_instance(&updated_ld) {
                 if is_stdlib_module(&inst.module) {
-                    // Keep aliased stdlib `LET` instances until `strip_unexpanded_let_instances`
-                    // resolves lexical `LET T == INSTANCE TLC` aliases and stdlib shadows.
-                    if let Some(alias) = &inst.alias {
-                        alias_renames.retain(|(a, _), _| a != alias);
-                        param_inst_renames.retain(|(a, _), _| a != alias);
-                        alias_expr_renames.retain(|(a, _), _| a != alias);
+                    // Keep plain aliased `LET T == INSTANCE TLC` until
+                    // `strip_unexpanded_let_instances` rewrites `T!Op` to `$tlc!Op`.
+                    if inst.module == "TLC"
+                        && inst.alias.is_some()
+                        && inst.params.is_empty()
+                        && inst.substitutions.is_empty()
+                    {
                         tagged_defs.push((updated_ld, false));
                     }
                     continue;
@@ -1007,6 +1245,7 @@ fn expand_aliased_instances_rec(
     loader: &ModuleLoader,
     visited: &mut HashSet<String>,
 ) -> Result<(), String> {
+    check_instance_alias_collisions(merged)?;
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
     let parent_vars: HashSet<String> = merged.variables.iter().cloned().collect();
@@ -2804,28 +3043,6 @@ fn rewrite_alias_refs(
     expr_renames: &HashMap<(String, String), Expr>,
 ) -> Expr {
     let sp = expr.span;
-    if let ExprKind::Let { defs, body } = &expr.kind
-        && defs.iter().any(|d| d.name.starts_with(LET_INSTANCE_PREFIX))
-    {
-        let mut active_renames = renames.clone();
-        let mut active_param = param_renames.clone();
-        let mut active_expr = expr_renames.clone();
-        let mut new_defs = Vec::with_capacity(defs.len());
-        for ld in defs {
-            let mut nd = ld.clone();
-            nd.body = rewrite_alias_refs(&ld.body, &active_renames, &active_param, &active_expr);
-            if let Some(alias) = ld.name.strip_prefix(LET_INSTANCE_PREFIX)
-                && !alias.is_empty()
-            {
-                active_renames.retain(|(a, _), _| a != alias);
-                active_param.retain(|(a, _), _| a != alias);
-                active_expr.retain(|(a, _), _| a != alias);
-            }
-            new_defs.push(nd);
-        }
-        let new_body = rewrite_alias_refs(body, &active_renames, &active_param, &active_expr);
-        return Expr::new(ExprKind::Let { defs: new_defs, body: Box::new(new_body) }, sp);
-    }
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() >= 2
         && let Some(rewritten) = rewrite_aliased_selector(prefix, op, renames, sp)

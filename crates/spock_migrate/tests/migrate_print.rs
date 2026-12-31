@@ -303,22 +303,6 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == U!Assert(TRUE, "ok")
 ===="#,
-        r#"---- MODULE ShadowedTlcAlias ----
-EXTENDS Integers
-T == INSTANCE TLC
-VARIABLE x
-Init == x = 0
-Next == UNCHANGED x
-Inv == LET T == 1 IN T!PrintT(1)
-===="#,
-        r#"---- MODULE ShadowedByStdlibInstance ----
-EXTENDS Integers
-T == INSTANCE TLC
-VARIABLE x
-Init == x = 0
-Next == UNCHANGED x
-Inv == LET T == INSTANCE Naturals IN T!Assert(TRUE, "ok")
-===="#,
         r#"---- MODULE TlcGetQualified ----
 EXTENDS Integers
 T == INSTANCE TLC
@@ -339,6 +323,273 @@ Inv == T!RandomElement({1, 2}) = 1
         let bad = migrate_str(bad_tla, Some(cfg), &MigrateOptions::default()).unwrap();
         assert!(!bad.typecheck_errors.is_empty(), "expected refusal for:\n{bad_tla}\n{}", bad.code);
     }
+
+    // Any INSTANCE alias redeclared while in scope (bound variable, LAMBDA, operator param,
+    // LET binding, another INSTANCE, CONSTANT, VARIABLE, top-level def, or via EXTENDS)
+    // is refused before alias expansion with an error naming the alias.
+    for (alias, dup_tla) in [
+        (
+            "T",
+            r#"---- MODULE ForallShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \A T \in {1} : T!Assert(TRUE, "ok")
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE ExistsShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \E T \in {1} : T!PrintT(1)
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE ChooseShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == (CHOOSE T \in {1} : T!PrintT(1)) = 1
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE FuncLitShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == [T \in {1} |-> T!PrintT(1)][1]
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE SetFilterShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == 1 \in {T \in {1} : T!PrintT(1)}
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE SetMapShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE \in {T!Assert(TRUE, "ok") : T \in {1}}
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE LambdaShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET Apply(F(_), v) == F(v) IN Apply(LAMBDA T : T!Assert(TRUE, "ok"), 1)
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE TuplePatShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \A <<a, T>> \in {<<1, 2>>} : T!Assert(TRUE, "ok")
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE ShadowedTlcAlias ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == 1 IN T!PrintT(1)
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE ShadowedByStdlibInstance ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == INSTANCE Naturals IN T!Assert(TRUE, "ok")
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE DuplicateTopTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+T == INSTANCE Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!PrintT(1)
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE OpParamShadowsTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+F(T) == T!PrintT(1)
+Init == x = 0
+Next == UNCHANGED x
+Inv == F(1)
+===="#,
+        ),
+        (
+            "T",
+            r#"---- MODULE VarShadowsLetTlc ----
+EXTENDS Integers
+VARIABLE T
+Init == T = 0
+Next == UNCHANGED T
+Inv == LET T == INSTANCE TLC IN T!PrintT(1)
+===="#,
+        ),
+    ] {
+        let err = migrate_str(dup_tla, Some(cfg), &MigrateOptions::default())
+            .expect_err(&format!("expected alias collision error for:\n{dup_tla}"));
+        assert!(err.contains(alias), "expected error naming `{alias}`, got: {err}");
+    }
+
+    // Two separate LETs that both reuse the same alias name M (or T) stay valid, while a nested
+    // or outer+inner reuse of M (and duplicate top-level aliases via EXTENDS) is refused.
+    let dir = std::env::temp_dir().join(format!("spock-inst-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ModA.tla"), "---- MODULE ModA ----\nVal == 1\n====\n").unwrap();
+    std::fs::write(dir.join("ModB.tla"), "---- MODULE ModB ----\nVal == 2\n====\n").unwrap();
+    std::fs::write(
+        dir.join("UserTrue.tla"),
+        "---- MODULE UserTrue ----\nAssert(c, m) == TRUE\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("HelperTlc.tla"),
+        "---- MODULE HelperTlc ----\nT == INSTANCE TLC\n====\n",
+    )
+    .unwrap();
+    let cfg_path = dir.join("Check.cfg");
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    // Separate LETs reusing M and T succeed and compute exact values.
+    let separate_path = dir.join("SeparateLets.tla");
+    std::fs::write(
+        &separate_path,
+        r#"---- MODULE SeparateLets ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+    /\ (LET M == INSTANCE ModA IN M!Val = 1)
+    /\ (LET M == INSTANCE ModB IN M!Val = 2)
+    /\ (LET T == INSTANCE TLC IN T!PrintT(1))
+    /\ (LET T == INSTANCE TLC IN T!PrintT(2))
+    /\ (LET F == \A M \in {1} : M = 1
+            M == INSTANCE ModB
+        IN F /\ M!Val = 2)
+====
+"#,
+    )
+    .unwrap();
+    let sep =
+        spock_migrate::migrate_file(&separate_path, Some(&cfg_path), &MigrateOptions::default())
+            .unwrap();
+    assert!(sep.typecheck_errors.is_empty(), "{:?}\n{}", sep.typecheck_errors, sep.code);
+    let sep_prog = spock_types::load("separate_lets.spock", &sep.code, None).unwrap();
+    let sep_rep = check(&sep_prog, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(sep_rep.outcome, Outcome::Ok);
+    assert_eq!(sep_rep.distinct, 1);
+
+    for (name, alias, src) in [
+        (
+            "OuterInnerMod",
+            "M",
+            r#"---- MODULE OuterInnerMod ----
+EXTENDS Integers
+M == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET M == INSTANCE ModB IN M!Val = 2
+====
+"#,
+        ),
+        (
+            "OuterTlcInnerUser",
+            "T",
+            r#"---- MODULE OuterTlcInnerUser ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == INSTANCE UserTrue IN T!Assert(FALSE, "e")
+====
+"#,
+        ),
+        (
+            "SameLetDup",
+            "M",
+            r#"---- MODULE SameLetDup ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET M == INSTANCE ModA
+           M == INSTANCE ModB
+       IN M!Val = 2
+====
+"#,
+        ),
+        (
+            "ExtendsDupTop",
+            "T",
+            r#"---- MODULE ExtendsDupTop ----
+EXTENDS Integers, HelperTlc
+T == INSTANCE UserTrue
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!Assert(FALSE, "e")
+====
+"#,
+        ),
+    ] {
+        let p = dir.join(format!("{name}.tla"));
+        std::fs::write(&p, src).unwrap();
+        let err = spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default())
+            .expect_err(&format!("expected alias collision error for {name}"));
+        assert!(err.contains(alias), "{name}: expected error naming `{alias}`, got: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 
     // Top-level ASSUME T!Assert(FALSE, "e") must NOT be silently skipped as a TLAPS ref.
     let tla_assume = r#"---- MODULE ModRefAssume ----
