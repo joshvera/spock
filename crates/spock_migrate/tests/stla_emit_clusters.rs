@@ -241,17 +241,26 @@ Inv == /\ a \notin STRING
 
 #[test]
 fn instance_tlc_print_is_a_call() {
-    let code = typechecks(
+    // Deliberate fork refusal: qualified TLC calls (`T!PrintT`, `T!Assert`, etc.) through an
+    // aliased `INSTANCE TLC` are refused (matching `main`), while unqualified `EXTENDS TLC` stays
+    // supported.
+    let migrated = migrate_str(
         r#"
 ---- MODULE PrintedInstance ----
 EXTENDS Naturals
 ASSUME LET T == INSTANCE TLC IN T!PrintT("ok")
 ====
 "#,
-        "",
+        Some(""),
+        &MigrateOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        migrated.typecheck_errors.iter().any(|e| e.contains("T!PrintT")),
+        "{:?}\n{}",
+        migrated.typecheck_errors,
+        migrated.code
     );
-    assert!(code.contains("_print_args"), "{code}");
-    assert!(!code.contains("unresolved module reference"), "{code}");
 }
 
 #[test]

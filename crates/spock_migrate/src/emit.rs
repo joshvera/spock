@@ -730,9 +730,9 @@ impl<'a> Emitter<'a> {
         let mut emitted_pure_fns: HashSet<String> = HashSet::new();
         for (idx, a) in self.module.assumes.iter().enumerate() {
             // Skip TLAPS theorem-reference assumptions like `ASSUME QuorumNonEmpty!:`,
-            // but keep verified `INSTANCE TLC` calls (e.g. `ASSUME T!Assert(FALSE, "e")`).
-            if let ExprKind::ModuleRef { prefix, .. } = &a.expr.kind
-                && !(prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX)
+            // but keep operator calls like `ASSUME T!Assert(...)` so unresolved calls fail.
+            if let ExprKind::ModuleRef { op, .. } = &a.expr.kind
+                && !matches!(op.kind, ExprKind::Apply { .. })
             {
                 continue;
             }
@@ -9271,22 +9271,6 @@ impl<'a> Emitter<'a> {
                 prefix.join("!")
             ));
         };
-        if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX {
-            return match (name.as_str(), args.len()) {
-                ("PrintT", 1) => self.emit_print(&args[0], None, scope, expected),
-                ("Print", 2) => self.emit_print(&args[0], Some(&args[1]), scope, expected),
-                ("Assert", 2) => self.emit_tlc_assert(&args[0], &args[1], scope),
-                ("ToString", 1) => self.emit_tlc_to_string(&args[0], scope),
-                ("TLCGet" | "TLCSet" | "RandomElement", _) => {
-                    if scope.in_print {
-                        self.unresolved_expr(format!("cannot evaluate TLC!{name} inside Print"))
-                    } else {
-                        self.unresolved_expr(format!("no exact translation for TLC!{name}"))
-                    }
-                }
-                _ => self.unresolved_expr(format!("unsupported TLC!{name} call")),
-            };
-        }
         let qualified = format!("{}_{name}", prefix.join("_"));
         if self.defs.contains_key(qualified.as_str()) {
             let rewritten = Expr::new(ExprKind::Ident(qualified), callee.span);
@@ -12575,18 +12559,6 @@ impl<'a> Emitter<'a> {
             {
                 Some(&args[0])
             }
-            ExprKind::ModuleRef { prefix, op }
-                if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX =>
-            {
-                if let ExprKind::Apply { callee, args } = &op.kind
-                    && matches!(&callee.kind, ExprKind::Ident(n) if n == "ToString")
-                    && args.len() == 1
-                {
-                    Some(&args[0])
-                } else {
-                    None
-                }
-            }
             _ => None,
         }
     }
@@ -14684,21 +14656,6 @@ impl<'a> Emitter<'a> {
                 }
                 None
             }
-            ExprKind::ModuleRef { prefix, op }
-                if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX =>
-            {
-                if let ExprKind::Apply { callee, args } = &op.kind
-                    && let ExprKind::Ident(n) = &callee.kind
-                {
-                    return match (n.as_str(), args.len()) {
-                        ("PrintT", 1) | ("Assert", 2) => Some(Ty::Bool),
-                        ("Print", 2) => self.guess_expr_ty(&args[1], scope),
-                        ("ToString", 1) => Some(Ty::Str),
-                        _ => None,
-                    };
-                }
-                None
-            }
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     if self.module.dropped_ho_defs.contains(fname.as_str())
@@ -15443,17 +15400,6 @@ impl<'a> Emitter<'a> {
                 .defs
                 .get(n.as_str())
                 .is_some_and(|d| d.params.is_empty() && self.expr_may_choose(&d.body, depth + 1)),
-            ExprKind::ModuleRef { prefix, op }
-                if prefix.len() == 1 && prefix[0] == crate::ast::TLC_BUILTIN_PREFIX =>
-            {
-                if let ExprKind::Apply { callee, .. } = &op.kind
-                    && matches!(&callee.kind, ExprKind::Ident(n) if n == "Assert")
-                {
-                    true
-                } else {
-                    self.expr_may_choose(op, depth + 1)
-                }
-            }
             ExprKind::Apply { callee, args } => {
                 let in_callee = match &callee.kind {
                     // Len on a map lowers to a possibly failing domain choice.

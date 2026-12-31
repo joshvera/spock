@@ -803,75 +803,34 @@ fn check_expr_alias_collisions<'a>(
     }
 }
 
-fn tlc_instance_aliases(module: &TlaModule) -> HashSet<String> {
-    module
-        .instances
-        .iter()
-        .filter(|i| i.module == "TLC" && i.params.is_empty() && i.substitutions.is_empty())
-        .filter_map(|i| i.alias.clone())
-        .collect()
-}
-
-fn strip_unexpanded_let_instances_expr(expr: &Expr, tlc_aliases: &HashSet<String>) -> Expr {
-    match &expr.kind {
-        ExprKind::Let { defs, body } => {
-            let mut inner_aliases = tlc_aliases.clone();
-            for d in defs {
-                if let Some(inst) = decode_let_instance(d)
-                    && let Some(alias) = inst.alias
-                    && inst.module == "TLC"
-                    && inst.params.is_empty()
-                    && inst.substitutions.is_empty()
-                {
-                    inner_aliases.insert(alias);
-                }
-            }
-            let new_defs: Vec<OpDef> = defs
-                .iter()
-                .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
-                .map(|d| {
-                    let mut nd = d.clone();
-                    nd.body = strip_unexpanded_let_instances_expr(&d.body, &inner_aliases);
-                    nd
-                })
-                .collect();
-            let new_body = strip_unexpanded_let_instances_expr(body, &inner_aliases);
-            Expr::new(ExprKind::Let { defs: new_defs, body: Box::new(new_body) }, expr.span)
-        }
-        ExprKind::ModuleRef { prefix, op } => {
-            let rewritten_op = strip_unexpanded_let_instances_expr(op, tlc_aliases);
-            let op_name = match &rewritten_op.kind {
-                ExprKind::Ident(n) => Some(n.as_str()),
-                ExprKind::Apply { callee, .. } => match &callee.kind {
-                    ExprKind::Ident(n) => Some(n.as_str()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let new_prefix = if prefix.len() == 1
-                && tlc_aliases.contains(&prefix[0])
-                && op_name.is_some_and(crate::ast::is_tlc_builtin_op)
-            {
-                vec![crate::ast::TLC_BUILTIN_PREFIX.to_owned()]
-            } else {
-                prefix.clone()
-            };
-            Expr::new(
-                ExprKind::ModuleRef { prefix: new_prefix, op: Box::new(rewritten_op) },
-                expr.span,
-            )
-        }
-        _ => map_expr_children(expr, &|c| strip_unexpanded_let_instances_expr(c, tlc_aliases)),
+fn strip_unexpanded_let_instances_expr(expr: &Expr) -> Expr {
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let new_defs: Vec<OpDef> = defs
+            .iter()
+            .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
+            .map(|d| {
+                let mut nd = d.clone();
+                nd.body = strip_unexpanded_let_instances_expr(&d.body);
+                nd
+            })
+            .collect();
+        return Expr::new(
+            ExprKind::Let {
+                defs: new_defs,
+                body: Box::new(strip_unexpanded_let_instances_expr(body)),
+            },
+            expr.span,
+        );
     }
+    map_expr_children(expr, &strip_unexpanded_let_instances_expr)
 }
 
 fn strip_unexpanded_let_instances(module: &mut TlaModule) {
-    let aliases = tlc_instance_aliases(module);
     for d in &mut module.defs {
-        d.body = strip_unexpanded_let_instances_expr(&d.body, &aliases);
+        d.body = strip_unexpanded_let_instances_expr(&d.body);
     }
     for a in &mut module.assumes {
-        a.expr = strip_unexpanded_let_instances_expr(&a.expr, &aliases);
+        a.expr = strip_unexpanded_let_instances_expr(&a.expr);
     }
 }
 
@@ -1116,20 +1075,8 @@ fn expand_let_instances_in_expr(
             let mut updated_ld = ld.clone();
             updated_ld.body = rew_body;
             if let Some(inst) = decode_let_instance(&updated_ld) {
-                if is_stdlib_module(&inst.module) {
-                    // Keep plain aliased `LET T == INSTANCE TLC` until
-                    // `strip_unexpanded_let_instances` rewrites `T!Op` to `$tlc!Op`.
-                    if inst.module == "TLC"
-                        && inst.alias.is_some()
-                        && inst.params.is_empty()
-                        && inst.substitutions.is_empty()
-                    {
-                        tagged_defs.push((updated_ld, false));
-                    }
-                    continue;
-                }
                 had_instance = true;
-                if !loader.modules.contains_key(&inst.module) {
+                if is_stdlib_module(&inst.module) || !loader.modules.contains_key(&inst.module) {
                     continue;
                 }
                 let sub = load_instance_module(&inst.module, loader, visited)?;
@@ -1324,8 +1271,6 @@ fn expand_aliased_instances_rec(
     // Lower higher-order operator calls (e.g. `ChooseOne(S, LAMBDA x : ...)`) and hoist recursive
     // `LET f[x \in S] == ... f[y] ...` definitions into top-level recursive functions, and inline
     // non-recursive parameterized `LET F(x, y) == body IN tail` definitions.
-    // `inline_higher_order_ops` starts by resolving lexical `INSTANCE TLC` aliases and stripping
-    // unexpanded `!instance!` sentinels once.
     inline_higher_order_ops(merged);
     inline_let_op_defs(merged);
     hoist_recursive_let_funcs(merged);

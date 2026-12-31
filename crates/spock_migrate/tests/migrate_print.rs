@@ -191,15 +191,14 @@ Next == UNCHANGED x
             .unwrap();
     assert!(!undecidable.typecheck_errors.is_empty(), "{}", undecidable.code);
 
-    // User-defined Assert (with aliased INSTANCE TLC) and user-defined IsFiniteSet use user defs.
+    // User-defined Assert and user-defined IsFiniteSet use user defs.
     let user_assert_tla = r#"---- MODULE UserAssert ----
 EXTENDS Integers
-T == INSTANCE TLC
 VARIABLE x
 Assert(c, m) == 42
 Init == x = 0
 Next == UNCHANGED x
-Safe == T!Print(Assert(FALSE, "e"), Assert(FALSE, "e") = 42)
+Safe == Assert(FALSE, "e") = 42
 ===="#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Safe\nCHECK_DEADLOCK FALSE\n";
     let ua = migrate_str(user_assert_tla, Some(cfg), &MigrateOptions::default()).unwrap();
@@ -226,13 +225,15 @@ Safe == Print(IsFiniteSet({1}), IsFiniteSet({1}) = FALSE)
 }
 
 #[test]
-fn qualified_tlc_module_ref_dispatches_to_tlc_only_for_instance_tlc() {
+fn qualified_tlc_module_refs_are_refused_and_alias_collisions_rejected() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
-    // Reviewer Blocking Finding 1: T!Assert inside T!Print must call TLC!Assert, NOT user Assert,
-    // for both top-level `T == INSTANCE TLC` and `LET T == INSTANCE TLC`.
-    for tla_assert in [
-        r#"---- MODULE ModRefAssert ----
+    // Qualified TLC calls (top-level or LET INSTANCE TLC) are refused naming the call, while
+    // an unused INSTANCE TLC stays valid.
+    for (expected_name, tla_refused) in [
+        (
+            "T!Print",
+            r#"---- MODULE ModRefAssert ----
 EXTENDS Integers
 T == INSTANCE TLC
 VARIABLE x
@@ -241,7 +242,10 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == T!Print(T!Assert(FALSE, "e"), TRUE)
 ===="#,
-        r#"---- MODULE ModRefLetAssert ----
+        ),
+        (
+            "T!Print",
+            r#"---- MODULE ModRefLetAssert ----
 EXTENDS Integers
 VARIABLE x
 Assert(c, m) == (c = FALSE) /\ (m = "e")
@@ -249,61 +253,64 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == LET T == INSTANCE TLC IN T!Print(T!Assert(FALSE, "e"), TRUE)
 ===="#,
-    ] {
-        for optimize in [true, false] {
-            let res = migrate_str(
-                tla_assert,
-                Some(cfg),
-                &MigrateOptions { optimize, ..Default::default() },
-            )
-            .unwrap();
-            assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
-            let prog = spock_types::load("modref_assert.spock", &res.code, None).unwrap();
-            let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
-            assert!(
-                matches!(rep.outcome, Outcome::Error { .. }),
-                "T!Assert(FALSE, \"e\") must fail at runtime (optimize={optimize}): {:?}\n{}",
-                rep.outcome,
-                res.code
-            );
-        }
-    }
-
-    // T!ToString and T!Print ignore user definitions of ToString and Print.
-    let tla_shadow = r#"---- MODULE ModRefShadow ----
+        ),
+        (
+            "T!ToString",
+            r#"---- MODULE ModRefToString ----
 EXTENDS Integers
 T == INSTANCE TLC
 VARIABLE x
-Print(a, b) == FALSE
-ToString(v) == "fake"
 Init == x = 0
 Next == UNCHANGED x
-Inv == T!Print(1, T!ToString(1) = "1" /\ ToString(1) = "fake" /\ Print(1, TRUE) = FALSE)
-===="#;
-    let res = migrate_str(tla_shadow, Some(cfg), &MigrateOptions::default()).unwrap();
-    assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
-    let prog = spock_types::load("modref_shadow.spock", &res.code, None).unwrap();
-    let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
-    assert_eq!(rep.outcome, Outcome::Ok);
-    assert_eq!(rep.distinct, 1);
-
-    // A non-TLC prefix (not INSTANCE TLC) must never dispatch to TLC builtins.
-    for bad_tla in [
-        r#"---- MODULE BadPrefix ----
+Inv == T!ToString(1) = "1"
+===="#,
+        ),
+        (
+            "T!PrintT",
+            r#"---- MODULE ModRefPrintT ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!PrintT(1)
+===="#,
+        ),
+        (
+            "T!Assert",
+            r#"---- MODULE ModRefAssume ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+ASSUME T!Assert(FALSE, "e")
+Init == x = 0
+Next == UNCHANGED x
+Inv == TRUE
+===="#,
+        ),
+        (
+            "U!PrintT",
+            r#"---- MODULE BadPrefix ----
 EXTENDS Integers
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
 Inv == U!PrintT(1)
 ===="#,
-        r#"---- MODULE BadAssertPrefix ----
+        ),
+        (
+            "U!Assert",
+            r#"---- MODULE BadAssertPrefix ----
 EXTENDS Integers
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
 Inv == U!Assert(TRUE, "ok")
 ===="#,
-        r#"---- MODULE TlcGetQualified ----
+        ),
+        (
+            "T!TLCGet",
+            r#"---- MODULE TlcGetQualified ----
 EXTENDS Integers
 T == INSTANCE TLC
 VARIABLE x
@@ -311,7 +318,10 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == T!Print(T!TLCGet(1), TRUE)
 ===="#,
-        r#"---- MODULE TlcRandomQualified ----
+        ),
+        (
+            "T!RandomElement",
+            r#"---- MODULE TlcRandomQualified ----
 EXTENDS Integers
 T == INSTANCE TLC
 VARIABLE x
@@ -319,9 +329,48 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == T!RandomElement({1, 2}) = 1
 ===="#,
+        ),
     ] {
-        let bad = migrate_str(bad_tla, Some(cfg), &MigrateOptions::default()).unwrap();
-        assert!(!bad.typecheck_errors.is_empty(), "expected refusal for:\n{bad_tla}\n{}", bad.code);
+        for optimize in [true, false] {
+            let bad = migrate_str(
+                tla_refused,
+                Some(cfg),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(
+                bad.typecheck_errors.iter().any(|e| e.contains(expected_name)),
+                "expected refusal naming `{expected_name}` (optimize={optimize}) for:\n{tla_refused}\ngot: {:?}\n{}",
+                bad.typecheck_errors,
+                bad.code
+            );
+        }
+    }
+
+    // An unused `T == INSTANCE TLC` (top-level or LET) stays valid.
+    for unused_tla in [
+        r#"---- MODULE UnusedTopTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0
+===="#,
+        r#"---- MODULE UnusedLetTlc ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == INSTANCE TLC IN x = 0
+===="#,
+    ] {
+        let ok = migrate_str(unused_tla, Some(cfg), &MigrateOptions::default()).unwrap();
+        assert!(ok.typecheck_errors.is_empty(), "{:?}\n{}", ok.typecheck_errors, ok.code);
+        let prog = spock_types::load("unused_tlc.spock", &ok.code, None).unwrap();
+        let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
+        assert_eq!(rep.outcome, Outcome::Ok);
+        assert_eq!(rep.distinct, 1);
     }
 
     // Any INSTANCE alias redeclared while in scope (bound variable, LAMBDA, operator param,
@@ -498,7 +547,7 @@ Inv == LET T == INSTANCE TLC IN T!PrintT(1)
     let cfg_path = dir.join("Check.cfg");
     std::fs::write(&cfg_path, cfg).unwrap();
 
-    // Separate LETs reusing M and T succeed and compute exact values.
+    // Separate LETs reusing M stay valid and compute exact values.
     let separate_path = dir.join("SeparateLets.tla");
     std::fs::write(
         &separate_path,
@@ -510,8 +559,6 @@ Next == UNCHANGED x
 Inv ==
     /\ (LET M == INSTANCE ModA IN M!Val = 1)
     /\ (LET M == INSTANCE ModB IN M!Val = 2)
-    /\ (LET T == INSTANCE TLC IN T!PrintT(1))
-    /\ (LET T == INSTANCE TLC IN T!PrintT(2))
     /\ (LET F == \A M \in {1} : M = 1
             M == INSTANCE ModB
         IN F /\ M!Val = 2)
@@ -684,27 +731,6 @@ Inv == T!Assert(FALSE, "e")
         assert!(err.contains(alias), "{name}: expected error naming `{alias}`, got: {err}");
     }
     let _ = std::fs::remove_dir_all(&dir);
-
-    // Top-level ASSUME T!Assert(FALSE, "e") must NOT be silently skipped as a TLAPS ref.
-    let tla_assume = r#"---- MODULE ModRefAssume ----
-EXTENDS Integers
-T == INSTANCE TLC
-VARIABLE x
-ASSUME T!Assert(FALSE, "e")
-Init == x = 0
-Next == UNCHANGED x
-Inv == TRUE
-===="#;
-    let res_a = migrate_str(tla_assume, Some(cfg), &MigrateOptions::default()).unwrap();
-    assert!(res_a.typecheck_errors.is_empty(), "{:?}\n{}", res_a.typecheck_errors, res_a.code);
-    let prog_a = spock_types::load("modref_assume.spock", &res_a.code, None).unwrap();
-    let rep_a = check(&prog_a, &Options { workers: 1, ..Options::exact() });
-    assert!(
-        matches!(rep_a.outcome, Outcome::Error { .. }),
-        "ASSUME T!Assert(FALSE, \"e\") must fail: {:?}\n{}",
-        rep_a.outcome,
-        res_a.code
-    );
 }
 
 #[test]

@@ -1,17 +1,5 @@
 //! Clean TLA+ AST lowered from `tree-sitter-tlaplus`.
 
-/// Canonical `ModuleRef` prefix marking a verified `INSTANCE TLC` operator call so
-/// `infer` and `emit` dispatch directly to TLC's builtin without consulting local/user definitions.
-pub const TLC_BUILTIN_PREFIX: &str = "$tlc";
-
-/// Returns `true` for standard `TLC` module operators recognized under `INSTANCE TLC`.
-pub fn is_tlc_builtin_op(name: &str) -> bool {
-    matches!(
-        name,
-        "PrintT" | "Print" | "Assert" | "ToString" | "TLCGet" | "TLCSet" | "RandomElement"
-    )
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub line: usize,
