@@ -5,6 +5,7 @@ Spock reports maps as lists of pairs and sets, sequences and tuples as lists.
 Only the field type tells us where order matters and where keys must be unique.
 """
 from collections import Counter
+from types import MappingProxyType
 import json
 import re
 
@@ -25,6 +26,18 @@ INTEGER = r"-?(?:0|[1-9][0-9]*)"
 
 class Unsupported(ValueError):
     """The representation cannot confirm this witness."""
+
+
+class RenamedAtoms(frozenset):
+    """A bare source domain whose JSON spellings are independently verified."""
+
+    def __new__(cls, declared, renamed):
+        decoded = {item: renamed.get(item, item) for item in declared}
+        domain = super().__new__(cls, decoded.values())
+        if len(domain) != len(decoded):
+            raise Unsupported
+        domain.decoded = MappingProxyType(decoded)
+        return domain
 
 
 class Reader:
@@ -231,6 +244,18 @@ class Schema:
             self.domains[name] = self._atoms(name)
         return self.domains[name]
 
+    def escaped_identity(self, value, encoded, renamed):
+        # allocate_atom_names lowercases named uppercase model values and
+        # adds _atom. Only accept the exact spelling of a fresh, unshared
+        # self-binding. The keyword Self and suffixed collisions differ.
+        self.require_identity(value)
+        if (value == "Self" or not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", value)
+                or encoded != value.lower() + "_atom" or encoded in renamed
+                or re.search(rf"\b{encoded}\b", self.config)
+                or len(re.findall(rf"\b{value}\b", self.config, re.IGNORECASE)) != 2):
+            raise Unsupported
+        renamed[encoded] = value
+
     def _atoms(self, name):
         # A bare TLA+ model value is not a quoted string. Require both a
         # matching configuration assignment and the emitted probe binding.
@@ -270,6 +295,7 @@ class Schema:
             if not self.snake or not literal or not re.fullmatch(r"\{[^{}]+\}", literal):
                 raise Unsupported
             atoms = domain(literal[1:-1])
+            renamed = {}
             for atom in atoms:
                 self.require_identity(atom)
                 const = self.snake(atom).upper()
@@ -281,8 +307,19 @@ class Schema:
                     continue
                 if re.findall(rf"^const {const}: ({IDENT});$", self.code, re.MULTILINE) != [name]:
                     raise Unsupported
-                if re.findall(rf"^[ \t]+const {const} = ([^;]+);$", models[0], re.MULTILINE) != [atom]:
+                bindings = re.findall(rf"^[ \t]+const {const} = ([^;]+);$", models[0], re.MULTILINE)
+                if len(bindings) != 1:
                     raise Unsupported
+                if bindings[0] != atom:
+                    self.escaped_identity(atom, bindings[0], renamed)
+            if renamed:
+                carrier = domain(declared[0])
+                if not renamed.keys() <= carrier:
+                    raise Unsupported
+                decoded = RenamedAtoms(carrier, renamed)
+                if decoded != atoms:
+                    raise Unsupported
+                return decoded
         else:
             self.require_constant(name, re.search(rf"\b{binding}", config).start())
             atoms = domain(assigned[0])
@@ -400,17 +437,9 @@ class Schema:
                 if not re.fullmatch(IDENT, value):
                     raise Unsupported
                 if values[0] != value:
-                    # allocate_atom_names lowercases named uppercase model
-                    # values and adds _atom. Decode only a fresh, unshared
-                    # self-binding with the exact, collision-free spelling.
-                    encoded = value.lower() + "_atom"
-                    if (name != "Atom" or raw != value or value == "Self"
-                            or not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", value)
-                            or values[0] != encoded or encoded in renamed
-                            or re.search(rf"\b{encoded}\b", self.config)
-                            or len(re.findall(rf"\b{value}\b", self.config)) != 2):
+                    if raw != value:
                         raise Unsupported
-                    renamed[encoded] = value
+                    self.escaped_identity(value, values[0], renamed)
                 self.require_constant(raw, item.start(1))
                 # The cfg may introduce a fresh literal solely on the RHS.
                 # It cannot be another constant or a member shared by sets.
@@ -453,11 +482,12 @@ class Schema:
                     or len(declared) != 1):
                 raise Unsupported
             atom = next(iter(declared))
+            atom = renamed.get(atom, atom)
             if sources[constants[0][0]].groups() != (atom, atom):
                 raise Unsupported
             self.require_identity(atom)
         if renamed:
-            return {atom: renamed.get(atom, atom) for atom in declared}
+            return RenamedAtoms(declared, renamed)
         return declared
 
     def require_identity(self, atom):
@@ -1048,8 +1078,13 @@ def from_json(value, ty):
         if name not in ty[2]:
             raise Unsupported
         return from_json(payload["val"], ty[1])
-    if kind == "atom" and isinstance(value, str) and value in ty[1]:
-        return value
+    if kind == "atom" and isinstance(value, str):
+        if isinstance(ty[1], RenamedAtoms):
+            if value not in ty[1].decoded:
+                raise Unsupported
+            return ty[1].decoded[value]
+        if value in ty[1]:
+            return value
     if kind in ("enum", "pooled") and isinstance(value, str) and value in ty[1]:
         return ty[1][value]
     if kind == "Bool" and type(value) is bool:

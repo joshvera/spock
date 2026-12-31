@@ -213,6 +213,17 @@ class ModelValueTests(unittest.TestCase):
         self.assertNotEqual(verdict(code.replace("{c}", "{c, d}")), "witness-match")
         self.assertNotEqual(verdict(log=ref.replace("= c", '= "c"')), "witness-match")
 
+        # An escaped spelling belongs to the generated program only.
+        upper = code.replace("{c}", "{c_atom}").replace("C = c;", "C = c_atom;")
+        config = cfg.replace("c = c", "C = C")
+        printed = ref.replace("phase = c", "phase = C")
+        for frame in frames:
+            frame["state"]["phase"] = "c_atom"
+        self.assertEqual(verdict(upper, config, printed), "witness-match")
+        self.assertNotEqual(verdict(upper, cfg, printed), "witness-match")
+        self.assertNotEqual(verdict(upper, config, ref), "witness-match")
+        self.assertNotEqual(verdict(upper.replace("c_atom", "c_atom_"), config, printed), "witness-match")
+
     def test_tagged_sets_keep_source_labels_and_payload_domains(self):
         source = r"""---- MODULE Events ----
 Messages ==
@@ -334,6 +345,7 @@ const WORKERS: Set<Atom>;
             dict(config=cfg.replace("NoW = NoW", "NoW = w1")),
             dict(config=cfg + "    Other = now_atom\n"),
             dict(config=cfg + "    Other = NoW\n"),
+            dict(config=cfg + "    Now = Now\n"),
             dict(trace=ref.replace("phase = NoW", 'phase = "NoW"')),
             dict(trace=ref.replace("phase = NoW", "phase = now_atom")),
             dict(report=check.replace("now_atom", "NoW")),
@@ -541,15 +553,27 @@ Statuses == {Idle, Busy}
         ).replace("; }", ";\n}")
     )
 
-    def check(self, first="None", *, config=None, code=None, module=None, log=None, valid=False):
+    def check(self, first="None", *, config=None, code=None, module=None, log=None,
+              values=("Idle", "Busy"), valid=False):
         trace = json.loads(failure())["trace"]
-        for frame, value in zip(trace, (first, {"Some": "Idle"}, {"Some": "Busy"})):
+        for frame, value in zip(trace, (first, {"Some": values[0]}, {"Some": values[1]})):
             frame["state"]["phase"] = value
         ref = TRACE.replace('"idle"', "Nil").replace('"busy"', "Idle").replace('"done"', "Busy")
         row = classify(12, ref, 12, failure(trace=trace), config=config or self.config,
                        code=code or self.code, source=self.module if module is None else module,
                        migration=self.log if log is None else log)
         self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_named_domain_verifies_each_generated_identity_and_complete_carrier(self):
+        code = self.code.replace("Idle", "idle_atom").replace("Busy", "busy_atom")
+        values = ("idle_atom", "busy_atom")
+        self.check(code=code, values=values, valid=True)
+        self.check(code=code)
+        self.check(code=code, values=values[::-1])
+        self.check(code=code, values=values, config=self.config.replace("Idle = Idle", "Idle = Busy"))
+        self.check(code=code, values=values, module=self.module.replace("Idle, Busy", "Idle"))
+        self.check(code=code.replace("BUSY = busy_atom", "BUSY = idle_atom"), values=values)
+        self.check(code=code.replace("{idle_atom, busy_atom}", "{idle_atom, Busy}"), values=values)
 
     def test_omitted_scalars_must_be_declared_and_used_only_in_the_domain(self):
         code = self.code.replace("const IDLE: Statuses;\n", "").replace("    const IDLE = Idle;\n", "")
