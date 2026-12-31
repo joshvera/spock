@@ -183,10 +183,10 @@ fn compare() -> Result<Json, String> {
     }
     let input = fs::File::open("graph.dot").map_err(|e| e.to_string())?;
     let (reference, table) = dot(BufReader::new(input), &fields, expected)?;
-    let mut names = values::RecordNames::default();
+    let mut names = values::SourceNames::default();
     let labels = table.and_then(|table| {
         const ABSENT: &str = "state absent from reference labels";
-        let decode = |names: &mut values::RecordNames| {
+        let decode = |names: &mut values::SourceNames| {
             g.states
                 .iter()
                 .map(|state| {
@@ -201,6 +201,14 @@ fn compare() -> Result<Json, String> {
         // reference state, never one independently for each pair of records.
         let exact = decode(&mut names);
         if matches!(&exact, Err(e) if e == ABSENT) {
+            let cfg = fs::read_to_string("graph.cfg").map_err(|e| e.to_string())?;
+            names.bind_atoms(&p, &cfg, &strings)?;
+            if !names.atoms.is_empty() {
+                let atoms = decode(&mut names);
+                if !matches!(&atoms, Err(e) if e == ABSENT) {
+                    return atoms;
+                }
+            }
             for value in table.keys().flatten() {
                 names.observe(value);
             }
@@ -222,6 +230,9 @@ fn compare() -> Result<Json, String> {
     };
     let stats = |a: &ExploredGraph| json!({"states":a.states.len(),"initial":a.initial_count,"depth":a.depth,"edges":a.succs.iter().map(Vec::len).sum::<usize>()});
     let mut report = json!({"status":status,"spock":stats(&g),"tlc":stats(&reference),"label_issue":labels.err()});
+    if verified && !names.atoms.is_empty() {
+        report["model_value_renamings"] = json!(names.atoms);
+    }
     if verified && !names.used.is_empty() {
         report["record_field_renamings"] = json!(names.used);
     }
@@ -293,6 +304,31 @@ mod tests {
     }
 
     #[test]
+    fn atom_labels_require_a_matching_configured_constant() {
+        let source = r#"---- MODULE Status ----
+CONSTANTS READY, DONE
+VARIABLE x
+Init == x = READY
+Next == x' = DONE
+===="#;
+        let cfg = "CONSTANTS READY = READY DONE = DONE\nINIT Init\nNEXT Next";
+        let m = spock_migrate::migrate_str(source, Some(cfg), &Default::default()).unwrap();
+        let p = spock_types::load("status.spock", &m.code, None).unwrap();
+        let empty = values::Strings::new();
+        let decode = |cfg: &str| {
+            let mut names = values::SourceNames::default();
+            names.bind_atoms(&p, cfg, &empty)?;
+            let g = explore_graph(&p, &GraphOptions::default()).unwrap();
+            values::translated(&p, &g.states[0][0], &empty, None, &Default::default(), &mut names)
+        };
+        assert_eq!(decode(cfg).unwrap(), V::Atom("READY".into()));
+        assert_eq!(decode("INIT Init\nNEXT Next").unwrap(), V::Atom("ready_atom".into()));
+        assert!(decode("CONSTANTS READY = DONE DONE = READY").is_err());
+        assert!(decode("CONSTANTS READY = READY READY = ready_atom").is_err());
+        assert!(decode("CONSTANTS READY = READY Items = {ready_atom}").is_err());
+    }
+
+    #[test]
     fn migration_round_trips_tagged_records_and_transparent_sum_keys() {
         let source = r#"---- MODULE Channel ----
 CONSTANT Nodes
@@ -321,7 +357,7 @@ TypeOK == /\ inbox \subseteq Messages /\ ready \in [All -> BOOLEAN]
         assert!(variants.values().any(|v| v.values().any(Option::is_none)), "{log}\n{}", m.code);
         assert!(variants.values().any(|v| v.values().any(Option::is_some)), "{log}\n{}", m.code);
         let decode = |labels: &values::Variants| {
-            let mut names = values::RecordNames::default();
+            let mut names = values::SourceNames::default();
             g.states[0]
                 .iter()
                 .map(|v| values::translated(&p, v, &strings, sentinel, labels, &mut names))
@@ -365,7 +401,7 @@ TypeOK == msgs \subseteq Message
         let (strings, sentinel, variants) = values::metadata(&log).unwrap();
         let layout = split::Layout::new(&p, &log, &variants).unwrap();
         assert_eq!(layout.names, ["msgs"]);
-        let mut names = values::RecordNames::default();
+        let mut names = values::SourceNames::default();
         let states = g
             .states
             .iter()
@@ -433,7 +469,7 @@ TypeOK == msgs \subseteq Message
 
     #[test]
     fn invert_only_unambiguous_record_fields_across_the_entire_graph() {
-        let mut names = values::RecordNames::default();
+        let mut names = values::SourceNames::default();
         let record = |s| values::state(s, &["x"]).unwrap().pop().unwrap();
         names.observe(&record("x = {[onCall |-> 1, type |-> 2]}"));
         assert_eq!(names.resolve("on_call").unwrap(), "onCall");

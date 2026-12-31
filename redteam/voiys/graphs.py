@@ -52,6 +52,7 @@ def compare(exe, model, ref, count, limit, seconds, spock_gib=4):
         work = Path(tmp)
         for f in ("migration.log", "probe.spock"):
             shutil.copyfile(model / f, work / f)
+        shutil.copyfile(ref / "graph.cfg", work / "graph.cfg")
         with gzip.open(ref / "graph.dot.gz", "rb") as source, (work / "graph.dot").open("wb") as dest:
             shutil.copyfileobj(source, dest)
         rc, _, log = invoke(exe, [str(count), str(limit)], work, seconds, spock=True, spock_gib=spock_gib)

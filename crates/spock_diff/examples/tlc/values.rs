@@ -132,12 +132,75 @@ fn sequence(items: Vec<V>) -> V {
 // Keep string keys of maps literal. Only a Spock struct field was encoded
 // as an identifier, so only that case may use the inverse of to_snake.
 #[derive(Default)]
-pub struct RecordNames {
+pub struct SourceNames {
+    pub atoms: Strings,
     candidates: BTreeMap<String, Option<String>>,
     pub used: BTreeMap<String, String>,
 }
 
-impl RecordNames {
+impl SourceNames {
+    // A model atom is distinct from a string with the same spelling. Use
+    // the original configuration and the compiled constant binding together.
+    // Guessing from an "_atom" suffix alone would corrupt literal atom names.
+    pub fn bind_atoms(&mut self, p: &Program, cfg: &str, strings: &Strings) -> Result<(), String> {
+        use spock_migrate::cfg::{AssignKind, CfgVal, parse_cfg};
+        use spock_migrate::infer::to_const_name;
+        fn includes(value: &CfgVal, atom: &str) -> bool {
+            match value {
+                CfgVal::ModelValue(s) => atom == s,
+                CfgVal::Set(items) => items.iter().any(|v| includes(v, atom)),
+                _ => false,
+            }
+        }
+        let mut assigned = BTreeSet::new();
+        let cfg = parse_cfg(cfg)?;
+        for c in &cfg.constants {
+            let AssignKind::Value(CfgVal::ModelValue(raw)) = &c.kind else { continue };
+            if c.module.is_some() {
+                continue;
+            }
+            let name = to_const_name(&c.name);
+            let Some(binding) = p.consts.iter().find(|b| b.name == name) else { continue };
+            let Some(spock_ir::ExprKind::Atom(id, index)) = binding.value.as_ref().map(|e| &e.kind)
+            else {
+                continue;
+            };
+            let ty = p.def(*id);
+            let TypeDefKind::Atoms(domain) = &ty.kind else { continue };
+            let atom = domain.get(*index as usize).ok_or("unknown constant atom")?;
+            if !assigned.insert(name) {
+                return Err("duplicate model-value binding".into());
+            }
+            if atom != raw {
+                let prefix = format!("{}_atom", raw.to_lowercase());
+                if !atom
+                    .strip_prefix(&prefix)
+                    .is_some_and(|suffix| suffix.bytes().all(|b| b == b'_'))
+                    || strings.get(&ty.name).is_some_and(|m| m.contains_key(atom))
+                    || domain.contains(raw)
+                    || cfg
+                        .constants
+                        .iter()
+                        .any(|c| matches!(&c.kind, AssignKind::Value(v) if includes(v,atom)))
+                {
+                    return Err("unconfirmed model-value renaming".into());
+                }
+            }
+            let labels = self.atoms.entry(ty.name.clone()).or_default();
+            if labels.insert(atom.clone(), raw.clone()).is_some_and(|old| old != *raw) {
+                return Err("conflicting model-value labels".into());
+            }
+        }
+        for labels in self.atoms.values_mut() {
+            if labels.values().collect::<BTreeSet<_>>().len() != labels.len() {
+                return Err("non-injective model-value labels".into());
+            }
+            labels.retain(|atom, raw| atom != raw);
+        }
+        self.atoms.retain(|_, labels| !labels.is_empty());
+        Ok(())
+    }
+
     pub fn observe(&mut self, value: &V) {
         match value {
             V::Map(entries) => {
@@ -190,7 +253,7 @@ pub fn translated(
     strings: &Strings,
     sentinel: Option<&str>,
     variants: &Variants,
-    names: &mut RecordNames,
+    names: &mut SourceNames,
 ) -> Result<V, String> {
     let mut rec = |v| translated(p, v, strings, sentinel, variants, names);
     Ok(match value {
@@ -199,7 +262,14 @@ pub fn translated(
             let V::Atom(atom) = V::from_ir(p, value) else { return Err("invalid atom".into()) };
             match strings.get(&p.def(*id).name).and_then(|labels| labels.get(&atom)) {
                 Some(literal) => V::String(literal.clone()),
-                None => V::Atom(atom),
+                None => V::Atom(
+                    names
+                        .atoms
+                        .get(&p.def(*id).name)
+                        .and_then(|labels| labels.get(&atom))
+                        .cloned()
+                        .unwrap_or(atom),
+                ),
             }
         }
         Value::Set(xs) => {
