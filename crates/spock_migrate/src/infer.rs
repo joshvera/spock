@@ -5352,6 +5352,21 @@ fn infer_expr(
                     if args.len() == 1 && !ts.is_empty() && ts.iter().all(|t| t == &ts[0]) {
                         return ts[0].clone();
                     }
+                    // A computed index into rows of unequal length still
+                    // selects a sequence if every row has the same element
+                    // type. Empty rows take that type from their siblings.
+                    if args.len() == 1
+                        && let Some(elem) =
+                            ts.iter().filter_map(Ty::indexed_element).find(|t| !ty_has_var(t))
+                        && ts.iter().all(|row| {
+                            row.indexed_element()
+                                .is_some_and(|t| t == elem || matches!(t, Ty::Var(_)))
+                        })
+                    {
+                        let row = Ty::Seq(Box::new(elem));
+                        solver.unify(&bt, &Ty::Seq(Box::new(row.clone())));
+                        return row;
+                    }
                     solver.fresh()
                 }
                 Ty::Sum(sn)
