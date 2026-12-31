@@ -4724,7 +4724,15 @@ fn infer_expr(
                     | "IsStrictlyTotallyOrderedUnder" => {
                         return Ty::Bool;
                     }
-                    "AntiFunction" if arg_tys.len() == 1 => {
+                    "Restrict" if builtin && arg_tys.len() == 2 => {
+                        return arg_tys[0].clone();
+                    }
+                    "IsRestriction" if builtin && arg_tys.len() == 2 => return Ty::Bool,
+                    "AntiFunction" | "Inverse"
+                        if builtin
+                            && ((fname == "AntiFunction" && arg_tys.len() == 1)
+                                || (fname == "Inverse" && arg_tys.len() == 3)) =>
+                    {
                         let k = solver.fresh();
                         let v = solver.fresh();
                         solver

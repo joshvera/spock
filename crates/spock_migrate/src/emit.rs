@@ -11426,6 +11426,24 @@ impl<'a> Emitter<'a> {
                 }
             }
 
+            // A finite map is bijective exactly when its domain and image
+            // are the requested sets and their cardinalities agree. Avoid
+            // constructing the entire exponential function space.
+            if let ExprKind::Apply { callee, args } = &rhs.kind
+                && matches!(&callee.kind, ExprKind::Ident(n) if n == "Bijection" && self.is_builtin_call(n))
+                && let [source, target] = args.as_slice()
+                && matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Map(..)))
+            {
+                let f = self.emit_expr(lhs, scope, None);
+                let domain = self.emit_set_value(source, scope);
+                let image = self.emit_set_value(target, scope);
+                let p = fresh_local_name("_bijection", scope);
+                let k = fresh_local_name("_bk", scope);
+                let neg = if matches!(op, InfixOp::NotIn) { "!" } else { "" };
+                return format!(
+                    "{neg}({{ let {p} = ({f},{domain},{image}); {p}.0.keys() == {p}.1 && {p}.1.len() == {p}.2.len() && {{ {p}.0[{k}] for {k} in {p}.1 }} == {p}.2 }})"
+                );
+            }
             // Structural membership decomposition for Powerset (including tag-split vars),
             // nested FuncSets, RecordSets, TaggedEnums, Options, Sums, Seqs, and Int/Nat/Bool/Str.
             if let Some(check) = self.try_emit_structural_membership(lhs, rhs, scope, 0) {
@@ -12257,7 +12275,44 @@ impl<'a> Emitter<'a> {
                         "(all {k1} in {fr}.keys(), {k2} in {fr}.keys() {{ {k1} != {k2} ==> {fr}[{k1}] != {fr}[{k2}] }})"
                     );
                 }
-                "AntiFunction" if args.len() == 1 => {
+                "Restrict" if builtin && args.len() == 2 => {
+                    let f = self.emit_expr(&args[0], scope, None);
+                    let table = wrap_recv(&f, &args[0]);
+                    let domain = self.emit_set_value(&args[1], scope);
+                    let key = fresh_local_name("_rk", scope);
+                    let offset = if matches!(self.guess_expr_ty(&args[0], scope), Some(Ty::Seq(_)))
+                    {
+                        " - 1"
+                    } else {
+                        ""
+                    };
+                    // Read the requested keys, including any undefined key.
+                    return format!("{{ {key} -> {table}[{key}{offset}] for {key} in {domain} }}");
+                }
+                "IsRestriction" if builtin && args.len() == 2 => {
+                    let f = self.emit_expr(&args[0], scope, None);
+                    let g = self.emit_expr(&args[1], scope, None);
+                    let pair = fresh_local_name("_maps", scope);
+                    let k = fresh_local_name("_rk", scope);
+                    return format!(
+                        "({{ let {pair} = ({f},{g}); {pair}.0.keys() <= {pair}.1.keys() && all {k} in {pair}.0.keys() {{ {pair}.0[{k}] == {pair}.1[{k}] }} }})"
+                    );
+                }
+                "Inverse" if builtin && args.len() == 3 => {
+                    // Functions!Inverse(f,S,T) chooses any s in S for a t
+                    // outside Range(f), otherwise it chooses a preimage.
+                    let f = self.emit_expr(&args[0], scope, None);
+                    let source = self.emit_set_value(&args[1], scope);
+                    let target = self.emit_set_value(&args[2], scope);
+                    let table = fresh_local_name("_ifn", scope);
+                    let t = fresh_local_name("_it", scope);
+                    let x = fresh_local_name("_ix", scope);
+                    let k = fresh_local_name("_ik", scope);
+                    return format!(
+                        "{{ {t} -> {{ let {table} = {f}; choose {x} in {source} {{ ({t} in {{ {table}[{k}] for {k} in {table}.keys() }}) ==> {table}[{x}] == {t} }} }} for {t} in {target} }}"
+                    );
+                }
+                "AntiFunction" if builtin && args.len() == 1 => {
                     let f = self.emit_expr(&args[0], scope, None);
                     let af = fresh_local_name("_af", scope);
                     let v = fresh_local_name("_av", scope);
