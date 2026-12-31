@@ -1706,7 +1706,15 @@ fn rewrite_ho_calls(
                 val_map.insert(p.name.clone(), a);
             }
         }
-        let body = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
+        // Lambda bodies can refer to caller state with the same names as
+        // binders inside the higher-order operator. Rename those binders
+        // before substituting either kind of argument.
+        let mut free = HashSet::new();
+        for arg in val_map.values().chain(fn_map.values()) {
+            crate::action::free_idents(arg, &mut free);
+        }
+        let hygienic = crate::action::avoid_action_capture(&def.body, free);
+        let body = subst_ho_expr(&hygienic, &val_map, &fn_map, depth + 1);
         expanding.push(name.clone());
         let result = rewrite_ho_calls(&body, ho_defs, depth + 1, expanding);
         expanding.pop();
@@ -1747,7 +1755,7 @@ fn subst_ho_expr(
                         for (p, a) in params.iter().zip(new_args) {
                             inner_vals.insert(p.clone(), a);
                         }
-                        return subst_ho_expr(body, &inner_vals, &HashMap::new(), depth + 1);
+                        return crate::action::subst_expr(body, &inner_vals);
                     }
                     _ => {
                         return Expr::new(
