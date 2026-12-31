@@ -9255,31 +9255,14 @@ impl<'a> Emitter<'a> {
         if let Some(sub) = crate::infer::resolve_subexpr_ref(prefix, op, &defs_owned) {
             return self.emit_expr(sub, scope, expected);
         }
-        let (callee, args) = match &op.kind {
-            ExprKind::Apply { callee, args } => (callee.as_ref(), args.as_slice()),
-            ExprKind::Ident(_) => (op, &[][..]),
-            _ => {
-                return self.unresolved_expr(format!(
-                    "unresolved module reference {}!<expression>",
-                    prefix.join("!")
-                ));
-            }
+        let name = match &op.kind {
+            ExprKind::Apply { callee, .. } => match &callee.kind {
+                ExprKind::Ident(name) => name.as_str(),
+                _ => "<expression>",
+            },
+            ExprKind::Ident(name) => name.as_str(),
+            _ => "<expression>",
         };
-        let ExprKind::Ident(name) = &callee.kind else {
-            return self.unresolved_expr(format!(
-                "unresolved module reference {}!<expression>",
-                prefix.join("!")
-            ));
-        };
-        let qualified = format!("{}_{name}", prefix.join("_"));
-        if self.defs.contains_key(qualified.as_str()) {
-            let rewritten = Expr::new(ExprKind::Ident(qualified), callee.span);
-            return if args.is_empty() {
-                self.emit_expr(&rewritten, scope, expected)
-            } else {
-                self.emit_apply(&rewritten, args, scope, expected)
-            };
-        }
         self.unresolved_expr(format!("unresolved module reference {}!{name}", prefix.join("!")))
     }
 

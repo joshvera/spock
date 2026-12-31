@@ -957,6 +957,182 @@ Inv == LET a == M!Val
 }
 
 #[test]
+fn module_ref_never_resolves_to_user_prefixed_def_and_expanded_names_do_not_collide() {
+    let dir = std::env::temp_dir().join(format!(
+        "spock_migrate_module_ref_collision_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cfg_path = dir.join("Probe.cfg");
+    std::fs::write(&cfg_path, cfg).unwrap();
+
+    std::fs::write(
+        dir.join("ModA.tla"),
+        "---- MODULE ModA ----\nEXTENDS Integers\nVal == 1\nDouble == Val + Val\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("HelperSubWith.tla"),
+        "---- MODULE HelperSubWith ----\nCONSTANT c\nI == INSTANCE ModA\nCheck == I!Val = c\n====\n",
+    )
+    .unwrap();
+
+    // Review 5 Finding 1 (Q2_9): an unexpanded `T!Assert` must never resolve to a user's `T_Assert`.
+    let q2_9 = dir.join("Q2_9.tla");
+    std::fs::write(
+        &q2_9,
+        r#"---- MODULE Q2_9 ----
+EXTENDS Integers
+T == INSTANCE TLC
+T_Assert(c, m) == (c = FALSE) /\ (m = "e")
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T_Assert(FALSE, "e") /\ T!Assert(FALSE, "e")
+====
+"#,
+    )
+    .unwrap();
+    let res =
+        spock_migrate::migrate_file(&q2_9, Some(&cfg_path), &MigrateOptions::default()).unwrap();
+    assert!(
+        res.typecheck_errors.iter().any(|e| e.contains("T!Assert")),
+        "Q2_9: expected refusal naming `T!Assert`, got {:?}\n{}",
+        res.typecheck_errors,
+        res.code
+    );
+
+    // Reverse collision: synthesized `M_Val` (or `I_Val`) must not replace or be replaced by a
+    // user-written operator, state variable, or LET binding of the same name.
+    for (name, expected_ok, src) in [
+        (
+            "TopLevelCollisionOk",
+            true,
+            r#"---- MODULE TopLevelCollisionOk ----
+EXTENDS Integers
+M == INSTANCE ModA
+M_Val == 999
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == M_Val = 999 /\ M!Val = 1 /\ M!Double = 2
+====
+"#,
+        ),
+        (
+            "TopLevelCollisionWrongExpect",
+            false,
+            r#"---- MODULE TopLevelCollisionWrongExpect ----
+EXTENDS Integers
+M == INSTANCE ModA
+M_Val == 999
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == M_Val = 999 /\ M!Val = 999
+====
+"#,
+        ),
+        (
+            "LetInstThenUserMVal",
+            true,
+            r#"---- MODULE LetInstThenUserMVal ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET M == INSTANCE ModA
+           M_Val == 999
+       IN M_Val = 999 /\ M!Val = 1 /\ M!Double = 2
+====
+"#,
+        ),
+        (
+            "LetUserMValThenInst",
+            true,
+            r#"---- MODULE LetUserMValThenInst ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET M_Val == 999
+           M == INSTANCE ModA
+       IN M_Val = 999 /\ M!Val = 1
+====
+"#,
+        ),
+        (
+            "TopUserMValWithLetInst",
+            true,
+            r#"---- MODULE TopUserMValWithLetInst ----
+EXTENDS Integers
+M_Val == 999
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET M == INSTANCE ModA IN M_Val = 999 /\ M!Val = 1
+====
+"#,
+        ),
+        (
+            "VarNamedMVal",
+            true,
+            r#"---- MODULE VarNamedMVal ----
+EXTENDS Integers
+M == INSTANCE ModA
+VARIABLE M_Val
+Init == M_Val = 999
+Next == UNCHANGED M_Val
+Inv == M_Val = 999 /\ M!Val = 1
+====
+"#,
+        ),
+        (
+            "UnaliasedSubWithInnerAliasCollision",
+            true,
+            r#"---- MODULE UnaliasedSubWithInnerAliasCollision ----
+EXTENDS Integers
+I_Val == 999
+INSTANCE HelperSubWith WITH c <- 1
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == I_Val = 999 /\ I!Val = 1 /\ Check
+====
+"#,
+        ),
+    ] {
+        let p = dir.join(format!("{name}.tla"));
+        std::fs::write(&p, src).unwrap();
+        let res =
+            spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default()).unwrap();
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "{name}: unexpected errors {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        let prog = spock_types::load(&format!("{name}.spock"), &res.code, None)
+            .unwrap_or_else(|d| panic!("{name}: {d:?}\n{}", res.code));
+        let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
+        if expected_ok {
+            assert_eq!(rep.outcome, Outcome::Ok, "{name}: {rep:?}\n{}", res.code);
+            assert_eq!(rep.distinct, 1, "{name}");
+        } else {
+            assert!(
+                matches!(rep.outcome, Outcome::InvariantViolated { .. }),
+                "{name}: expected InvariantViolated, got {rep:?}\n{}",
+                res.code
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn helpers_preserve_demand_at_the_call_site() {
     for defs in [
         "Log(v) == PrintT(v)\nSafe == Log((1 \\div x) \\in Int)",
