@@ -499,11 +499,15 @@ fn gpu_check(
             return (Ok(result), Some(pid));
         }
     }
+    let effective = Options {
+        max_memory_bytes: options.max_memory_bytes.or_else(spock_engine::memory::env_max_memory),
+        ..*options
+    };
     let backend = spock_gpu::Backend::Auto;
     let result = match (cache.enabled, cache.dir.as_deref()) {
-        (false, _) => spock_gpu::check_with_cache(program, options, backend, None),
-        (true, Some(dir)) => spock_gpu::check_with_cache(program, options, backend, Some(dir)),
-        (true, None) => spock_gpu::check(program, options, backend),
+        (false, _) => spock_gpu::check_with_cache(program, &effective, backend, None),
+        (true, Some(dir)) => spock_gpu::check_with_cache(program, &effective, backend, Some(dir)),
+        (true, None) => spock_gpu::check(program, &effective, backend),
     };
     (result, None)
 }
