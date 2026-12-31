@@ -528,6 +528,100 @@ Inv ==
     assert_eq!(sep_rep.outcome, Outcome::Ok);
     assert_eq!(sep_rep.distinct, 1);
 
+    // Valid modules that MUST NOT be refused:
+    // - same alias name `M` in different modules (Main's `M` vs ModOuter2's own `M`)
+    // - alias `M` matching a record field name (record literal, record set, field access, EXCEPT)
+    // - alias `M` matching a definition or bound variable used only in an instanced module
+    std::fs::write(
+        dir.join("ModOuterNoAlias.tla"),
+        r#"---- MODULE ModOuterNoAlias ----
+EXTENDS Integers
+M == 7
+CheckBound == \A M2 \in {1} : M2 = 1
+CleanVal == IF CheckBound THEN M + 3 ELSE 0
+====
+"#,
+    )
+    .unwrap();
+    let valid_scoping_path = dir.join("ValidAliasScoping.tla");
+    std::fs::write(
+        &valid_scoping_path,
+        r#"---- MODULE ValidAliasScoping ----
+EXTENDS Integers
+M == INSTANCE ModOuterNoAlias
+R == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+    /\ M!CleanVal = 10
+    /\ R!Val = 1
+    /\ [M |-> 1].M = 1
+    /\ [M |-> 1] \in [M : {1}]
+    /\ [[M |-> 1] EXCEPT !.M = 2].M = 2
+====
+"#,
+    )
+    .unwrap();
+    let valid_res = spock_migrate::migrate_file(
+        &valid_scoping_path,
+        Some(&cfg_path),
+        &MigrateOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        valid_res.typecheck_errors.is_empty(),
+        "{:?}\n{}",
+        valid_res.typecheck_errors,
+        valid_res.code
+    );
+    let valid_prog = spock_types::load("valid_scoping.spock", &valid_res.code, None).unwrap();
+    let valid_rep = check(&valid_prog, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(valid_rep.outcome, Outcome::Ok);
+    assert_eq!(valid_rep.distinct, 1);
+
+    // Same alias name `M` used independently in Main and inside an instanced module ModOuter2.
+    std::fs::write(
+        dir.join("ModOuter2.tla"),
+        r#"---- MODULE ModOuter2 ----
+EXTENDS Integers
+M == INSTANCE ModB
+OutVal == M!Val + 10
+====
+"#,
+    )
+    .unwrap();
+    let same_alias_diff_mod = dir.join("SameAliasDiffMod.tla");
+    std::fs::write(
+        &same_alias_diff_mod,
+        r#"---- MODULE SameAliasDiffMod ----
+EXTENDS Integers
+M == INSTANCE ModOuter2
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == M!OutVal = 12
+====
+"#,
+    )
+    .unwrap();
+    let diff_mod_res = spock_migrate::migrate_file(
+        &same_alias_diff_mod,
+        Some(&cfg_path),
+        &MigrateOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        diff_mod_res.typecheck_errors.is_empty(),
+        "{:?}\n{}",
+        diff_mod_res.typecheck_errors,
+        diff_mod_res.code
+    );
+    let diff_mod_prog = spock_types::load("diff_mod.spock", &diff_mod_res.code, None).unwrap();
+    let diff_mod_rep = check(&diff_mod_prog, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(diff_mod_rep.outcome, Outcome::Ok);
+    assert_eq!(diff_mod_rep.distinct, 1);
+
     for (name, alias, src) in [
         (
             "OuterInnerMod",

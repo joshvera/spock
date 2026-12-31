@@ -69,8 +69,8 @@ ParamInst ==
     LET M(v) == INSTANCE ModA WITH x <- v
     IN M(3)!xplus1
 Shadowed ==
-    LET M == INSTANCE ModA WITH x <- 1
-    IN M!xplus1 + (LET M == INSTANCE ModB WITH x <- 1 IN M!xplus1)
+    (LET M == INSTANCE ModA WITH x <- 1 IN M!xplus1)
+        + (LET M == INSTANCE ModB WITH x <- 1 IN M!xplus1)
 Init == s = 0
 Next == s' = s
 Inv == /\ WithCapture(5) = 14
@@ -86,12 +86,35 @@ Inv == /\ WithCapture(5) = 14
 
     let res = migrate_file(&main_path, Some(&cfg_path), &MigrateOptions::default())
         .unwrap_or_else(|e| panic!("migrate_file failed: {e}"));
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
     assert!(!res.code.contains("unresolved module reference"), "{}", res.code);
     assert!(!res.code.contains("!instance!"), "{}", res.code);
     check_clean(&res.code, "test59.spock");
+
+    // Nested LET INSTANCE reusing alias `M` while `M` is in scope warns in TLC (keeping ModA,
+    // so `Shadowed = 13` is violated in TLC) and must be refused with an error naming `M`.
+    let nested_path = dir.join("Test59Nested.tla");
+    std::fs::write(
+        &nested_path,
+        r#"
+---- MODULE Test59Nested ----
+EXTENDS Naturals
+VARIABLE s
+Shadowed ==
+    LET M == INSTANCE ModA WITH x <- 1
+    IN M!xplus1 + (LET M == INSTANCE ModB WITH x <- 1 IN M!xplus1)
+Init == s = 0
+Next == s' = s
+Inv == Shadowed = 13
+====
+"#,
+    )
+    .unwrap();
+    let err = migrate_file(&nested_path, Some(&cfg_path), &MigrateOptions::default())
+        .expect_err("expected nested duplicate LET INSTANCE alias `M` to be refused");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(err.contains('M'), "expected error naming `M`, got: {err}");
 }
 
 #[test]
