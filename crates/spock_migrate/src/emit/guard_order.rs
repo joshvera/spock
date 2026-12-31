@@ -39,13 +39,49 @@ impl Emitter<'_> {
         let binder = self.emit_binders_into(bounds, scope, &mut outer);
         let key = outer.locals.get(name)?.clone();
         let ty = outer.local_tys.get(name)?.render();
-        let (witness, domain, inner) = self.guard_witness(domains, &outer)?;
-        let arms = self.guard_paths(test, &inner, 8).unwrap_or_else(|| vec![(**test).clone()]);
+        // A second existential binds an independent witness. Include all
+        // binders in the key so the set cannot merge distinct assignments.
+        let (first, domain, mut inner) = self.guard_witness(domains, &outer)?;
+        let mut bindings = vec![format!("{first} in {domain}")];
+        let mut witnesses = vec![first];
+        let mut leaf = (**test).clone();
+        loop {
+            match &leaf.kind {
+                ExprKind::Let { defs, body }
+                    if defs.iter().all(|d| d.params.is_empty() && !d.is_recursive) =>
+                {
+                    let mut expanded = (**body).clone();
+                    for d in defs.iter().rev() {
+                        expanded = subst_expr(
+                            &expanded,
+                            &HashMap::from([(d.name.clone(), d.body.clone())]),
+                        );
+                    }
+                    leaf = expanded;
+                }
+                ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
+                    let (next, values, nested) = self.guard_witness(bounds, &inner)?;
+                    bindings.push(format!("{next} in {values}"));
+                    witnesses.push(next);
+                    inner = nested;
+                    inner.reserved_locals.extend(witnesses.iter().cloned());
+                    leaf = (**body).clone();
+                }
+                _ => break,
+            }
+        }
+        let entries = if witnesses.len() == 1 {
+            witnesses.pop()?
+        } else {
+            format!("({})", witnesses.join(", "))
+        };
+        let binders = bindings.join(", ");
+        let arms = self.guard_paths(&leaf, &inner, 8).unwrap_or_else(|| vec![leaf]);
         let count = arms
             .iter()
             .map(|arm| {
                 let predicate = self.emit_guard_value(arm, &inner);
-                format!("{{{witness} for {witness} in {domain} if {predicate}}}.len()")
+                format!("{{{entries} for {binders} if {predicate}}}.len()")
             })
             .collect::<Vec<_>>()
             .join(" + ");

@@ -223,3 +223,12 @@ Next == \/ <<Set>>_x
         }
     }
 }
+
+#[test]
+fn nested_witness_choices_keep_the_entire_tuple_and_demand_the_last_value() {
+    guard(r"(\A i \in {1,2}: \E j \in {1,2}: \E k \in {1,2}: TRUE)", Some(33));
+    guard(r"(\A i \in {1,2}: \E j \in {1,2}: \E k \in 1..j: k <= j)", Some(19));
+    guard(r"(\A i \in {1,2}: \E j \in {1,2}: \E k \in {1,2}: 1 \div (2-k) = 1)", None);
+    guard(r"(\A i \in {1,2}: \E j \in {1}: LET T == TRUE IN T \/ 1 \div 0 = j)", None);
+    guard(r"(\A i \in {1,2}: \E j \in {1}: LET T == TRUE IN (T \/ 1 \div 0 = j) = TRUE)", Some(3));
+}
