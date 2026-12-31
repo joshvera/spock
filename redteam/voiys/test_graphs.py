@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from layouts import grade_diff
 from graphs import index, verify, verify_reference
 from reference import closed_graph, graph_config, REVISION
 
@@ -79,3 +80,18 @@ class GraphTests(unittest.TestCase):
                 ref["artifacts"]["reference.log"] = sha256(invalid.encode()).hexdigest()
                 with self.assertRaises(ValueError):
                     verify_reference(directory, ref)
+
+    def test_only_complete_successful_diff_can_report_identity(self):
+        row = dict(rc=0, status="no-comparison")
+        model = dict(model="probe")
+        side = dict(truncated=False, states=2)
+        report = dict(verdict="identical", a=model, b=model, behaviour=dict(a=side, b=side))
+        text = json.dumps(report)
+        self.assertEqual(grade_diff(row, text)["status"], "identical")
+        self.assertEqual(grade_diff(dict(row, rc=124), text)["status"], "no-comparison")
+        for value in [None, {}, dict(report, a=dict(model="other")), dict(report, verdict=[])]:
+            self.assertEqual(grade_diff(row, json.dumps(value)), row)
+        for status in (dict(states=True), dict(states=0), dict(states=-1),
+                       dict(truncated=True), dict(truncated=None)):
+            bad = dict(report, behaviour=dict(a=side, b=dict(side, **status)))
+            self.assertEqual(grade_diff(row, json.dumps(bad))["status"], "incomplete")

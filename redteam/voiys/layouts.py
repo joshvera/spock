@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 
+from graphs import verify
 from reference import REVISION, invoke, load, populate
 
 
@@ -29,17 +30,23 @@ def compare(case, root, cli, program, out, seconds, limit):
         row = dict(status="no-comparison", rc=rc, same_source=code == program,
                    plain_sha256=sha256(code).hexdigest(), optimized_sha256=sha256(program).hexdigest(),
                    diagnostics="diagnostics:" in log or b"TODO" in code)
-        try:
-            report = json.loads(text)
-            if not isinstance(report, dict) or not report.get("behaviour"):
-                return row
-            a, b = (report["behaviour"][k] for k in "ab")
-            if a["truncated"] or b["truncated"] or not a["states"] or not b["states"]:
+        return grade_diff(row, text)
+
+
+def grade_diff(row, text):
+    try:
+        report = json.loads(text)
+        a, b = (report["behaviour"][k] for k in "ab")
+        if report["a"]["model"] != "probe" or report["b"]["model"] != "probe":
+            return row
+        for stats in (a, b):
+            if stats["truncated"] is not False or type(stats["states"]) is not int or stats["states"] < 1:
                 return dict(row, status="incomplete")
-            if report["a"]["model"] == report["b"]["model"] == "probe":
-                return dict(row, status=report["verdict"], optimized=a["states"], plain=b["states"])
-        except (ValueError, TypeError, KeyError):
-            pass
+        verdict = report["verdict"]
+        if not isinstance(verdict, str) or not verdict or (verdict == "identical" and row["rc"] != 0):
+            return row
+        return dict(row, status=verdict, optimized=a["states"], plain=b["states"])
+    except (ValueError, TypeError, KeyError):
         return row
 
 
@@ -63,12 +70,17 @@ def main():
     if len(rows) != meta["pairs"] or len(set(r["pair"] for r in rows)) != len(rows):
         parser.error("incomplete or duplicate results")
     selected = [r for r in rows if not r["migrate"] and refs[r["pair"]]["verdict"] != "Error"]
+    if not selected or min(args.jobs, args.seconds, args.max_states) < 1:
+        parser.error("empty selection or invalid limits")
     dest.mkdir(parents=True)
     info = dict(meta, pairs=len(selected), max_states=args.max_states, seconds=args.seconds, jobs=args.jobs)
     (dest / "run.json").write_text(json.dumps(info, indent=2) + "\n")
 
     def run(r):
         key = sha256(r["pair"].encode()).hexdigest()[:16]
+        if key != r["id"]:
+            raise ValueError("mismatched result ID")
+        verify(args.run / key, r, ("probe.spock", "migration.log"))
         program = (args.run / key / "probe.spock").read_bytes()
         row = compare(cases[r["pair"]], root, cli, program, dest / key, args.seconds, args.max_states)
         return dict(pair=r["pair"], id=key, **row)
@@ -79,7 +91,8 @@ def main():
             counts[row["status"]] += 1
             print(json.dumps(row), file=stream, flush=True)
     print(json.dumps(counts))
+    return int(counts["identical"] != len(selected))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
