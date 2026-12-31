@@ -4354,8 +4354,10 @@ impl<'a> Emitter<'a> {
             let calls_state_method = ids.iter().any(|id| {
                 self.env.ops.get(id).is_some_and(|s| s.uses_state && !s.is_action && !s.is_temporal)
             });
-            if calls_state_method {
-                post_state_guards.push((g, as_action));
+            // A state method may guard a later partial expression. Keep the
+            // whole suffix in source order, including guards on local bindings.
+            if calls_state_method || !post_state_guards.is_empty() {
+                post_state_guards.push((g, as_action, calls_state_method));
             } else {
                 body_lines.push(self.emit_init_guard(g, &scope, as_action));
             }
@@ -4397,9 +4399,13 @@ impl<'a> Emitter<'a> {
             body_lines.push(format!("let init_state = State {{ {} }};", fields.join(", ")));
             let mut post_scope = Scope::new(true);
             post_scope.in_init = true;
-            for (g, as_action) in post_state_guards {
-                let guard = self.emit_init_guard(g, &post_scope, as_action);
-                body_lines.push(guard.replace("self.", "init_state."));
+            for (g, as_action, calls_state_method) in post_state_guards {
+                if calls_state_method {
+                    let guard = self.emit_init_guard(g, &post_scope, as_action);
+                    body_lines.push(guard.replace("self.", "init_state."));
+                } else {
+                    body_lines.push(self.emit_init_guard(g, &scope, as_action));
+                }
             }
             body_lines.push("init_state".to_string());
         }

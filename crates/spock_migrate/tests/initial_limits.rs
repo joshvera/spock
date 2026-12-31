@@ -30,3 +30,35 @@ Next == x' = [x EXCEPT ![1] = 2]
         ));
     }
 }
+
+#[test]
+fn a_named_initial_guard_can_protect_a_partial_lookup() {
+    let module = r"---- MODULE Gate ----
+EXTENDS Naturals
+VARIABLES i, cache
+Valid == i # 0
+Init == /\ cache \in [1..1 -> 0..1]
+        /\ i \in 0..1
+        /\ Valid
+        /\ cache[i] # 0
+Next == UNCHANGED <<i, cache>>
+====";
+    for optimize in [false, true] {
+        let run = |src| {
+            let out = migrate_str(
+                src,
+                Some("INIT Init\nNEXT Next\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}", out.typecheck_errors);
+            let program = spock_types::load("gate.spock", &out.code, None).unwrap();
+            let result = check(&program, &Options { workers: 1, ..Options::exact() });
+            (result.outcome, result.distinct as u64)
+        };
+        assert_eq!(run(module), (Outcome::Ok, 1));
+        let reversed =
+            module.replace("Valid\n        /\\ cache[i] # 0", "cache[i] # 0\n        /\\ Valid");
+        assert!(matches!(run(&reversed).0, Outcome::Error { .. }));
+    }
+}
