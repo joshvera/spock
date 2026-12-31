@@ -43,3 +43,38 @@ fn a_model_value_does_not_equal_its_printed_string() {
         out.code
     );
 }
+
+#[test]
+fn string_process_and_model_values_share_a_tagged_domain() {
+    let source = r#"---- MODULE Workers ----
+EXTENDS FiniteSets
+CONSTANTS Workers
+VARIABLE pc
+ProcSet == {"leader"} \cup Workers
+Init == pc = [p \in ProcSet |-> IF p = "leader" THEN 1 ELSE 0]
+Next == UNCHANGED pc
+Three == Cardinality(DOMAIN pc) = 3
+Two == Cardinality(DOMAIN pc) = 2
+===="#;
+    for optimize in [true, false] {
+        for inv in ["Three", "Two"] {
+            let cfg = format!(
+                "CONSTANTS Workers = {{w1,w2}}\nINIT Init\nNEXT Next\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n"
+            );
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("workers.spock", &out.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(report.unchecked.is_empty());
+            match inv {
+                "Three" => assert_eq!(report.outcome, Outcome::Ok, "{}", out.code),
+                _ => assert!(
+                    matches!(report.outcome, Outcome::InvariantViolated { .. }),
+                    "{report:?}"
+                ),
+            }
+        }
+    }
+}

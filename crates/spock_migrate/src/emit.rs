@@ -10565,6 +10565,21 @@ impl<'a> Emitter<'a> {
             };
             if let Some((sn, is_opt)) = sum_target {
                 let mut wrap_arm = |arm: &Expr| -> String {
+                    // String literals used alongside a model-value domain can
+                    // be promoted to a separate atom type. Supply the sum
+                    // context before emitting each literal so it gets its tag.
+                    if let ExprKind::SetLit(items) = &arm.kind
+                        && !items.is_empty()
+                        && items.iter().all(|item| {
+                            matches!(&item.kind, ExprKind::Str(s)
+                            if self.env.str_atom_members.get(s).is_some_and(|(atom, _)|
+                                self.env.find_sum_variant(&sn, &Ty::Atom(atom.clone())).is_some()))
+                        })
+                    {
+                        let set = Ty::Set(Box::new(Ty::Sum(sn.clone())));
+                        let s = self.emit_expr(arm, scope, Some(&set));
+                        return if is_opt { format!("{{Some(_v) for _v in {s}}}") } else { s };
+                    }
                     let s = self.emit_set_value(arm, scope);
                     if let Some(Ty::Set(et)) = self.guess_expr_ty(arm, scope) {
                         if matches!(et.as_ref(), Ty::Sum(s2) if s2 == &sn) {
