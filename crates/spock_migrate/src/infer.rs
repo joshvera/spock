@@ -4103,7 +4103,22 @@ fn infer_expr(
                 }
                 InfixOp::LeadsTo | InfixOp::Guarantees => Ty::Temporal,
                 InfixOp::MapTo => Ty::Map(Box::new(lt), Box::new(rt)),
-                InfixOp::FuncOverride => solver.unify(&lt, &rt),
+                InfixOp::FuncOverride => {
+                    // Override combines keys but payloads can belong to
+                    // disjoint scalar families. Keep both for the selected value.
+                    if let (Ty::Map(lk, lv), Ty::Map(rk, rv)) =
+                        (solver.resolve(&lt), solver.resolve(&rt))
+                        && matches!(
+                            (lv.as_ref(), rv.as_ref()),
+                            (Ty::Int, Ty::Str) | (Ty::Str, Ty::Int)
+                        )
+                    {
+                        let key = solver.unify(&lk, &rk);
+                        let value = find_or_create_sum_type(&lv, &rv, "override_value", env);
+                        return Ty::Map(Box::new(key), Box::new(value));
+                    }
+                    solver.unify(&lt, &rt)
+                }
                 _ => solver.fresh(),
             }
         }
