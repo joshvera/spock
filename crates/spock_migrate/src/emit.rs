@@ -10065,6 +10065,26 @@ impl<'a> Emitter<'a> {
                 {
                     self.sequence_type(rhs, scope)
                 }
+                // Tuples are functions on 1..n. Render their one-based
+                // keys explicitly when comparing to a map, including an
+                // unordered or sparse domain. Never infer keys from length.
+                (_, Some(Ty::Map(k, _)))
+                    if k.is_int_like() && matches!(lhs.kind, ExprKind::TupleLit(_)) =>
+                {
+                    rty.clone()
+                }
+                (None, _)
+                    if matches!(lhs.kind, ExprKind::FuncLit { .. })
+                        && matches!(&rhs.kind, ExprKind::TupleLit(items) if !items.is_empty()) =>
+                {
+                    Some(Ty::Map(Box::new(Ty::Int), Box::new(Ty::Unknown("value".into()))))
+                }
+                (_, None)
+                    if matches!(rhs.kind, ExprKind::FuncLit { .. })
+                        && matches!(&lhs.kind, ExprKind::TupleLit(items) if !items.is_empty()) =>
+                {
+                    Some(Ty::Map(Box::new(Ty::Int), Box::new(Ty::Unknown("value".into()))))
+                }
                 (Some(Ty::Tuple(_)), Some(Ty::Seq(_)))
                     if matches!(lhs.kind, ExprKind::TupleLit(_)) =>
                 {

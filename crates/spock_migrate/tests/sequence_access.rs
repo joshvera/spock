@@ -178,3 +178,21 @@ Literal == <<>> \notin Seq({1 \div i})
         run(source, property, |o| matches!(o, Outcome::Error { .. }));
     }
 }
+
+#[test]
+fn tuple_function_equality_keeps_one_based_keys() {
+    let source = r"---- MODULE TupleEquality ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Good == /\ [i \in {3,2,1} |-> i + 2] = <<3,4,5>>
+        /\ <<3,4,5>> = [i \in 1..3 |-> i + 2]
+        /\ <<7,7>> # [i \in {1,3} |-> 7]
+Bad == [i \in {2,1} |-> i] = <<2,1>>
+Partial == <<7, 1 \div x>> = [i \in {1,3} |-> 7]
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
+    run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
+}
