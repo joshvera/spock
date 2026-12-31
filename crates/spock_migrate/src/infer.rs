@@ -602,6 +602,21 @@ impl Solver {
         }
     }
 
+    // Reading or updating one entry of a mixed-domain function does not
+    // require its index to range over the entire domain. Give the caller
+    // time to supply an atom type after the pass-1 signature reset.
+    fn atom_key_variant(&self, env: &TypeEnv, domain: &Ty, key: &Ty) -> bool {
+        let Ty::Sum(name) = domain else { return false };
+        let Some(sum) = env.sums.get(name) else { return false };
+        match self.resolve_head(key) {
+            Ty::Var(_) if self.pass < 3 => {
+                sum.variants.iter().any(|(_, t)| matches!(t, Ty::Atom(_)))
+            }
+            atom @ Ty::Atom(_) => sum.variants.iter().any(|(_, t)| *t == atom),
+            _ => false,
+        }
+    }
+
     fn fresh(&mut self) -> Ty {
         let id = self.next_var;
         self.next_var += 1;
@@ -1338,6 +1353,21 @@ fn infer_layout(
             &mut solver,
             cfg.invariants.contains(&def.name),
         );
+    }
+
+    // An alias of an entire atom carrier still has that exact domain.
+    // Do not let a union at one use site widen the alias at its other uses.
+    for def in &module.defs {
+        if def.params.is_empty()
+            && let ExprKind::Ident(base) = &def.body.kind
+            && let Some(Ty::Atom(atom)) = env.set_def_types.get(base)
+            && env.atom_types.contains_key(base)
+            && !env.consts.contains_key(base)
+            && !env.set_def_types.contains_key(&def.name)
+            && !env.cfg_overrides.contains_key(&def.name)
+        {
+            env.set_def_types.insert(def.name.clone(), Ty::Atom(atom.clone()));
+        }
     }
 
     // 8. Initialize operator signatures and detect action/temporal/state-usage classification.
@@ -5396,7 +5426,7 @@ fn infer_expr(
                         }
                         _ => false,
                     };
-                    if !has_sum_over_non_sum {
+                    if !has_sum_over_non_sum && !solver.atom_key_variant(env, &rmk, &rk) {
                         solver.unify(&mk, &kty);
                     }
                     *mv
@@ -5671,6 +5701,10 @@ fn infer_expr(
                                 && fields.iter().all(|ty| ty == &fields[0])
                             {
                                 cur = fields[0].clone();
+                            } else if let Ty::Map(key, value) = &cur
+                                && solver.atom_key_variant(env, key, &k)
+                            {
+                                cur = (**value).clone();
                             } else {
                                 solver.unify(&cur, &Ty::Map(Box::new(k), Box::new(v.clone())));
                                 cur = solver.resolve(&v);
