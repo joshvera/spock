@@ -5863,7 +5863,7 @@ impl<'a> Emitter<'a> {
         &mut self,
         bounds: &[QuantBound],
         scope: &Scope,
-    ) -> Option<(String, Scope)> {
+    ) -> Option<(Vec<(String, String)>, Scope)> {
         if bounds.is_empty() || bounds.iter().any(|bound| {
             self.empty_binder(std::slice::from_ref(bound))
                 || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n) || self.builtin_domain(n))
@@ -5879,18 +5879,44 @@ impl<'a> Emitter<'a> {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut inner = scope.clone();
-        let mut choices = String::new();
+        let mut choices = Vec::new();
         for (bound, elem) in bounds.iter().zip(types) {
             let domain = self.emit_set_value(&bound.domain, scope);
             for pat in &bound.pats {
                 let BoundPat::Ident(var) = pat else { return None };
                 let item = fresh_local_name("guard_witness", &inner);
-                choices.push_str(&format!("let {item} = one_of({domain}); "));
+                choices.push((item.clone(), domain.clone()));
                 inner.locals.insert(var.clone(), item);
                 inner.local_tys.insert(var.clone(), elem.clone());
             }
         }
         Some((choices, inner))
+    }
+
+    // The branch not selected contributes one neutral choice. Evaluate
+    // neither its domain nor its body. The tuple keeps assignments distinct
+    // even when every assignment computes the same successor state.
+    fn branch_witness(&mut self, arm: &Expr, scope: &Scope) -> Option<String> {
+        let expanded;
+        let arm = if matches!(arm.kind, ExprKind::Apply { .. } | ExprKind::Ident(_)) {
+            expanded = self.guard_body(arm, scope)?;
+            &expanded
+        } else {
+            arm
+        };
+        let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &arm.kind else {
+            return None;
+        };
+        let (choices, inner) = self.action_witnesses(bounds, scope)?;
+        let predicate = self.emit_guard_value(body, &inner);
+        let names = choices.iter().map(|(item, _)| item.as_str()).collect::<Vec<_>>().join(", ");
+        let items = if choices.len() == 1 { names } else { format!("({names})") };
+        let bindings = choices
+            .iter()
+            .map(|(item, domain)| format!("{item} in {domain}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("{{Some({items}) for {bindings} if {predicate}}}"))
     }
 
     fn emit_guard_term(&mut self, guard: &Expr, scope: &Scope) -> String {
@@ -5922,7 +5948,11 @@ impl<'a> Emitter<'a> {
                 .map(|term| self.emit_guard_term(term, &inner))
                 .collect::<Vec<_>>()
                 .join(" ");
-            return format!("{choices}{test}");
+            let prefix = choices
+                .iter()
+                .map(|(item, domain)| format!("let {item} = one_of({domain}); "))
+                .collect::<String>();
+            return format!("{prefix}{test}");
         }
         if let Some(statement) = self.universal_witnesses(guard, scope) {
             return statement;
@@ -5930,6 +5960,41 @@ impl<'a> Emitter<'a> {
         if let Some((valid, both)) = self.universal_choices(guard, scope) {
             let path = fresh_local_name("guard_path", scope);
             return format!("require {valid}; let {path} = one_of(({both}).subsets());");
+        }
+        // A conditional selects one action path. Its condition is still
+        // a Boolean, even when it contains a quantifier of its own.
+        if let ExprKind::If { cond, then_br, .. }
+        | ExprKind::Infix(InfixOp::Implies, cond, then_br) = &guard.kind
+        {
+            let other = match &guard.kind {
+                ExprKind::If { else_br, .. } => Some(else_br.as_ref()),
+                _ => None,
+            };
+            let yes = self.branch_witness(then_br, scope);
+            let no = other.and_then(|arm| self.branch_witness(arm, scope));
+            if yes.is_some() || no.is_some() {
+                let take = fresh_local_name("guard_taken", scope);
+                let condition = self.emit_guard_value(cond, scope);
+                let mut code = format!("let {take} = {condition};");
+                for (selected, choices, arm) in
+                    [(true, yes, Some(then_br.as_ref())), (false, no, other)]
+                {
+                    let when = if selected { take.clone() } else { format!("!{take}") };
+                    if let Some(values) = choices {
+                        let path = fresh_local_name(
+                            if selected { "then_witness" } else { "else_witness" },
+                            scope,
+                        );
+                        code.push_str(&format!(
+                            " let {path} = one_of(if {when} {{ {values} }} else {{ {{None}} }});"
+                        ));
+                    } else if let Some(expr) = arm {
+                        let value = self.emit_guard_value(expr, scope);
+                        code.push_str(&format!(" require {when} ==> ({value});"));
+                    }
+                }
+                return code;
+            }
         }
         let indices = |start, end| {
             let ids = (start..end).map(|i: usize| i.to_string()).collect::<Vec<_>>().join(", ");
@@ -5980,15 +6045,15 @@ impl<'a> Emitter<'a> {
                 ));
                 valid
             } else if let Some((last, prefix)) = terms.split_last()
-                && let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &last.kind
-                && let Some((item, domain, inner)) = self.guard_witness(bounds, scope)
+                && let Some(values) = self.branch_witness(last, scope)
             {
                 // Every successful witness of the chosen disjunct produces
                 // a successor. Unchosen arms must contribute exactly one
                 // neutral choice and must not evaluate their domain.
-                let predicate = self.emit_guard_value(body, &inner);
                 let path = fresh_local_name("guard_path", scope);
-                choices.push_str(&format!(" let {path} = one_of(if {name} == {i} {{ {{Some({item}) for {item} in {domain} if {predicate}}} }} else {{ {{None}} }});"));
+                choices.push_str(&format!(
+                    " let {path} = one_of(if {name} == {i} {{ {values} }} else {{ {{None}} }});"
+                ));
                 // The preceding guard is part of this arm. It must succeed
                 // before the quantifier's domain or its predicate is evaluated.
                 if prefix.is_empty() {

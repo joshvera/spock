@@ -266,3 +266,14 @@ fn positive_action_guards_count_each_product_witness() {
     guard(r"((\E i, j \in {1,2} : i # j) = TRUE)", Some(3));
     guard(r"(\E i, j \in {1,2} : 1 \div (4-i-j) >= 0)", None);
 }
+
+#[test]
+fn selected_paths_preserve_named_and_product_witnesses() {
+    guard(r"(FALSE \/ Witness(x))", Some(5));
+    guard(r"(x = 0 => Witness(x))", Some(4));
+    guard(r"(IF x = 0 THEN Witness(0) ELSE Witness(2))", Some(4));
+    guard(r"(IF x = 0 THEN (\E a,b \in {1,2}: a # b) ELSE TRUE)", Some(4));
+    guard(r"(IF TRUE THEN Witness(0) ELSE (\E a \in 1..(1 \div 0): TRUE))", Some(5));
+    guard(r"(IF FALSE THEN (\E a \in 1..(1 \div 0): TRUE) ELSE Witness(2))", Some(3));
+    guard(r"(FALSE => (\E a \in 1..(1 \div 0): TRUE))", Some(3));
+}
