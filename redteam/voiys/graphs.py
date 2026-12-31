@@ -45,7 +45,7 @@ def verify_reference(directory, ref):
         raise ValueError(f"invalid reference completion in {directory}")
 
 
-def compare(exe, model, ref, count, limit, seconds):
+def compare(exe, model, ref, count, limit, seconds, spock_gib=4):
     if count == 0 or count > limit:
         return dict(status="reference-limit" if count else "empty-reference")
     with tempfile.TemporaryDirectory() as tmp:
@@ -54,7 +54,7 @@ def compare(exe, model, ref, count, limit, seconds):
             shutil.copyfile(model / f, work / f)
         with gzip.open(ref / "graph.dot.gz", "rb") as source, (work / "graph.dot").open("wb") as dest:
             shutil.copyfileobj(source, dest)
-        rc, _, log = invoke(exe, [str(count), str(limit)], work, seconds, spock=True)
+        rc, _, log = invoke(exe, [str(count), str(limit)], work, seconds, spock=True, spock_gib=spock_gib)
         if rc:
             return dict(status="timeout" if rc == 124 else "comparison-error", rc=rc, reason=log[-240:])
         row = json.loads(log)
@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--reference", required=True, action="append", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--max-states", type=int, default=300000)
+    parser.add_argument("--spock-gib", type=int, default=4, help="address-space limit per checker process")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=30)
     args = parser.parse_args()
@@ -96,15 +97,15 @@ def main():
         verify(args.run / key, model, ("migration.log", "probe.spock"))
         verify_reference(path, ref)
         report.update(model_artifacts=model["artifacts"], reference_artifacts=ref["artifacts"])
-        diff = compare(exe, args.run / key, path, ref["distinct"], args.max_states, args.seconds)
+        diff = compare(exe, args.run / key, path, ref["distinct"], args.max_states, args.seconds, args.spock_gib)
         return dict(report, **diff)
 
     positive = [k for k, v in models.items() if v["expected"] != "Error"]
-    if not positive or not 0 < args.max_states <= 1000000 or min(args.jobs, args.seconds) < 1:
+    if not positive or not 0 < args.max_states <= 1000000 or min(args.jobs, args.seconds, args.spock_gib) < 1:
         parser.error("invalid selection or limits")
     args.output.mkdir(parents=True)
     meta = dict(revision=REVISION, checker_sha256=sha256(exe.read_bytes()).hexdigest(), pairs=len(positive),
-                max_states=args.max_states, seconds=args.seconds)
+                max_states=args.max_states, seconds=args.seconds, spock_gib=args.spock_gib)
     (args.output / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
     counts = Counter()
     with (args.output / "results.jsonl").open("w") as stream, ThreadPoolExecutor(args.jobs) as pool:
