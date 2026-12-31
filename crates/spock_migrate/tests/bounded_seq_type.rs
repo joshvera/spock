@@ -13,8 +13,7 @@ Good == \A b \in BOOLEAN : entries[b] \in Logs(Alphabet)
 Next == UNCHANGED entries
 TypeOK == entries \in [BOOLEAN -> BoundedSeq(Alphabet,2)]
 ===="#;
-    let cfg =
-        "CONSTANT Alphabet = {a,b}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Good\nCHECK_DEADLOCK FALSE";
+    let cfg = "CONSTANT Alphabet = {a,b}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK Good\nCHECK_DEADLOCK FALSE";
     for optimize in [false, true] {
         let m = migrate_str(src, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
             .unwrap();
