@@ -13998,12 +13998,20 @@ impl<'a> Emitter<'a> {
                     .get(sname)
                     .and_then(|sd| sd.fields.iter().find(|(k, _)| k == f))
                     .map(|(_, t)| t.clone());
+                // EXCEPT updates only keys in the original function domain.
+                if fty.is_none() && self.env.structs.contains_key(sname) {
+                    continue;
+                }
                 let mut inner_scope = scope.clone();
                 inner_scope.at_expr = Some(format!("{base_str}.{sp_f}"));
                 let val = self.emit_expr(&upd.value, &inner_scope, fty.as_ref());
                 field_assigns.push(format!("{sp_f}: {val}"));
             }
-            let updated = format!("{sname} {{ ..{base_str}, {} }}", field_assigns.join(", "));
+            let updated = if field_assigns.is_empty() {
+                base_str
+            } else {
+                format!("{sname} {{ ..{base_str}, {} }}", field_assigns.join(", "))
+            };
             return if let Some((fq, _, _)) = sum_rewrap {
                 format!("{fq} {{ val: {updated} }}")
             } else if option_rewrap {
@@ -14236,6 +14244,9 @@ impl<'a> Emitter<'a> {
                             .get(sn)
                             .and_then(|sd| sd.fields.iter().find(|(k, _)| k == f))
                             .map(|(_, t)| t.clone());
+                        if ft.is_none() && self.env.structs.contains_key(sn) {
+                            return base_str.to_string();
+                        }
                         (sn.clone(), ft)
                     }
                     Some(Ty::TaggedEnum(tn)) => {
