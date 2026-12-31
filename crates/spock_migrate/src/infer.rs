@@ -5835,6 +5835,12 @@ fn infer_expr(
                     // A record field can itself be a type variable bound
                     // to a record. Follow that binding on the next path step.
                     cur = solver.resolve_head(&cur);
+                    if let Ty::Option(inner) = &cur
+                        && matches!(step, ExceptStep::Field(_))
+                        && matches!(inner.as_ref(), Ty::Struct(_))
+                    {
+                        cur = (**inner).clone();
+                    }
                     match step {
                         ExceptStep::Index(args) => {
                             let ats: Vec<_> = args

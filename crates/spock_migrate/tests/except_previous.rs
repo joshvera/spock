@@ -96,3 +96,30 @@ Zero == slots[1] = NIL \/ slots[1].value = 0
         }
     }
 }
+
+#[test]
+fn append_to_an_optional_record_supplies_the_empty_fields_element_type() {
+    let source = r"---- MODULE History ----
+EXTENDS Naturals, Sequences
+CONSTANTS NIL, Events
+VARIABLE slots
+Init == slots = [i \in 1..1 |-> NIL]
+Next == IF slots[1] = NIL
+        THEN slots' = [slots EXCEPT ![1] = [events |-> <<>>]]
+        ELSE \E e \in Events : slots' = [slots EXCEPT ![1].events = Append(@,e)]
+Empty == slots[1] = NIL \/ Len(slots[1].events) = 0
+====";
+    let cfg = "CONSTANTS NIL = NIL\nEvents = {e1,e2}\nINIT Init\nNEXT Next\nINVARIANT Empty\n";
+    for optimize in [true, false] {
+        let out =
+            migrate_str(source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}\n{}", out.diagnostics, out.code);
+        let p = spock_types::load("history.spock", &out.code, None).unwrap();
+        match check(&p, &Options { workers: 1, ..Options::exact() }).outcome {
+            Outcome::InvariantViolated { trace, .. } => assert_eq!(trace.len(), 3),
+            other => panic!("{other:?}\n{}", out.code),
+        }
+    }
+}
