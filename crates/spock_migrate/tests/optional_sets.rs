@@ -119,6 +119,54 @@ Absent == slot[2] = NIL
 }
 
 #[test]
+fn a_present_empty_collection_is_distinct_from_a_model_value() {
+    for (domain, empty) in
+        [("Seq(Clients)", "<<>>"), ("SUBSET Clients", "{}"), ("[Clients -> Clients]", "<<>>")]
+    {
+        let source = format!(
+            r"---- MODULE Present ----
+EXTENDS Sequences
+CONSTANTS Clients, Nil
+VARIABLE x
+TypeOK == x \in {domain} \cup {{Nil}}
+Init == x = Nil
+Next == x' = {empty}
+Distinct == (x = {empty}) <=> (Nil # x)
+Missing == x = Nil
+===="
+        );
+        for optimize in [true, false] {
+            for inv in ["Distinct", "Missing"] {
+                let cfg = format!(
+                    "CONSTANTS Clients = {{c1,c2}}\nNil = Nil\nINIT Init\nNEXT Next\nINVARIANT {inv}\n"
+                );
+                let out = migrate_str(
+                    &source,
+                    Some(&cfg),
+                    &MigrateOptions { optimize, ..Default::default() },
+                )
+                .unwrap();
+                assert!(
+                    out.typecheck_errors.is_empty(),
+                    "{:?}\n{}",
+                    out.typecheck_errors,
+                    out.code
+                );
+                let p = spock_types::load("present.spock", &out.code, None).unwrap();
+                let report = check(&p, &Options { workers: 1, ..Options::exact() });
+                match (inv, report.outcome) {
+                    ("Distinct", Outcome::Ok) => assert_eq!(report.distinct, 2),
+                    ("Missing", Outcome::InvariantViolated { trace, .. }) => {
+                        assert_eq!(trace.len(), 2)
+                    }
+                    (_, other) => panic!("{other:?}\n{}", out.code),
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_optional_let_result_is_wrapped_only_once() {
     let source = r"---- MODULE Items ----
 EXTENDS Sequences

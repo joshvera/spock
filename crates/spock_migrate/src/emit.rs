@@ -9294,7 +9294,17 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::TupleLit(items) => {
                 if items.is_empty() {
-                    if matches!(expected, Some(Ty::Option(_))) {
+                    if let Some(Ty::Option(inner)) = expected {
+                        // A configured model value such as Nil is distinct
+                        // from an empty sequence (or empty function).
+                        if matches!(inner.as_ref(), Ty::Seq(_) | Ty::Map(..))
+                            && !self.env.sentinels.keys().any(|name| {
+                                self.defs.get(name.as_str()).is_some_and(|d|
+                                    matches!(&d.body.kind, ExprKind::TupleLit(items) if items.is_empty()))
+                            })
+                        {
+                            return self.emit_expr(expr, scope, Some(inner));
+                        }
                         return "None".into();
                     }
                     if let Some(Ty::Map(kt, vt)) = expected {
@@ -10725,6 +10735,15 @@ impl<'a> Emitter<'a> {
                         };
                     }
                     let os = self.emit_expr(other, scope, None);
+                    if matches!(
+                        (is_empty_set, inner.as_ref()),
+                        (true, Ty::Set(_)) | (false, Ty::Seq(_) | Ty::Map(..))
+                    ) {
+                        let empty = if is_empty_lit(rhs) { rhs } else { lhs };
+                        let value = self.emit_expr(empty, scope, Some(&Ty::Option(inner)));
+                        let cmp = if is_neq { "!=" } else { "==" };
+                        return format!("{os} {cmp} {value}");
+                    }
                     return if is_neq { format!("{os} != None") } else { format!("{os} == None") };
                 }
                 let os = self.emit_set_value(other, scope);
