@@ -4642,6 +4642,35 @@ fn infer_expr(
                         solver.unify(&arg_tys[2], &Ty::Int);
                         return solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                     }
+                    "SetToSortSeq" if builtin && arg_tys.len() == 2 => {
+                        let item = solver.fresh();
+                        let set = solver.unify(&arg_tys[0], &Ty::Set(Box::new(item.clone())));
+                        let item = match solver.resolve(&set) {
+                            Ty::Set(ty) => *ty,
+                            _ => solver.resolve(&item),
+                        };
+                        if let ExprKind::Lambda { params, body } = &args[1].kind
+                            && params.len() == 2
+                        {
+                            let mut inner = locals.clone();
+                            for param in params {
+                                inner.insert(param.clone(), item.clone());
+                            }
+                            let result =
+                                infer_expr(body, &mut inner, defs, op_sigs, var_set, env, solver);
+                            solver.unify(&result, &Ty::Bool);
+                        }
+                        if let ExprKind::Ident(name) = &args[1].kind
+                            && let Some((params, ret)) = op_sigs.get(name)
+                            && params.len() == 2
+                        {
+                            for (_, ty) in params {
+                                solver.unify(ty, &item);
+                            }
+                            solver.unify(ret, &Ty::Bool);
+                        }
+                        return Ty::Seq(Box::new(item));
+                    }
                     "SelectSeq" | "SelectInSeq" | "SelectLastInSeq"
                         if builtin && arg_tys.len() == 2 =>
                     {

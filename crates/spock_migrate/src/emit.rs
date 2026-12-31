@@ -12774,6 +12774,77 @@ impl<'a> Emitter<'a> {
                         "{{let {x} = {a}; let {y} = {b}; {x}.len() <= {y}.len() && {y}.slice({y}.len() - {x}.len(), {y}.len()) == {x} }}"
                     );
                 }
+                "SetToSortSeq" if builtin && args.len() == 2 => {
+                    let elem = match self.guess_expr_ty(&args[0], scope) {
+                        Some(Ty::Set(t)) if !matches!(*t, Ty::Unknown(_)) => *t,
+                        _ => match expected {
+                            Some(Ty::Seq(t)) => *t.clone(),
+                            _ => Ty::Int,
+                        },
+                    };
+                    let set =
+                        self.emit_expr(&args[0], scope, Some(&Ty::Set(Box::new(elem.clone()))));
+                    let t = elem.render();
+                    let left = fresh_local_name("_sort_left", scope);
+                    let right = fresh_local_name("_sort_right", scope);
+                    let body = match &args[1].kind {
+                        ExprKind::Lambda { params, body } if params.len() == 2 => {
+                            let mut inner = scope.clone();
+                            for (param, name) in params.iter().zip([&left, &right]) {
+                                inner.locals.insert(param.clone(), name.clone());
+                                inner.local_tys.insert(param.clone(), elem.clone());
+                            }
+                            self.emit_expr(body, &inner, Some(&Ty::Bool))
+                        }
+                        ExprKind::Ident(op) => {
+                            let actual = self.env.cfg_overrides.get(op).unwrap_or(op);
+                            let name = self
+                                .op_names
+                                .get(actual)
+                                .cloned()
+                                .unwrap_or_else(|| to_snake(actual));
+                            let recv = if self.env.ops.get(actual).is_some_and(|sig| sig.uses_state)
+                            {
+                                "self."
+                            } else {
+                                ""
+                            };
+                            format!("{recv}{name}({left}, {right})")
+                        }
+                        _ => {
+                            return self.unresolved_expr(
+                                "SetToSortSeq needs a binary comparison operator".into(),
+                            );
+                        }
+                    };
+                    let pred = format!("fn({left}: {t}, {right}: {t}) {{ {body} }}");
+                    // SequencesExt chooses an injective enumeration of S,
+                    // then sorts it. Pick each member exactly once. Never
+                    // treat comparator ties as equality of set elements.
+                    let mut helper = format!("_sort_set_{}", self.extra_helpers.len());
+                    while self
+                        .op_names
+                        .values()
+                        .any(|n| n == &helper || *n == format!("{helper}_insert"))
+                    {
+                        helper.push('_');
+                    }
+                    let code = format!(
+                        "fn {helper}_insert(x: {t}, xs: Seq<{t}>, cmp: fn({t}, {t}) -> Bool) -> Seq<{t}> {{
+                            if xs.is_empty() {{ [x] }}
+                            else if cmp(x, xs.head()) {{ [x] ++ xs }}
+                            else {{ [xs.head()] ++ {helper}_insert(x, xs.tail(), cmp) }}
+                        }}
+                        fn {helper}(s: Set<{t}>, cmp: fn({t}, {t}) -> Bool) -> Seq<{t}> {{
+                            if s.is_empty() {{ [] }} else {{
+                                let x = choose v in s {{ true }};
+                                {helper}_insert(x, {helper}(s - {{x}}, cmp), cmp)
+                            }}
+                        }}"
+                    );
+                    self.extra_helpers.push((helper.clone(), code));
+                    return format!("{helper}({set}, {pred})");
+                }
                 "SelectSeq" | "SelectInSeq" | "SelectLastInSeq" if builtin && args.len() == 2 => {
                     let elem_ty = self.sequence_element(&args[0], scope).unwrap_or(Ty::Int);
                     let seq = Ty::Seq(Box::new(elem_ty.clone()));
@@ -14582,6 +14653,11 @@ impl<'a> Emitter<'a> {
                         }
                         "IsSuffix" | "Contains" if builtin && args.len() == 2 => {
                             return Some(Ty::Bool);
+                        }
+                        "SetToSortSeq" if builtin && args.len() == 2 => {
+                            if let Some(Ty::Set(t)) = self.guess_expr_ty(&args[0], scope) {
+                                return Some(Ty::Seq(t));
+                            }
                         }
                         "SelectInSeq" | "SelectLastInSeq" if builtin && args.len() == 2 => {
                             return Some(Ty::Int);
