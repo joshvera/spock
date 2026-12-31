@@ -3801,6 +3801,9 @@ impl<'a> Emitter<'a> {
                 ),
                 expr.span,
             ),
+            // Preserve this binder and its bounds until emit_quant can
+            // specialize the entire countdown instead of unfolding a prefix.
+            ExprKind::Quant { body, .. } if self.recursive_step_call(body) => expr.clone(),
             ExprKind::Quant { kind, bounds, body } => Expr::new(
                 ExprKind::Quant {
                     kind: *kind,
@@ -13434,6 +13437,155 @@ impl<'a> Emitter<'a> {
         format!("{cs}({})", a_strs.join(", "))
     }
 
+    fn recursive_step_call(&self, body: &Expr) -> bool {
+        matches!(&body.kind, ExprKind::Apply { callee, .. }
+            if matches!(&callee.kind, ExprKind::Ident(n)
+                if self.defs.get(n.as_str()).is_some_and(|d| d.is_recursive)
+                    && self.env.ops.get(n).is_some_and(|s| s.is_action)))
+    }
+
+    // A recursive action is a predicate on the current and next states,
+    // not a successor generator. Specialize only a syntactic countdown with
+    // a known finite input range and a direct, quantified recursive tail.
+    fn countdown_step(
+        &self,
+        kind: QuantKind,
+        bound: &QuantBound,
+        body: &Expr,
+        scope: &Scope,
+    ) -> Option<Expr> {
+        fn number(e: &Expr, cfg: &TlcConfig, scope: &Scope) -> Option<i64> {
+            use crate::cfg::{AssignKind, CfgVal};
+            match &e.kind {
+                ExprKind::Int(i) => Some(*i),
+                ExprKind::Ident(n)
+                    if !scope.locals.contains_key(n) && !scope.temporal_vars.contains_key(n) =>
+                {
+                    cfg.constants.iter().find_map(|c| match &c.kind {
+                        AssignKind::Value(CfgVal::Int(i)) if c.module.is_none() && c.name == *n => {
+                            Some(*i)
+                        }
+                        _ => None,
+                    })
+                }
+                ExprKind::Infix(InfixOp::Sub, l, r) => {
+                    number(l, cfg, scope)?.checked_sub(number(r, cfg, scope)?)
+                }
+                _ => None,
+            }
+        }
+        let [BoundPat::Ident(n)] = bound.pats.as_slice() else { return None };
+        let ExprKind::Infix(InfixOp::Range, lo, hi) = &bound.domain.kind else { return None };
+        let ExprKind::Apply { callee, args } = &body.kind else { return None };
+        let ExprKind::Ident(name) = &callee.kind else { return None };
+        let def = *self.defs.get(name.as_str())?;
+        if !def.is_recursive
+            || !self.env.ops.get(name)?.is_action
+            || args.len() != def.params.len()
+            || def.params.iter().any(|p| p.arity != 0)
+            || !matches!(&args.first()?.kind, ExprKind::Ident(v) if v==n)
+        {
+            return None;
+        }
+        // A caller-local must not capture a state variable or another free
+        // reference in the definition when we move its body under the call.
+        let mut refs = HashSet::new();
+        free_idents(&def.body, &mut refs);
+        for p in &def.params {
+            refs.remove(&p.name);
+        }
+        if name == n
+            || refs
+                .iter()
+                .any(|v| scope.locals.contains_key(v) || scope.temporal_vars.contains_key(v))
+        {
+            return None;
+        }
+        let counter = &def.params.first()?.name;
+        let ExprKind::If { cond, then_br, else_br } = &def.body.kind else { return None };
+        let ExprKind::Infix(InfixOp::Eq, left, right) = &cond.kind else { return None };
+        if !matches!(&left.kind,ExprKind::Ident(v) if v==counter)
+            || !matches!(&right.kind, ExprKind::Int(0))
+        {
+            return None;
+        }
+        let ExprKind::Quant { bounds, body: tail, .. } = &else_br.kind else { return None };
+        if bounds
+            .iter()
+            .flat_map(|b| &b.pats)
+            .flat_map(|p| p.names())
+            .any(|v| v == counter || v == name)
+        {
+            return None;
+        }
+        let ExprKind::Apply { callee: rec, args: step } = &tail.kind else { return None };
+        let ExprKind::Infix(InfixOp::Sub, a, b) = &step.first()?.kind else { return None };
+        if !matches!(&rec.kind,ExprKind::Ident(v) if v==name)
+            || !matches!(&a.kind,ExprKind::Ident(v) if v==counter)
+            || !matches!(&b.kind, ExprKind::Int(1))
+            || step.len() != args.len()
+        {
+            return None;
+        }
+        let lo = number(lo, self.cfg, scope)?;
+        let hi = number(hi, self.cfg, scope)?;
+        // Bound translation work, including arguments that duplicate their
+        // previous value. A failed expansion rejects the entire predicate.
+        if lo < 0 || hi > 64 {
+            return None;
+        }
+        fn charge(e: &Expr, budget: &mut usize) -> Option<()> {
+            *budget = budget.checked_sub(1)?;
+            let mut ok = Some(());
+            visit_expr_children(e, &mut |child| {
+                if ok.is_some() {
+                    ok = charge(child, budget);
+                }
+            });
+            ok
+        }
+        fn unfold(
+            def: &OpDef,
+            base: &Expr,
+            tail: &Expr,
+            args: &[Expr],
+            remaining: i64,
+            budget: &mut usize,
+        ) -> Option<Expr> {
+            let bindings: HashMap<_, _> =
+                def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+            let mut expanded = subst_expr(if remaining == 0 { base } else { tail }, &bindings);
+            charge(&expanded, budget)?;
+            if remaining == 0 {
+                return Some(expanded);
+            }
+            let ExprKind::Quant { body, .. } = &mut expanded.kind else { return None };
+            let ExprKind::Apply { args: next, .. } = &body.kind else { return None };
+            **body = unfold(def, base, tail, next, remaining - 1, budget)?;
+            Some(expanded)
+        }
+        let mut arms = Vec::new();
+        let mut budget = 32768usize;
+        for count in lo..=hi {
+            let sub = subst_expr(
+                body,
+                &HashMap::from([(n.clone(), Expr::new(ExprKind::Int(count), body.span))]),
+            );
+            let ExprKind::Apply { args, .. } = sub.kind else { return None };
+            arms.push(unfold(def, then_br, else_br, &args, count, &mut budget)?);
+        }
+        Some(Expr::new(
+            if arms.is_empty() {
+                ExprKind::Bool(kind == QuantKind::Forall)
+            } else if kind == QuantKind::Forall {
+                ExprKind::ConjList(arms)
+            } else {
+                ExprKind::DisjList(arms)
+            },
+            body.span,
+        ))
+    }
+
     fn emit_quant(
         &mut self,
         kind: QuantKind,
@@ -13441,6 +13593,16 @@ impl<'a> Emitter<'a> {
         body: &Expr,
         scope: &Scope,
     ) -> String {
+        if scope.in_step_prop && self.recursive_step_call(body) {
+            if let [bound] = bounds
+                && let Some(expanded) = self.countdown_step(kind, bound, body, scope)
+            {
+                return self.emit_expr(&expanded, scope, Some(&Ty::Bool));
+            }
+            return self.unresolved_expr(
+                "recursive step needs an exact finite countdown within the expansion budget".into(),
+            );
+        }
         if self.empty_binder(bounds) {
             return (kind == QuantKind::Forall).to_string();
         }
