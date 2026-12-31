@@ -4006,6 +4006,21 @@ fn infer_expr(
                 InfixOp::Eq | InfixOp::Neq => {
                     let lr = solver.resolve(&lt);
                     let rr = solver.resolve(&rt);
+                    // A helper can produce an optional model value even when
+                    // TypeOK requires a plain value. Keep the sentinel in the
+                    // successor map so the invariant can reject it.
+                    if matches!(op, InfixOp::Eq)
+                        && let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
+                        && let ExprKind::Ident(name) = &inner.kind
+                        && var_set.contains(name)
+                        && !locals.contains_key(name)
+                        && let (Ty::Map(k, v), Ty::Map(other_key, other_value)) = (&lr, &rr)
+                        && k == other_key
+                        && matches!(v.as_ref(), Ty::Atom(_))
+                        && matches!(other_value.as_ref(), Ty::Option(inner) if inner == v)
+                    {
+                        env.vars.insert(name.clone(), rr.clone());
+                    }
                     // A state slot can start as a string sentinel, receive a
                     // record, and later return to the string. Preserve each
                     // value and reject field reads from the string variant.
