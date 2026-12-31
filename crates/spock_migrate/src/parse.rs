@@ -423,6 +423,7 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
             assumes: vec![],
             defs: vec![],
             instances: vec![],
+            dropped_ho_defs: HashSet::new(),
             span: Span::default(),
         };
     };
@@ -460,6 +461,7 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
         }
         merged.assumes.extend(m.assumes);
         merged.instances.extend(m.instances);
+        merged.dropped_ho_defs.extend(m.dropped_ho_defs);
         let m_def_names: HashSet<&str> = m.defs.iter().map(|d| d.name.as_str()).collect();
         let cur_vars: Vec<String> = merged
             .variables
@@ -1656,10 +1658,83 @@ pub fn inline_higher_order_ops(module: &mut TlaModule) {
         a.expr = rewrite_ho_calls(&a.expr, &ho_defs, 0, &mut expanding);
     }
     // Drop all higher-order definitions: Spock has no function-typed parameters,
-    // non-recursive HO operators are already inlined, and recursive ones (such as
-    // `FoldSet`, `ApaFoldSeqLeft`, `ApaFoldSet`) stay as `Apply` nodes for the
-    // emitter to lower by name (which checks `!self.defs.contains_key(...)`).
+    // non-recursive HO operators are already inlined, and recursive ones stay as
+    // `Apply` nodes. Record every dropped name whose body is not the exact
+    // standard `FoldSet` definition so `emit` never silently substitutes a
+    // same-named builtin (e.g. `FoldSet`, `FoldFunction`, etc.).
+    for (name, def) in &ho_defs {
+        if !is_standard_fold_set_def(def) {
+            module.dropped_ho_defs.insert(name.clone());
+        }
+    }
     module.defs.retain(|d| !ho_defs.contains_key(&d.name));
+}
+
+/// True only when `def` is structurally identical to the tail-recursive `FoldSet`
+/// definition that `emit_fold_set` lowers faithfully:
+/// `FoldSet(Op(_, _), v, S) == IF S = {} THEN v ELSE LET w == CHOOSE x \in S : TRUE IN FoldSet(Op, Op(v, w), S \ {w})`.
+fn is_standard_fold_set_def(def: &OpDef) -> bool {
+    if def.name != "FoldSet" || def.params.len() != 3 {
+        return false;
+    }
+    if def.params[0].arity != 2 || def.params[1].arity != 0 || def.params[2].arity != 0 {
+        return false;
+    }
+    let op_name = &def.params[0].name;
+    let base_name = &def.params[1].name;
+    let set_name = &def.params[2].name;
+    let ExprKind::If { cond, then_br, else_br } = &def.body.kind else { return false };
+    let is_empty_check = matches!(
+        &cond.kind,
+        ExprKind::Infix(InfixOp::Eq, a, b)
+            if (matches!(&a.kind, ExprKind::Ident(n) if n == set_name)
+                && matches!(&b.kind, ExprKind::SetLit(xs) if xs.is_empty()))
+                || (matches!(&b.kind, ExprKind::Ident(n) if n == set_name)
+                    && matches!(&a.kind, ExprKind::SetLit(xs) if xs.is_empty()))
+    );
+    if !is_empty_check || !matches!(&then_br.kind, ExprKind::Ident(n) if n == base_name) {
+        return false;
+    }
+    let ExprKind::Let { defs, body } = &else_br.kind else { return false };
+    let [pick] = defs.as_slice() else { return false };
+    if !pick.params.is_empty() {
+        return false;
+    }
+    let ExprKind::Choose { pat: BoundPat::Ident(_), domain: Some(dom), body: pred } =
+        &pick.body.kind
+    else {
+        return false;
+    };
+    if !matches!(&dom.kind, ExprKind::Ident(n) if n == set_name)
+        || !matches!(pred.kind, ExprKind::Bool(true))
+    {
+        return false;
+    }
+    let ExprKind::Apply { callee, args } = &body.kind else { return false };
+    if !matches!(&callee.kind, ExprKind::Ident(n) if n == "FoldSet") || args.len() != 3 {
+        return false;
+    }
+    let op_arg_ok = matches!(&args[0].kind, ExprKind::Ident(n) if n == op_name);
+    let step_ok = matches!(
+        &args[1].kind,
+        ExprKind::Apply { callee, args }
+            if matches!(&callee.kind, ExprKind::Ident(n) if n == op_name)
+                && args.len() == 2
+                && matches!(&args[0].kind, ExprKind::Ident(n) if n == base_name)
+                && matches!(&args[1].kind, ExprKind::Ident(n) if n == &pick.name)
+    );
+    let rest_ok = matches!(
+        &args[2].kind,
+        ExprKind::Infix(InfixOp::SetMinus, s, rem)
+            if matches!(&s.kind, ExprKind::Ident(n) if n == set_name)
+                && matches!(
+                    &rem.kind,
+                    ExprKind::SetLit(xs)
+                        if xs.len() == 1
+                            && matches!(&xs[0].kind, ExprKind::Ident(n) if n == &pick.name)
+                )
+    );
+    op_arg_ok && step_ok && rest_ok
 }
 
 fn rewrite_ho_calls(
@@ -3175,7 +3250,17 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
         }
     }
 
-    TlaModule { name, extends, constants, variables, assumes, defs, instances, span: span_of(node) }
+    TlaModule {
+        name,
+        extends,
+        constants,
+        variables,
+        assumes,
+        defs,
+        instances,
+        dropped_ho_defs: HashSet::new(),
+        span: span_of(node),
+    }
 }
 
 fn count_op_decl_params(node: Node<'_>) -> usize {

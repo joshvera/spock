@@ -153,6 +153,9 @@ struct Scope {
     at_ty: Option<Ty>,
     /// Variable bound via `require let Variant { f1, f2 } = m;` -> map `m` -> (field -> local).
     destructured_fields: HashMap<String, HashMap<String, String>>,
+    /// Parameterized `LET` operators still in scope that were not inlined, so their calls
+    /// must never fall through to same-named builtins.
+    shadowed_ops: HashSet<String>,
 }
 
 // A wrapper can pass an unevaluated argument through other operators
@@ -217,6 +220,7 @@ impl Scope {
             at_expr: None,
             at_ty: None,
             destructured_fields: HashMap::new(),
+            shadowed_ops: HashSet::new(),
         }
     }
 }
@@ -7880,6 +7884,11 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 let mut inner = scope.clone();
+                for ld in defs {
+                    if !ld.params.is_empty() {
+                        inner.shadowed_ops.insert(ld.name.clone());
+                    }
+                }
                 let mut stmts = Vec::new();
                 for (ld, is_live) in eff_defs.iter().zip(keep) {
                     if is_live {
@@ -10935,6 +10944,8 @@ impl<'a> Emitter<'a> {
                         if args.len() == 3
                             && matches!(&callee.kind, ExprKind::Ident(n) if n == "FoldSet")
                             && !self.defs.contains_key("FoldSet")
+                            && !self.module.dropped_ho_defs.contains("FoldSet")
+                            && !scope.shadowed_ops.contains("FoldSet")
                 );
                 if let Some(Ty::Set(el)) = &set_exp
                     && (matches!(
@@ -12470,6 +12481,12 @@ impl<'a> Emitter<'a> {
                     .collect();
                 let inlined = subst_expr(&d.body, &bindings);
                 return format!("({})", self.emit_expr(&inlined, scope, expected));
+            }
+            if self.module.dropped_ho_defs.contains(fname.as_str())
+                || scope.shadowed_ops.contains(fname.as_str())
+            {
+                return self
+                    .unresolved_expr(format!("unsupported higher-order operator `{fname}`"));
             }
             match fname.as_str() {
                 "IsFiniteSet" if args.len() == 1 && !self.defs.contains_key(fname.as_str()) => {
@@ -14388,6 +14405,11 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
+                    if self.module.dropped_ho_defs.contains(fname.as_str())
+                        || scope.shadowed_ops.contains(fname.as_str())
+                    {
+                        return None;
+                    }
                     match fname.as_str() {
                         "SetToBag"
                             if args.len() == 1 && !self.defs.contains_key(fname.as_str()) =>
@@ -14443,7 +14465,12 @@ impl<'a> Emitter<'a> {
                                 other => other,
                             };
                         }
-                        "FoldSet" if args.len() == 3 && !self.defs.contains_key("FoldSet") => {
+                        "FoldSet"
+                            if args.len() == 3
+                                && !self.defs.contains_key("FoldSet")
+                                && !self.module.dropped_ho_defs.contains("FoldSet")
+                                && !scope.shadowed_ops.contains("FoldSet") =>
+                        {
                             return self
                                 .guess_fold_set_acc_ty(&args[0], &args[1], &args[2], scope, None);
                         }

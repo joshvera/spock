@@ -5264,7 +5264,7 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &Ty::Int);
                         return st;
                     }
-                    "FoldFunction" if arg_tys.len() == 3 => {
+                    "FoldFunction" if arg_tys.len() == 3 && !defs.contains_key("FoldFunction") => {
                         let acc_ty = solver.resolve(&arg_tys[1]);
                         if let ExprKind::Lambda { params, body } = &args[0].kind
                             && params.len() == 2

@@ -2021,3 +2021,157 @@ Inv == x = 0 /\ PRED
     assert!(nested.typecheck_errors.is_empty(), "{:?}", nested.typecheck_errors);
     assert_eq!(check_migrated(&nested.code).outcome, Outcome::Ok);
 }
+
+#[test]
+fn user_defined_recursive_fold_set_is_not_replaced_by_builtin() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let assert_refused = |tla: &str| {
+        for optimize in [true, false] {
+            let r = migrate_str(tla, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+            assert!(!r.typecheck_errors.is_empty(), "optimize={optimize}\n{}", r.code);
+        }
+    };
+
+    // Reviewer reproducer (TLC 2.19: rc=151, Inv is equal to FALSE).
+    assert_refused(
+        r#"---- MODULE ReviewerFold ----
+EXTENDS Integers, FiniteSets
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) == IF S = {} THEN 999 ELSE FoldSet(Op, 999, S \ {CHOOSE y \in S : TRUE})
+Plus(a, b) == a + b
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == FoldSet(Plus, 0, {1, 2}) = 3
+====
+"#,
+    );
+
+    // spock-eng reproducer (TLC 2.19: rc=151, Inv is equal to FALSE).
+    assert_refused(
+        r#"---- MODULE EngFold ----
+EXTENDS Integers, FiniteSets
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN 999
+    ELSE LET e == CHOOSE e \in S : TRUE IN FoldSet(Op, v, S \ {e})
+Plus(a, b) == a + b
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == FoldSet(Plus, 0, {1, 2}) = 3
+====
+"#,
+    );
+
+    // Swapped operator argument order Op(e, v) != Op(v, e) (TLC 2.19: rc=151, 1 - 10 = -9 != 9).
+    assert_refused(
+        r#"---- MODULE SwapFold ----
+EXTENDS Integers, FiniteSets
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN v
+    ELSE LET e == CHOOSE e \in S : TRUE IN FoldSet(Op, Op(e, v), S \ {e})
+Sub(a, b) == a - b
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == FoldSet(Sub, 10, {1}) = 9
+====
+"#,
+    );
+
+    // Custom recursive FoldSet inside a LET.
+    assert_refused(
+        r#"---- MODULE LetFold ----
+EXTENDS Integers, FiniteSets
+Plus(a, b) == a + b
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET RECURSIVE FoldSet(_, _, _)
+           FoldSet(Op(_, _), v, S) ==
+               IF S = {} THEN 999
+               ELSE LET e == CHOOSE e \in S : TRUE IN FoldSet(Op, v, S \ {e})
+       IN FoldSet(Plus, 0, {1, 2}) = 3
+====
+"#,
+    );
+
+    // Custom recursive FoldFunction must not fall through to the FoldFunction builtin.
+    assert_refused(
+        r#"---- MODULE CustomFoldFn ----
+EXTENDS Integers, FiniteSets
+RECURSIVE FoldFunction(_, _, _)
+FoldFunction(Op(_, _), v, f) == IF DOMAIN f = {} THEN 999 ELSE FoldFunction(Op, 999, f)
+Plus(a, b) == a + b
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == FoldFunction(Plus, 0, [k \in {1, 2} |-> k]) = 3
+====
+"#,
+    );
+
+    // Custom recursive FoldSet imported via EXTENDS and unaliased INSTANCE.
+    let dir = std::env::temp_dir().join(format!("spock-custom-fold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("CustomFoldHelper.tla");
+    std::fs::write(
+        &helper,
+        r#"---- MODULE CustomFoldHelper ----
+EXTENDS Integers, FiniteSets
+RECURSIVE FoldSet(_, _, _)
+FoldSet(Op(_, _), v, S) ==
+    IF S = {} THEN 999
+    ELSE LET e == CHOOSE e \in S : TRUE IN FoldSet(Op, v, S \ {e})
+====
+"#,
+    )
+    .unwrap();
+    for (name, import_line) in [
+        ("ExtMain", "EXTENDS Integers, FiniteSets, CustomFoldHelper"),
+        ("InstMain", "EXTENDS Integers, FiniteSets\nINSTANCE CustomFoldHelper"),
+    ] {
+        let main = dir.join(format!("{name}.tla"));
+        let main_cfg = dir.join(format!("{name}.cfg"));
+        std::fs::write(
+            &main,
+            format!(
+                "---- MODULE {name} ----\n{import_line}\nPlus(a, b) == a + b\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == FoldSet(Plus, 0, {{1, 2}}) = 3\n====\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&main_cfg, cfg).unwrap();
+        for optimize in [true, false] {
+            let r = spock_migrate::migrate_file(
+                &main,
+                Some(&main_cfg),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(!r.typecheck_errors.is_empty(), "{name}, optimize={optimize}\n{}", r.code);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Non-recursive user FoldSet must be inlined faithfully (not hijacked by builtin).
+    let nonrec = r#"---- MODULE NonRecFold ----
+EXTENDS Integers, FiniteSets
+FoldSet(Op(_, _), v, S) == Op(v, 99)
+Plus(a, b) == a + b
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == FoldSet(Plus, 0, {1, 2}) = 99
+====
+"#;
+    for optimize in [true, false] {
+        let r = migrate_str(nonrec, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+            .unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        assert_eq!(check_migrated(&r.code).outcome, Outcome::Ok);
+    }
+}

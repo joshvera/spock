@@ -17,6 +17,9 @@ pub struct TlaModule {
     pub assumes: Vec<AssumeDecl>,
     pub defs: Vec<OpDef>,
     pub instances: Vec<InstanceDef>,
+    /// Higher-order definitions dropped by `inline_higher_order_ops` whose calls must never
+    /// fall through to a same-named builtin (e.g. a user's recursive `FoldSet` or `FoldFunction`).
+    pub dropped_ho_defs: std::collections::HashSet<String>,
     pub span: Span,
 }
 
