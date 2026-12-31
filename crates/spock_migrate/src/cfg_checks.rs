@@ -135,6 +135,11 @@ impl<'a> PropertyLevels<'a> {
 }
 
 pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    // A NEXT directive requires the matching initial predicate, even if
+    // the module happens to contain a conventional operator called Init.
+    if cfg.next.is_some() && cfg.init.is_none() {
+        return Err("NEXT requires an explicit INIT in .cfg".into());
+    }
     // TLC checks the level of explicitly configured roots before exploring any
     // states, even when deadlocks are allowed. A disabled branch of a larger
     // action is different and must remain legal.

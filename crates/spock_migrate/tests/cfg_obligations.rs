@@ -14,6 +14,17 @@ Post == FALSE
 "#;
 
 #[test]
+fn next_alone_does_not_select_an_unrelated_init() {
+    let opts = MigrateOptions::default();
+    let err = migrate_str(MODEL, Some("NEXT Next\nINVARIANT Safe"), &opts).unwrap_err();
+    assert!(err.contains("INIT") && err.contains("NEXT"), "{err}");
+    for cfg in [None, Some("NEXT Next\nINIT Init"), Some("SPECIFICATION Spec")] {
+        let result = migrate_str(MODEL, cfg, &opts).unwrap();
+        assert!(result.typecheck_errors.is_empty(), "{}", result.code);
+    }
+}
+
+#[test]
 fn unresolved_configuration_operators_do_not_fall_back_to_a_weaker_model() {
     for clause in [
         "SPECIFICATION Missing",
