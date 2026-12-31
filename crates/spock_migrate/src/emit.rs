@@ -13645,6 +13645,18 @@ impl<'a> Emitter<'a> {
                 {
                     return Some(if *inclusive { hi.clone() } else { format!("({hi} - 1)") });
                 }
+                // A named DOMAIN of a sequence is still exactly 1..Len(seq).
+                // Arbitrary integer-keyed maps need not have contiguous keys.
+                if !scope.locals.contains_key(name)
+                    && !self.env.cfg_overrides.contains_key(name)
+                    && let Some(&def) = self.defs.get(name.as_str())
+                    && def.params.is_empty()
+                    && let ExprKind::Prefix(PrefixOp::Domain, seq) = &def.body.kind
+                    && matches!(self.guess_expr_ty(seq, scope), Some(Ty::Seq(_)))
+                {
+                    let range = self.emit_set_value(dom, scope);
+                    return Some(format!("({range}).len()"));
+                }
                 if let Some(&d) = self.defs.get(name.as_str())
                     && d.params.is_empty()
                     && let ExprKind::Infix(InfixOp::Range, lo, hi) = &d.body.kind

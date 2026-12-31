@@ -35,3 +35,20 @@ Bad == n # 2 \/ s[1] # 4 \/ s[2] # 3
         8,
     );
 }
+
+#[test]
+fn a_named_sequence_domain_preserves_indices_and_source_order() {
+    verify(
+        r"---- MODULE Copy ----
+EXTENDS Integers, Sequences
+VARIABLE s
+Opening == <<3, 7, 2>>
+Members == DOMAIN Opening
+Init == s = Opening
+Next == /\ s[1] = 3 /\ s' = [m \in Members |-> s[m] + m]
+Good == Len(s) = 3 /\ (s[1] = 3 \/ (s[1] = 4 /\ s[2] = 9 /\ s[3] = 5))
+Bad == s[1] = 3
+====",
+        2,
+    );
+}
