@@ -28,11 +28,11 @@ pub fn migrate_str(
     cfg_src: Option<&str>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
-    let mut module = parse::resolve_source(tla_src)?;
     let mut cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
+    let mut module = parse::resolve_source(tla_src, &mut cfg)?;
     cfg_checks::apply_overrides(&mut module, &mut cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
@@ -50,8 +50,6 @@ pub fn migrate_file(
     if tla_path.extension().and_then(|e| e.to_str()) == Some("qnt") {
         return quint::migrate_quint_file(tla_path, opts);
     }
-    let mut merged = parse::load_resolved_module(tla_path)?;
-
     let inferred_cfg = tla_path.with_extension("cfg");
     let mut cfg = if let Some(cp) = cfg_path {
         let s = std::fs::read_to_string(cp).map_err(|e| format!("{}: {e}", cp.display()))?;
@@ -64,6 +62,7 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
+    let mut merged = parse::load_resolved_module(tla_path, &mut cfg)?;
     cfg_checks::apply_overrides(&mut merged, &mut cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);

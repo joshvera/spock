@@ -311,28 +311,110 @@ fn rewrite_calls(expr: &Expr, overrides: &[BuiltinOverride<'_>], ints: Option<&E
     Expr::new(kind, expr.span)
 }
 
+fn arity(module: &TlaModule, name: &str) -> Option<usize> {
+    module
+        .defs
+        .iter()
+        .find(|op| op.name == name)
+        .map(|op| op.params.len())
+        .or_else(|| module.constants.iter().find(|c| c.name == name).map(|c| c.arity))
+        .or(match name {
+            "Nat" | "Int" => Some(0),
+            // Built-ins have no OpDef because standard modules are not loaded.
+            "Seq" | "SubBag" | "Len" | "Head" | "Tail" | "Cardinality" | "IsFiniteSet" => Some(1),
+            "Append" | "SelectSeq" => Some(2),
+            "SubSeq" => Some(3),
+            _ => infix(module, name).map(|_| 2),
+        })
+}
+
+/// Instance definitions have already been qualified. Replace only their
+/// bodies so calls from both the root and the instance see the assignment.
+/// Replacement operators, including builtins, belong to the root namespace.
+pub(super) fn apply_instance_overrides(
+    module: &mut TlaModule,
+    cfg: &mut TlcConfig,
+    originals: &HashMap<String, TlaModule>,
+) -> Result<(), String> {
+    if !cfg.constants.iter().any(|entry| entry.module.is_some()) {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    for entry in std::mem::take(&mut cfg.constants) {
+        let Some(scope) = &entry.module else {
+            cfg.constants.push(entry);
+            continue;
+        };
+        let mut instances = module.instances.iter().filter(|i| &i.module == scope).peekable();
+        if instances.peek().is_none()
+            || module.extends.contains(scope)
+            || crate::parse::is_stdlib_module(scope)
+        {
+            cfg.constants.push(entry);
+            continue;
+        }
+        let source = &entry.name;
+        let original = originals
+            .get(scope)
+            .and_then(|m| m.defs.iter().find(|d| d.name == *source))
+            .ok_or_else(|| format!("unknown definition {source} in instance of {scope}"))?;
+        for instance in instances {
+            let Some(alias) = &instance.alias else {
+                return Err(format!("unsupported unaliased override for {scope}!{source}"));
+            };
+            let name = format!("{alias}_{source}");
+            if !instance.params.is_empty()
+                || original.params.iter().any(|p| p.arity != 0)
+                || instance.substitutions.iter().any(|(n, _)| n == source)
+                || !seen.insert(name.clone())
+            {
+                return Err(format!(
+                    "unsupported or repeated .cfg assignment for {scope}!{source}"
+                ));
+            }
+            let mut defs = module.defs.iter().enumerate().filter(|(_, d)| d.name == name);
+            let Some((index, def)) = defs.next() else {
+                return Err(format!("unresolved {scope}!{source}"));
+            };
+            if defs.next().is_some() || def.params.len() != original.params.len() {
+                return Err(format!("ambiguous override for {scope}!{source}"));
+            }
+            let span = def.span;
+            let body = match &entry.kind {
+                AssignKind::Value(value) if def.params.is_empty() => match value {
+                    CfgVal::Bool(b) => ExprKind::Bool(*b),
+                    CfgVal::Int(n) => ExprKind::Int(*n),
+                    CfgVal::Str(s) => ExprKind::Str(s.clone()),
+                    _ => return Err(format!("unsupported .cfg value for {scope}!{source}")),
+                },
+                AssignKind::Override(target) if arity(module, target) == Some(def.params.len()) => {
+                    if target == &name || def.params.iter().any(|p| &p.name == target) {
+                        return Err(format!("ambiguous replacement {target} for {scope}!{source}"));
+                    }
+                    let callee = ExprKind::Ident(target.clone());
+                    if def.params.is_empty() {
+                        callee
+                    } else {
+                        let args = def
+                            .params
+                            .iter()
+                            .map(|p| Expr::new(ExprKind::Ident(p.name.clone()), span))
+                            .collect();
+                        ExprKind::Apply { callee: Box::new(Expr::new(callee, span)), args }
+                    }
+                }
+                _ => return Err(format!("invalid .cfg assignment for {scope}!{source}")),
+            };
+            module.defs[index].body = Expr::new(body, span);
+        }
+    }
+    Ok(())
+}
+
 /// Interpret a nullary definition override before inference. The emitter already
 /// handles constant assignments and calls with arguments, but references to
 /// a named state expression would otherwise still call its old definition.
 pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &mut TlcConfig) -> Result<(), String> {
-    let arity = |name: &str| {
-        module
-            .defs
-            .iter()
-            .find(|op| op.name == name)
-            .map(|op| op.params.len())
-            .or_else(|| module.constants.iter().find(|c| c.name == name).map(|c| c.arity))
-            .or(match name {
-                "Nat" | "Int" => Some(0),
-                // Built-ins have no OpDef because standard modules are not loaded.
-                "Seq" | "SubBag" | "Len" | "Head" | "Tail" | "Cardinality" | "IsFiniteSet" => {
-                    Some(1)
-                }
-                "Append" | "SelectSeq" => Some(2),
-                "SubSeq" => Some(3),
-                _ => infix(module, name).map(|_| 2),
-            })
-    };
     let mut replace = Vec::new();
     let mut builtins = Vec::new();
     let mut ints = None;
@@ -354,9 +436,9 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &mut TlcConfig) -> Re
         }) {
             return Err(format!("chained overrides through {target} in .cfg"));
         }
-        let rhs = arity(target)
+        let rhs = arity(module, target)
             .ok_or_else(|| format!("unknown override target {target} for {source} in .cfg"))?;
-        let Some(lhs) = arity(source) else {
+        let Some(lhs) = arity(module, source) else {
             // A named INSTANCE can hide its declarations behind a prefix.
             if entry.module.is_some() {
                 continue;

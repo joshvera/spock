@@ -248,12 +248,18 @@ struct ModuleLoader {
     let_imports: HashMap<String, Vec<String>>,
 }
 
-pub(crate) fn load_resolved_module(path: &Path) -> Result<TlaModule, String> {
+pub(crate) fn load_resolved_module(
+    path: &Path,
+    cfg: &mut crate::cfg::TlcConfig,
+) -> Result<TlaModule, String> {
     let (modules, root) = ModuleLoader::from_path(path)?;
-    modules.expanded(&root)
+    modules.expanded(&root, cfg)
 }
 
-pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
+pub(crate) fn resolve_source(
+    source: &str,
+    cfg: &mut crate::cfg::TlcConfig,
+) -> Result<TlaModule, String> {
     let mut modules = ModuleLoader::default();
     let root = modules.register(source, None)?;
     modules.discover(&root, None)?;
@@ -264,7 +270,7 @@ pub(crate) fn resolve_source(source: &str) -> Result<TlaModule, String> {
         inline_higher_order_ops(&mut module);
         return Ok(module);
     }
-    modules.expanded(&root)
+    modules.expanded(&root, cfg)
 }
 
 mod collections;
@@ -403,9 +409,10 @@ impl ModuleLoader {
         self.modules.get(name).ok_or_else(|| format!("missing module {name}"))
     }
 
-    fn expanded(&self, root: &str) -> Result<TlaModule, String> {
+    fn expanded(&self, root: &str, cfg: &mut crate::cfg::TlcConfig) -> Result<TlaModule, String> {
         let mut merged = merge_extended_modules(self.graph(root)?);
         expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        crate::cfg_checks::apply_instance_overrides(&mut merged, cfg, &self.modules)?;
         Ok(merged)
     }
 
