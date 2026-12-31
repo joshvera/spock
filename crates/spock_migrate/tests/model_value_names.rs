@@ -274,3 +274,21 @@ Inv == x # "None"
         }
     }
 }
+
+#[test]
+fn an_escaped_atom_keeps_its_distinct_source_constant_for_graph_replay() {
+    // The DOT comparison joins the original config and compiled binding by
+    // the constant name. NOBODY is a constant, nobody_atom is the atom.
+    let tla = SENTINELS.replace("NoValue", "NOBODY").replace("PRED", r"x # y /\ y \notin Vals");
+    let cfg = SENTINEL_CFG.replace("NoValue", "NOBODY");
+    assert_case(&tla, &cfg, Holds(1, 2));
+    for optimize in [false, true] {
+        let output =
+            migrate_str(&tla, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        let p = spock_types::load("names.spock", &output.code, None).unwrap();
+        let binding = p.consts.iter().find(|b| b.name == "NOBODY");
+        assert!(binding.is_some(), "{}", output.code);
+        assert!(output.code.contains("const NOBODY = nobody_atom;"), "{}", output.code);
+    }
+}

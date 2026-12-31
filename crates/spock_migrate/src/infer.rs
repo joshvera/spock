@@ -8252,7 +8252,8 @@ fn disambiguate_atom_constants(env: &mut TypeEnv) {
     let mut taken = HashSet::new();
     for atom in env.atom_members.keys().chain(env.atom_types.values().flat_map(|t| &t.model_atoms))
     {
-        taken.insert(atom.clone());
+        // Only the emitted name can shadow a constant. Keep the source constant
+        // name when possible so TLC graph replay can resolve its model value.
         taken.insert(env.atom_name(atom).to_owned());
     }
     for c in env.consts.values_mut() {
