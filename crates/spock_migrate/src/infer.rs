@@ -427,6 +427,12 @@ impl TypeEnv {
         None
     }
 
+    pub(crate) fn record_sum(&self, name: &str) -> Option<&SumDef> {
+        self.sums
+            .get(name)
+            .filter(|sum| sum.variants.iter().all(|(_, ty)| matches!(ty, Ty::Struct(_))))
+    }
+
     /// Look up a struct matching exact field names.
     pub fn match_struct(&self, fields: &[(String, Expr)]) -> Option<&StructDef> {
         self.match_struct_typed(fields, None)
@@ -1484,7 +1490,13 @@ fn infer_layout(
                     }
                 }
                 if let Some(ty) = struct_sum_upgrades.get(vname) {
-                    *vty = Ty::Set(Box::new(ty.clone()));
+                    *vty = match pre_reset_vars.get(vname) {
+                        Some(Ty::Seq(item)) if matches!(item.as_ref(), Ty::Seq(_)) => {
+                            Ty::Seq(Box::new(Ty::Seq(Box::new(ty.clone()))))
+                        }
+                        Some(Ty::Seq(_)) => Ty::Seq(Box::new(ty.clone())),
+                        _ => Ty::Set(Box::new(ty.clone())),
+                    };
                 }
             }
             for def in &module.defs {
@@ -3993,8 +4005,12 @@ fn infer_expr(
                 }
                 PrefixOp::Domain => {
                     let r_res = solver.resolve(&rt);
-                    if matches!(r_res, Ty::Struct(_)) {
+                    if matches!(r_res, Ty::Struct(_))
+                        || matches!(&r_res, Ty::Sum(n) if env.record_sum(n).is_some())
+                    {
                         Ty::Set(Box::new(Ty::Str))
+                    } else if matches!(r_res, Ty::Seq(_)) {
+                        Ty::Set(Box::new(Ty::Int))
                     } else if matches!(r_res, Ty::Var(_)) && solver.pass < 4 {
                         // Give Init and call sites a chance to supply the record
                         // shape before committing an unknown operand to a map.
@@ -8399,10 +8415,45 @@ fn check_var_set_rhs_structs(
         saw_a: &mut bool,
         saw_b: &mut bool,
     ) {
+        fn appended_record<'a>(
+            expr: &'a Expr,
+            env: &'a TypeEnv,
+            defs: &HashMap<String, &OpDef>,
+        ) -> Option<(&'a ExprKind, &'a str)> {
+            let ExprKind::Apply { callee, args } = &expr.kind else { return None };
+            let ExprKind::Ident(n) = &callee.kind else { return None };
+            if n != "Append" || defs.contains_key(n) {
+                return None;
+            }
+            let [source, value] = args.as_slice() else { return None };
+            let ExprKind::RecordLit(fields) = &value.kind else { return None };
+            Some((&source.kind, &env.match_struct(fields)?.name))
+        }
+        if solver.join_fields
+            && let Some((_, rec)) = appended_record(rhs, env, defs)
+        {
+            *saw_a |= rec == sa;
+            *saw_b |= rec == sb;
+            return;
+        }
         match &rhs.kind {
             ExprKind::Infix(InfixOp::Cup | InfixOp::SetMinus | InfixOp::Cap, l, r) => {
                 check_rhs_ty(l, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b);
                 check_rhs_ty(r, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b);
+            }
+            // Preserve the element produced by Append before unifying it
+            // with the old sequence. This also covers a branch stored in a
+            // sequence of branches via EXCEPT ![branch] = Append(@, event).
+            ExprKind::Except { updates, .. } if solver.join_fields => {
+                for update in updates {
+                    if matches!(update.path.as_slice(), [ExceptStep::Index(_)])
+                        && let Some((ExprKind::PrevFuncVal, rec)) =
+                            appended_record(&update.value, env, defs)
+                    {
+                        *saw_a |= rec == sa;
+                        *saw_b |= rec == sb;
+                    }
+                }
             }
             ExprKind::Apply { callee, .. } => {
                 if let ExprKind::Ident(fn_n) = &callee.kind

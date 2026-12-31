@@ -589,6 +589,32 @@ fn emit_layout(
             return retry;
         }
     }
+    // Append can contribute multiple record layouts to the same sequence.
+    // Retry with shared model values for tags only when the normal layout
+    // failed. Never apply symmetry to a shared carrier.
+    if original.is_some()
+        && !typecheck_errors.is_empty()
+        && em.unsupported_errors.is_empty()
+        && cfg.symmetry.is_none()
+        && env.structs.len() > 1
+        && env.vars.values().any(|t| matches!(t, Ty::Seq(_)))
+    {
+        let records = crate::infer::infer_specialized(module, cfg);
+        let has_record_history = records.vars.values().any(|ty| {
+            let Ty::Seq(inner) = ty else { return false };
+            let event = match inner.as_ref() {
+                Ty::Seq(item) => item.as_ref(),
+                other => other,
+            };
+            matches!(event, Ty::Sum(n) if records.record_sum(n).is_some())
+        });
+        if has_record_history {
+            let retry = emit_layout(module, cfg, &records, opts, None);
+            if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+                return retry;
+            }
+        }
+    }
     typecheck_errors.extend(em.unsupported_errors);
 
     EmitOutput {
@@ -7549,6 +7575,25 @@ impl<'a> Emitter<'a> {
                             let local = fresh_local_name("_domain_record", scope);
                             format!("({{ let {local} = {s}; {{{keys}}} }})")
                         }
+                        Some(Ty::Sum(sn)) if let Some(sum) = self.env.record_sum(&sn) => {
+                            let arms = sum
+                                .variants
+                                .iter()
+                                .map(|(ctor, ty)| {
+                                    let Ty::Struct(record) = ty else { unreachable!() };
+                                    let name = self.env.format_ctor(&sn, ctor);
+                                    let keys = self.env.structs[record]
+                                        .fields
+                                        .iter()
+                                        .map(|(k, _)| format!("{k:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("{name} {{ .. }} => ({{{keys}}})")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("(match {s} {{ {arms} }})")
+                        }
                         _ => format!("{}.keys()", wrap_recv(&s, rhs)),
                     }
                 }
@@ -10020,6 +10065,21 @@ impl<'a> Emitter<'a> {
     ) -> String {
         if let Some(comparison) = self.model_comparison(op, lhs, rhs, scope) {
             return comparison;
+        }
+        // A nonempty tuple has key 1. No record with string keys can
+        // share that domain. Demand both values before deciding equality.
+        if !self.env.sums.is_empty()
+            && matches!(op, InfixOp::Eq | InfixOp::Neq)
+            && let (Some(Ty::Tuple(ts)), Some(Ty::Sum(n))) | (Some(Ty::Sum(n)), Some(Ty::Tuple(ts))) =
+                (self.guess_expr_ty(lhs, scope), self.guess_expr_ty(rhs, scope))
+            && !ts.is_empty()
+            && self.env.record_sum(&n).is_some()
+        {
+            let left = self.emit_expr(lhs, scope, None);
+            let right = self.emit_expr(rhs, scope, None);
+            let local = fresh_local_name("_compared", scope);
+            let result = matches!(op, InfixOp::Neq);
+            return format!("({{ let {local} = ({left}, {right}); {result} }})");
         }
         // Seq(S) = Seq(T) iff S = T. A differing element gives a
         // singleton sequence witness. Compare the domains themselves so
@@ -14911,6 +14971,9 @@ impl<'a> Emitter<'a> {
                 Some(Ty::Map(k, _)) => Some(Ty::Set(k)),
                 Some(Ty::Seq(_)) | Some(Ty::Tuple(_)) => Some(Ty::Set(Box::new(Ty::Int))),
                 Some(Ty::Struct(_)) => Some(Ty::Set(Box::new(Ty::Str))),
+                Some(Ty::Sum(n)) if self.env.record_sum(&n).is_some() => {
+                    Some(Ty::Set(Box::new(Ty::Str)))
+                }
                 _ => None,
             },
             ExprKind::Prefix(PrefixOp::Powerset, inner) => {
