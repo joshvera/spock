@@ -400,16 +400,18 @@ fn emit_layout(
             "string-set enums: synthesized {} compact unit enum(s)",
             env.enums.len()
         ));
+        let labels: BTreeMap<_, _> = env.enums.values().map(|e| (&e.name, &e.variants)).collect();
+        let json = serde_json::to_string(&labels)
+            .expect("enum labels contain only strings")
+            .replace('\u{0085}', "\\u0085")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        opts_applied.push(format!("string-set labels: {json}"));
     }
-    if !env.enums.is_empty() || !env.str_atom_members.is_empty() {
-        // Both enum constructors and synthetic atoms are derived from
-        // string literals. Do not guess the spelling from a generated name.
+    // Trace readers validate the string-set header against unit enums.
+    // Synthetic atoms use a distinct header even if their names coincide.
+    if !env.str_atom_members.is_empty() {
         let mut labels: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-        for e in env.enums.values() {
-            for (literal, ctor) in &e.variants {
-                labels.entry(&e.name).or_default().push((literal, ctor));
-            }
-        }
         for (literal, (name, constant)) in &env.str_atom_members {
             if let Some(atom) = env.consts.get(constant).and_then(|c| c.model_value.as_deref()) {
                 labels.entry(name).or_default().push((literal, atom));
@@ -419,11 +421,11 @@ fn emit_layout(
             pairs.sort_unstable();
         }
         let json = serde_json::to_string(&labels)
-            .expect("enum labels contain only strings")
+            .expect("atom labels contain only strings")
             .replace('\u{0085}', "\\u0085")
             .replace('\u{2028}', "\\u2028")
             .replace('\u{2029}', "\\u2029");
-        opts_applied.push(format!("string-set labels: {json}"));
+        opts_applied.push(format!("string-atom labels: {json}"));
     }
     // Sum injections are transparent in TLA+. A tagged record, on the
     // other hand, needs its original discriminant *and* field spellings

@@ -366,6 +366,15 @@ TypeOK == /\ inbox \subseteq Messages /\ ready \in [All -> BOOLEAN]
         {
             assert!(values::metadata(&format!("{log}{extra}")).is_err());
         }
+        assert!(
+            values::metadata("  - string-atom labels: {}\n  - string-atom labels: {}").is_err()
+        );
+        assert!(
+            values::metadata(
+                "  - string-set labels: {\"T\":[]}\n  - string-atom labels: {\"T\":[]}"
+            )
+            .is_err()
+        );
         assert!(values::metadata("  - sentinel name: ").is_err());
         assert!(values::metadata("").unwrap().0.is_empty());
     }

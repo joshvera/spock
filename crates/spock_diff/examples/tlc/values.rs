@@ -77,14 +77,19 @@ fn variant_labels(text: &str) -> Result<Variants, String> {
 pub fn metadata(log: &str) -> Result<(Strings, Option<&str>, Variants), String> {
     let mut variants = None;
     let mut strings = None;
+    let mut atoms = None;
     let mut sentinel = None;
     for line in log.lines() {
-        if let Some(text) = line.strip_prefix("  - string-set labels: ") {
-            if strings.is_some() {
-                return Err("duplicate string-set labels header".into());
+        let header = line
+            .strip_prefix("  - string-set labels: ")
+            .map(|t| (t, &mut strings))
+            .or_else(|| line.strip_prefix("  - string-atom labels: ").map(|t| (t, &mut atoms)));
+        if let Some((text, slot)) = header {
+            if slot.is_some() {
+                return Err("duplicate string labels header".into());
             }
             let mut reader = serde_json::Deserializer::from_str(text);
-            strings = Some(reader.deserialize_map(StringLabels).map_err(|e| e.to_string())?);
+            *slot = Some(reader.deserialize_map(StringLabels).map_err(|e| e.to_string())?);
             reader.end().map_err(|e| e.to_string())?;
         } else if let Some(text) = line.strip_prefix("  - variant labels: ") {
             if variants.replace(variant_labels(text)?).is_some() {
@@ -99,7 +104,12 @@ pub fn metadata(log: &str) -> Result<(Strings, Option<&str>, Variants), String> 
             }
         }
     }
-    let strings = strings.unwrap_or_default();
+    let mut strings = strings.unwrap_or_default();
+    for (ty, labels) in atoms.unwrap_or_default() {
+        if strings.insert(ty, labels).is_some() {
+            return Err("conflicting atom and enum labels".into());
+        }
+    }
     let variants = variants.unwrap_or_default();
     if variants.keys().any(|name| strings.contains_key(name)) {
         return Err("duplicate enum layout".into());
