@@ -16087,7 +16087,16 @@ impl<'a> Emitter<'a> {
         for def in defs.iter().filter(|d| d.params.is_empty() && live.contains(&d.name)) {
             let mut refs = HashSet::new();
             free_idents(&def.body, &mut refs);
-            if refs.iter().any(|name| lazy.contains_key(name)) || self.expr_may_choose(&def.body, 0)
+            // A state lookup can be undefined until a later guard checks
+            // its domain. Substitute the read at its demand sites instead
+            // of evaluating it on entry to the action.
+            let partial_read = matches!(&def.body.kind,
+                ExprKind::FuncApply { base, .. }
+                if matches!(&base.kind, ExprKind::Ident(n)
+                    if matches!(self.env.vars.get(n), Some(Ty::Map(..) | Ty::Seq(_)))));
+            if partial_read
+                || refs.iter().any(|name| lazy.contains_key(name))
+                || self.expr_may_choose(&def.body, 0)
             {
                 lazy.insert(def.name.clone(), subst_expr(&def.body, &lazy));
             } else {

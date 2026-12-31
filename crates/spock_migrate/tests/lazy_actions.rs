@@ -57,3 +57,33 @@ fn negated_step_tests_on_constant_views_preserve_action_errors() {
         ));
     }
 }
+
+#[test]
+fn action_let_demands_a_partial_map_read_only_in_the_selected_branch() {
+    let source = r"---- MODULE Read ----
+EXTENDS Naturals
+CONSTANT Guard
+VARIABLES m, key
+Init == /\ m = [i \in 1..1 |-> 2] /\ key = 0
+Next == LET val == m[key]
+            advanced == val + 1
+        IN /\ key' = IF Guard /\ key = 0 THEN 1 ELSE advanced
+           /\ UNCHANGED m
+Bound == key < 3
+====";
+    for optimize in [true, false] {
+        for guard in ["TRUE", "FALSE"] {
+            let cfg = format!("CONSTANT Guard = {guard}\nINIT Init\nNEXT Next\nINVARIANT Bound\n");
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("read.spock", &out.code, None).unwrap();
+            match (guard, check(&p, &Options { workers: 1, ..Options::exact() }).outcome) {
+                ("TRUE", Outcome::InvariantViolated { trace, .. }) => assert_eq!(trace.len(), 3),
+                ("FALSE", Outcome::Error { .. }) => {}
+                (_, other) => panic!("{other:?}\n{}", out.code),
+            }
+        }
+    }
+}
