@@ -6831,6 +6831,20 @@ impl<'a> Emitter<'a> {
             return format!("(match {raw} {{ Some({fq} {{ val }}) => val, _ => ({def_s}) }})");
         }
 
+        // A named tuple can also be passed as a TLA+ function. Its domain
+        // is 1..Len(tuple) even when a caller only reads some of those keys.
+        if let Some(Ty::Map(key, _)) = expected
+            && key.is_int_like()
+            && matches!(expr.kind, ExprKind::Ident(_))
+            && let Some(Ty::Tuple(ts)) = self.guess_expr_ty(expr, scope)
+            && !ts.is_empty()
+        {
+            let name = fresh_local_name("_tuple", scope);
+            let entries =
+                (0..ts.len()).map(|i| format!("{} -> {name}.{i}", i + 1)).collect::<Vec<_>>();
+            return format!("{{ let {name} = {raw}; {{{}}} }}", entries.join(", "));
+        }
+
         // Coerce a homogeneous tuple `(T, T, ...)` into `Seq<T>` when `Seq<_>` is expected
         // (e.g. `sumList(tup)` where `tup \in (0..a) \X (0..b) \X (0..c)` in glowingRaccoon/product!).
         if let Some(Ty::Seq(_)) = expected

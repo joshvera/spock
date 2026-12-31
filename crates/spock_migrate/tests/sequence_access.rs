@@ -196,3 +196,20 @@ Partial == <<7, 1 \div x>> = [i \in {1,3} |-> 7]
     run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
     run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
 }
+
+#[test]
+fn named_tuples_supply_one_based_map_arguments() {
+    let source = r"---- MODULE Counters ----
+EXTENDS Naturals
+VARIABLE x
+Parts == 1..3
+Mem == <<7, 4, 1>>
+Init == x = 0
+Next == UNCHANGED x
+Used(amount) == [i \in Parts |-> IF x = 0 THEN amount[i] ELSE 0]
+Good == Used(Mem) = [i \in Parts |-> 10 - 3 * i] /\ Mem[2] = 4
+Bad == Used(Mem)[1] = 4
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
+}
