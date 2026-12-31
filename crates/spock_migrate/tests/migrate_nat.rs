@@ -308,3 +308,77 @@ fn configured_nat_is_enforced_in_membership_subsets_records_and_recursive_functi
     let int_cfg = format!("{CFG}CONSTANT Int = {{0, 1}}\n");
     refuses("Init == x = 5\nNext == UNCHANGED x\nInv == x \\in Int", &int_cfg);
 }
+
+#[test]
+fn typeok_elision_honors_configured_nat_and_int() {
+    let typeok_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+
+    // TypeOK with configured Nat = {0, 2} or Int = {0, 1} must NOT be elided as enforced
+    // statically when State's type admits values outside the configured set.
+    for (label, setting, body) in [
+        (
+            "nat_hole_var",
+            "CONSTANT Nat = {0, 2}\n",
+            "Init == x \\in {0, 1, 2}\nNext == UNCHANGED x\nTypeOK == x \\in Nat",
+        ),
+        (
+            "nat_hole_record",
+            "CONSTANT Nat = {0, 2}\n",
+            "Init == x = [a |-> 1]\nNext == UNCHANGED x\nTypeOK == x \\in [a : Nat]",
+        ),
+        (
+            "nat_named_hole",
+            "CONSTANT Nat <- Small\n",
+            "Small == {0, 2}\nInit == x \\in {0, 1, 2}\nNext == UNCHANGED x\nTypeOK == x \\in Nat",
+        ),
+        (
+            "int_cfg_var",
+            "CONSTANT Int = {0, 1}\n",
+            "Init == x = 5\nNext == UNCHANGED x\nTypeOK == x \\in Int",
+        ),
+        (
+            "nat_empty",
+            "CONSTANT Nat = {}\n",
+            "Init == x = 0\nNext == UNCHANGED x\nTypeOK == x \\in Nat",
+        ),
+    ] {
+        let cfg = format!("{typeok_cfg}{setting}");
+        for optimize in [true, false] {
+            let rep = check_report(body, &cfg, optimize);
+            assert!(
+                matches!(rep.outcome, Outcome::InvariantViolated { .. }),
+                "{label} (optimize={optimize}): expected InvariantViolated, got {:?}",
+                rep.outcome
+            );
+        }
+    }
+
+    // When all reachable values satisfy the configured set, TypeOK passes with exact distinct count.
+    for (label, setting, body, expected_distinct) in [
+        (
+            "nat_hole_ok",
+            "CONSTANT Nat = {0, 2}\n",
+            "Init == x \\in {0, 2}\nNext == UNCHANGED x\nTypeOK == x \\in Nat",
+            2u64,
+        ),
+        (
+            "nat_contiguous_implied_ok",
+            "CONSTANT Nat = {0, 1, 2}\n",
+            "Init == x \\in {0, 1, 2}\nNext == UNCHANGED x\nTypeOK == x \\in Nat",
+            3u64,
+        ),
+        (
+            "int_cfg_ok",
+            "CONSTANT Int = {0, 1}\n",
+            "Init == x = 0\nNext == UNCHANGED x\nTypeOK == x \\in Int",
+            1u64,
+        ),
+    ] {
+        let cfg = format!("{typeok_cfg}{setting}");
+        for optimize in [true, false] {
+            let rep = check_report(body, &cfg, optimize);
+            assert_eq!(rep.outcome, Outcome::Ok, "{label} (optimize={optimize})");
+            assert_eq!(rep.distinct, expected_distinct, "{label} (optimize={optimize})");
+        }
+    }
+}
