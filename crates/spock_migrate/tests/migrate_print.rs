@@ -229,8 +229,10 @@ Safe == Print(IsFiniteSet({1}), IsFiniteSet({1}) = FALSE)
 fn qualified_tlc_module_ref_dispatches_to_tlc_only_for_instance_tlc() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
-    // Reviewer Blocking Finding 1: T!Assert inside T!Print must call TLC!Assert, NOT user Assert.
-    let tla_assert = r#"---- MODULE ModRefAssert ----
+    // Reviewer Blocking Finding 1: T!Assert inside T!Print must call TLC!Assert, NOT user Assert,
+    // for both top-level `T == INSTANCE TLC` and `LET T == INSTANCE TLC`.
+    for tla_assert in [
+        r#"---- MODULE ModRefAssert ----
 EXTENDS Integers
 T == INSTANCE TLC
 VARIABLE x
@@ -238,20 +240,33 @@ Assert(c, m) == (c = FALSE) /\ (m = "e")
 Init == x = 0
 Next == UNCHANGED x
 Inv == T!Print(T!Assert(FALSE, "e"), TRUE)
-===="#;
-    for optimize in [true, false] {
-        let res =
-            migrate_str(tla_assert, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
-                .unwrap();
-        assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
-        let prog = spock_types::load("modref_assert.spock", &res.code, None).unwrap();
-        let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
-        assert!(
-            matches!(rep.outcome, Outcome::Error { .. }),
-            "T!Assert(FALSE, \"e\") must fail at runtime (optimize={optimize}): {:?}\n{}",
-            rep.outcome,
-            res.code
-        );
+===="#,
+        r#"---- MODULE ModRefLetAssert ----
+EXTENDS Integers
+VARIABLE x
+Assert(c, m) == (c = FALSE) /\ (m = "e")
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == INSTANCE TLC IN T!Print(T!Assert(FALSE, "e"), TRUE)
+===="#,
+    ] {
+        for optimize in [true, false] {
+            let res = migrate_str(
+                tla_assert,
+                Some(cfg),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(res.typecheck_errors.is_empty(), "{:?}\n{}", res.typecheck_errors, res.code);
+            let prog = spock_types::load("modref_assert.spock", &res.code, None).unwrap();
+            let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
+            assert!(
+                matches!(rep.outcome, Outcome::Error { .. }),
+                "T!Assert(FALSE, \"e\") must fail at runtime (optimize={optimize}): {:?}\n{}",
+                rep.outcome,
+                res.code
+            );
+        }
     }
 
     // T!ToString and T!Print ignore user definitions of ToString and Print.
@@ -295,6 +310,14 @@ VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
 Inv == LET T == 1 IN T!PrintT(1)
+===="#,
+        r#"---- MODULE ShadowedByStdlibInstance ----
+EXTENDS Integers
+T == INSTANCE TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET T == INSTANCE Naturals IN T!Assert(TRUE, "ok")
 ===="#,
         r#"---- MODULE TlcGetQualified ----
 EXTENDS Integers
