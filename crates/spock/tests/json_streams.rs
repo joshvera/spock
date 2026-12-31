@@ -153,6 +153,7 @@ fn check_json_gpu_note_is_not_part_of_the_report() {
         "counter.spock",
         "--model",
         "small",
+        "--gpu",
         "--json",
         "--no-cache",
         "--no-config",
@@ -169,7 +170,7 @@ fn check_json_gpu_note_is_not_part_of_the_report() {
     assert_eq!(stdout[0]["outcome"]["kind"], "ok");
     assert_eq!(stdout[0]["model"], "small");
     assert!(stdout[0].get("kind").is_none(), "a report has no top-level kind: {stdout:?}");
-    assert!(!stderr.is_empty(), "default GPU writes a note: {}", separate.stderr);
+    assert!(!stderr.is_empty(), "explicit --gpu writes a note: {}", separate.stderr);
     assert!(stderr.iter().all(|line| line["kind"] == "note" && line["version"] == 1));
     let message = stderr[0]["message"].as_str().unwrap_or("");
     assert!(message.contains("GPU"), "{stderr:?}");

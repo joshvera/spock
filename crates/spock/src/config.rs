@@ -22,9 +22,9 @@ pub(crate) const STARTER: &str = "\
 # Stop with an error (not a proof) after finding this many distinct states.
 # max_distinct = 1_000_000
 
-# Use GPU acceleration when the model and machine are eligible; Spock falls back
-# to the CPU automatically. Set false (or pass --no-gpu) to stay on the CPU.
-gpu = true
+# Try GPU checking when eligible; otherwise fall back to the CPU.
+# Override with --gpu or --no-gpu.
+gpu = false
 ";
 
 #[derive(clap::Args)]
@@ -51,9 +51,12 @@ pub(crate) struct CheckDefaults {
 }
 
 impl Default for CheckDefaults {
-    /// Prefer GPU acceleration; ineligible models and machines fall back to the CPU.
+    /// Deliberate fork difference from upstream: keep GPU opt-in by default until GPU
+    /// liveness (`metal_live`) no longer hangs on large liveness models (such as
+    /// `coffee_can three_thousand_beans` and `bcast_folklore four`). Pass `--gpu` or set
+    /// `gpu = true` in `spock.toml` to enable GPU checking.
     fn default() -> Self {
-        Self { max_distinct: None, gpu: true }
+        Self { max_distinct: None, gpu: false }
     }
 }
 
@@ -155,12 +158,12 @@ mod tests {
     }
 
     #[test]
-    fn gpu_is_enabled_by_default_and_only_an_explicit_false_turns_it_off() {
-        assert!(CheckDefaults::default().gpu);
-        assert!(parse("").unwrap().gpu);
-        assert!(parse("[check]\nmax_distinct = 1").unwrap().gpu);
-        assert!(parse(STARTER).unwrap().gpu);
-        assert!(!parse("[check]\ngpu = false").unwrap().gpu);
+    fn gpu_is_disabled_by_default_and_only_an_explicit_true_turns_it_on() {
+        assert!(!CheckDefaults::default().gpu);
+        assert!(!parse("").unwrap().gpu);
+        assert!(!parse("[check]\nmax_distinct = 1").unwrap().gpu);
+        assert!(!parse(STARTER).unwrap().gpu);
+        assert!(parse("[check]\ngpu = true").unwrap().gpu);
     }
 
     #[test]

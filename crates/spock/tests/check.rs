@@ -332,8 +332,8 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     let args = ["check", "specs/two_phase.spock", "--cache-dir", location];
     let first = spock(&args);
     let second = spock(&args);
-    // Default GPU checks two_phase on Metal when it can. That success is the same
-    // answer as the CPU, so it is stored and the second run must not re-check.
+    // Default checking runs on CPU; a second default run and an explicit `--no-gpu`
+    // run both hit the CPU report cache.
     assert_eq!((second.code, &second.stdout), (first.code, &first.stdout));
     assert!(!first.stderr.contains("answered from the cache"), "{}", first.stderr);
     assert!(
@@ -345,7 +345,7 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     assert_eq!((cpu.code, &cpu.stdout), (first.code, &first.stdout));
     assert!(
         cpu.stderr.starts_with("spock: answered from the cache (checked "),
-        "GPU and CPU share the report key: {}",
+        "default CPU and --no-gpu share the CPU report key: {}",
         cpu.stderr
     );
     // The cached run prints the first run's time; a fresh run takes its own.
