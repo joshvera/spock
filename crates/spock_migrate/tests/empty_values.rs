@@ -4,7 +4,7 @@ use spock_migrate::{MigrateOptions, migrate_str};
 fn check_invariant(predicate: &str, expect: fn(&Outcome) -> bool) {
     let spec = format!(
         r"---- MODULE EmptyValues ----
-EXTENDS Integers
+EXTENDS Integers, FiniteSets
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
@@ -42,4 +42,39 @@ fn empty_domains_keep_their_extensional_values() {
 #[test]
 fn partial_domain_expressions_are_still_demanded() {
     check_invariant(r"[i \in {1 \div x} |-> 0] = <<>>", |o| matches!(o, Outcome::Error { .. }));
+}
+
+#[test]
+fn empty_comprehensions_and_spaces_respect_domain_demand() {
+    check_invariant(
+        r"LET D == {x}
+          IN /\ UNION {} = {}
+             /\ D \cup {1 \div x : i \in {}} = D
+             /\ Cardinality([{} -> D]) = 1
+             /\ [D -> {}] = {}
+             /\ {} # [{} -> {}]",
+        |o| matches!(o, Outcome::Ok),
+    );
+    check_invariant(r"Cardinality([{} -> {1 \div x}]) = 1", |o| matches!(o, Outcome::Error { .. }));
+    check_invariant(r"[{1 \div x} -> {}] = {}", |o| matches!(o, Outcome::Error { .. }));
+    check_invariant(r"{x} \cup {1 \div x : i \in {1}} = {x}", |o| {
+        matches!(o, Outcome::Error { .. })
+    });
+}
+
+#[test]
+fn empty_choices_and_hoisted_assignments_keep_the_state_type() {
+    for (init, next, count) in
+        [(r"x \in {}", "x' = x", 0), (r"x = {TRUE}", r"x' = {} /\ x' # {TRUE}", 2)]
+    {
+        let spec =
+            format!("---- MODULE EmptyInit ----\nVARIABLE x\nInit == {init}\nNext == {next}\n====");
+        let out =
+            migrate_str(&spec, Some("INIT Init NEXT Next"), &MigrateOptions::default()).unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let p = spock_types::load("empty.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        assert!(matches!(r.outcome, Outcome::Ok), "{:?}\n{}", r.outcome, out.code);
+        assert_eq!(r.distinct, count, "{}", out.code);
+    }
 }

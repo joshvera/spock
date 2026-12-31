@@ -4367,6 +4367,12 @@ impl<'a> Emitter<'a> {
                     .as_ref()
                     .filter(|t| !matches!(t, Ty::Unknown(_)))
                     .map(|t| format!(": {}", t.render()))
+                    // When the field falls back to Int, an empty choice still
+                    // needs that type to express an init with no successors.
+                    .or_else(|| {
+                        matches!(&dom.kind, ExprKind::SetLit(xs) if xs.is_empty())
+                            .then(|| ": Int".to_owned())
+                    })
                     .unwrap_or_default();
                 let_stmts.push(format!("let {sname}{ty_ann} = one_of({d_str});"));
             }
@@ -4656,6 +4662,15 @@ impl<'a> Emitter<'a> {
                 None
             }
             _ => None,
+        }
+    }
+
+    // Moving an update out of the state literal removes the field's
+    // expected type. Empty literals need that context on the local.
+    fn empty_local_annotation(value: &str, ty: Option<&Ty>) -> String {
+        match (value, ty) {
+            ("{}" | "[]", Some(t)) => format!(": {}", t.render()),
+            _ => String::new(),
         }
     }
 
@@ -6089,7 +6104,8 @@ impl<'a> Emitter<'a> {
                     }
                     let next_local =
                         fresh_local_name(&format!("{}_next", self.var_names[&v]), &if_scope);
-                    stmts.push(format!("let {next_local} = {val};"));
+                    let annotation = Self::empty_local_annotation(&val, expected);
+                    stmts.push(format!("let {next_local}{annotation} = {val};"));
                     if_scope.primed_locals.insert(v.clone(), next_local.clone());
                     // Still carry `v' = v_next` into both branches so `Self { ..self, v: v_next }` is emitted!
                     if_scope.locals.insert(next_local.clone(), next_local.clone());
@@ -6584,7 +6600,8 @@ impl<'a> Emitter<'a> {
                     stmts.push(format!("require {prev_val} == {val};"));
                 } else if needed_as_let.contains(&v) {
                     let next_local = format!("{field_name}_next");
-                    stmts.push(format!("let {next_local} = {val};"));
+                    let annotation = Self::empty_local_annotation(&val, expected);
+                    stmts.push(format!("let {next_local}{annotation} = {val};"));
                     local_scope.primed_locals.insert(v.clone(), next_local.clone());
                     field_updates.push((field_name, next_local));
                 } else {
@@ -7741,6 +7758,11 @@ impl<'a> Emitter<'a> {
                 self.emit_set_filter(bound, filter, scope, expected)
             }
             ExprKind::SetMap { expr: body, bounds } => {
+                // The result takes its element type from its use. No bound
+                // value exists to type (or evaluate) the mapped expression.
+                if self.empty_binder(bounds) {
+                    return "{}".into();
+                }
                 // Optimization: `{ s[i] : i \in DOMAIN s }` -> `s.elements()` when `s: Seq<_>`!
                 if self.opts.optimize
                     && bounds.len() == 1
@@ -9602,6 +9624,9 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::SetFilter { bound, .. } if self.known_empty_set(&bound.domain)? => Some(true),
             ExprKind::SetMap { bounds, .. } if self.empty_binder(bounds) => Some(true),
+            ExprKind::Prefix(PrefixOp::Union, domain) if self.known_empty_set(domain)? => {
+                Some(true)
+            }
             _ => None,
         }
     }
@@ -9782,6 +9807,18 @@ impl<'a> Emitter<'a> {
                         );
                     }
                     return ((left == right) == matches!(op, InfixOp::Eq)).to_string();
+                }
+                // [S -> {}] has a member precisely when S is empty.
+                // Compare S itself so a partial domain is still demanded.
+                for (space, empty) in [(lhs, rhs), (rhs, lhs)] {
+                    if let ExprKind::FuncSet { domain, codomain } = &space.kind
+                        && self.known_empty_set(codomain) == Some(true)
+                        && matches!(&empty.kind, ExprKind::SetLit(xs) if xs.is_empty())
+                    {
+                        let opposite =
+                            if matches!(op, InfixOp::Eq) { InfixOp::Neq } else { InfixOp::Eq };
+                        return self.emit_infix(&opposite, domain, empty, scope, expected);
+                    }
                 }
                 if self.same_empty_value(lhs, rhs) {
                     return matches!(op, InfixOp::Eq).to_string();
@@ -11987,6 +12024,17 @@ impl<'a> Emitter<'a> {
                 "Cardinality" if builtin && args.len() == 1 => {
                     if self.known_empty_set(&args[0]) == Some(true) {
                         return "0".into();
+                    }
+                    // There is one function on the empty domain. Its
+                    // codomain is still evaluated even if no key needs it.
+                    if let ExprKind::FuncSet { domain, codomain } = &args[0].kind
+                        && self.known_empty_set(domain) == Some(true)
+                    {
+                        if self.known_empty_set(codomain).is_some() {
+                            return "1".into();
+                        }
+                        let values = self.emit_set_value(codomain, scope);
+                        return format!("((({values}) | {{}}, 1).1)");
                     }
                     let ty = self.guess_expr_ty(&args[0], scope);
                     if matches!(ty, Some(Ty::Map(_, _) | Ty::Seq(_) | Ty::Tuple(_) | Ty::Str))
