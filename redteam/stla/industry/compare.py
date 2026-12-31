@@ -5,13 +5,18 @@ import math
 import re
 
 if __package__:
-    from .witness_constants import configuration_text, literal_overrides
+    from .witness_constants import _module_body, configuration_text, finite_binding, literal_overrides
     from .witness_values import Schema, enum_labels, same_value
 else:
-    from witness_constants import configuration_text, literal_overrides
+    from witness_constants import _module_body, configuration_text, finite_binding, literal_overrides
     from witness_values import Schema, enum_labels, same_value
 
 EXIT = {"ok": 0, "deadlock": 11, "invariant": 12, "property": 13, "step_property": 13}
+REPLAYED = {
+    "replayed-witness": 12, "replayed-deadlock": 11,
+    "replayed-early-witness": 11, "replayed-early-invariant": 12,
+}
+CONFIRMED = ("clean-match", "witness-match", "early-witness", "controlled-invariant", *REPLAYED)
 SUCCESS = "Model checking completed. No error has been found."
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 # Ignore TLC's periodic progress lines. Only the final summary measures the graph.
@@ -57,6 +62,53 @@ def _invalid_number(value):
     raise ValueError(f"non-finite report number {value}")
 
 
+def _json_documents(text: str):
+    """Every JSON value in `text`, in order. Whitespace between values is ignored."""
+    decoder = json.JSONDecoder(object_pairs_hook=_unique, parse_constant=_invalid_number)
+    index, values, length = 0, [], len(text)
+    while index < length:
+        while index < length and text[index] in " \t\r\n":
+            index += 1
+        if index == length:
+            break
+        value, index = decoder.raw_decode(text, index)
+        values.append(value)
+    return values
+
+
+def _stderr_note(value) -> bool:
+    """A `--json` stderr note, not an actual report.
+
+    `spock check --json` writes notes with exactly these fields. A report has
+    `outcome` and must not be skipped, even if a later field is named `kind`.
+    """
+    if not isinstance(value, dict) or set(value) != {"version", "kind", "spec", "model", "message"}:
+        return False
+    model = value["model"]
+    return (
+        type(value["version"]) is int
+        and value["version"] == 1
+        and value["kind"] == "note"
+        and isinstance(value["spec"], str)
+        and isinstance(value["message"], str)
+        and (model is None or isinstance(model, str))
+    )
+
+
+def load_check(check: str):
+    """The one actual report in a `spock check --json` log.
+
+    Stdout is the report. Stderr notes are separate JSON lines. Runners that
+    merge the streams, including this harness, therefore pass JSON lines, not
+    one JSON document. Notes anywhere in that stream are ignored. Zero reports,
+    two reports, a diagnostic, or any other extra value is rejected.
+    """
+    reports = [doc for doc in _json_documents(check) if not _stderr_note(doc)]
+    if len(reports) != 1:
+        raise ValueError("expected one check report")
+    return reports[0]
+
+
 # Keep this recognizer deliberately narrow. JSON alone cannot distinguish
 # sets, tuples, maps or enum labels, so use the generated State field types.
 # A concrete path proves witness agreement, never exhaustive search parity.
@@ -64,6 +116,11 @@ FAILURE = re.compile(
     r"^Error: (?:Invariant ([A-Za-z_]\w*) is violated\.|Deadlock reached\.)\n"
     r"Error: The behavior up to this point is:\n",
     re.MULTILINE,
+)
+INITIAL_FAILURE = re.compile(
+    r"^Error: Invariant ([A-Za-z_]\w*) is violated by the initial state:\n"
+    r"(.+)\n\nFinished in \d+s at \(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)\n?\Z",
+    re.MULTILINE | re.DOTALL,
 )
 STEP_FAILURE = re.compile(
     r"^Error: Action property ([A-Za-z_]\w*) is violated\.\n"
@@ -111,12 +168,12 @@ def _field_name(name):
     return FIELD_KEYWORDS.get(key, key)
 
 
-def _configured(target, config: str, code: str, source: str, labels, kind, extension) -> bool:
+def _configured(target, config: str, code: str, source: str, labels, kind, extension, finite=None) -> bool:
     """Exclude projections, overrides, symmetry and ambiguous target names."""
     cfg = configuration_text(config)
     if not cfg.strip() or re.search(r"\b(?:SYMMETRY|VIEW|ALIAS)\b", cfg):
         return False
-    if "<-" in cfg and not literal_overrides(cfg, source, code, labels, extension):
+    if "<-" in cfg and finite is None and not literal_overrides(cfg, source, code, labels, extension):
         return False
     if re.search(r"\bsymmetry\b", code):
         return False
@@ -157,10 +214,10 @@ def _configured(target, config: str, code: str, source: str, labels, kind, exten
     return entries.count("State::" + name) == 1
 
 
-def _compare_states(body, headers, report, code, labels, config, source, migration) -> str | None:
+def _compare_states(states, report, code, labels, config, source, migration, extension, finite) -> str | None:
     trace = report["trace"]
     try:
-        schema = Schema(code, labels, config, source, migration, _snake)
+        schema = Schema(code, labels, config, source, migration, _snake, extension, finite)
         fields = schema.fields("State")
     except (ValueError, RecursionError):
         return "state-schema"
@@ -168,9 +225,7 @@ def _compare_states(body, headers, report, code, labels, config, source, migrati
         return "closure"
     record_names = {}
     raw_names = None
-    for i, (ref, frame) in enumerate(zip(headers, trace)):
-        if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
-            return "numbering"
+    for i, (assignment, frame) in enumerate(zip(states, trace, strict=True)):
         if (
             not isinstance(frame, dict)
             or set(frame) != {"state", "action", "args"}
@@ -181,9 +236,8 @@ def _compare_states(body, headers, report, code, labels, config, source, migrati
             or frame["state"].keys() != fields.keys()
         ):
             return "state-schema"
-        end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
         # TLC indents wrapped record fields. Keep them with the assignment.
-        lines = re.split(r"\n(?![ \t])", body[ref.end():end].strip("\n"))
+        lines = re.split(r"\n(?![ \t])", assignment.strip("\n"))
         seen = {}
         for line in lines:
             entry = re.fullmatch(r"(?:/\\ )?([A-Za-z_]\w*) = (.+)", line, re.DOTALL)
@@ -218,6 +272,30 @@ def _same_loop(report, closing):
     }
 
 
+def _separate_print_output(body, prefix, source, code):
+    # TLC may re-evaluate Init while reconstructing the trace. Recognize
+    # only an exact repetition of its literal Print output after the last
+    # state. Never skip arbitrary text or lines within an assignment.
+    states, sep, suffix = body.partition('\n\n"')
+    if not sep:
+        return body
+    output = '"' + suffix
+    line = re.match(r'("[^"\\\x00-\x1f]*")  (TRUE|FALSE)\n', output)
+    if (not line or output != line[0] * (len(output) // len(line[0]))
+            or prefix.count("Computing initial states...\n" + output + "Finished computing initial states: ") != 1):
+        return body
+    module = _module_body(source) or ""
+    literal, value = re.escape(line[1]), line[2]
+    if (not re.search(r"^EXTENDS[ \t]+TLC[ \t]*$", module, re.MULTILINE)
+            or len(re.findall(r"\bPrint\b", module)) != 1
+            or not re.search(rf"\bPrint\(\s*{literal}\s*,\s*{value}\s*\)", module)):
+        return body
+    lowered = rf"^ +let _print_args = \({literal}, {value.lower()}\);\n +_print_args\.1$"
+    if len(re.findall(lowered, code, re.MULTILINE)) != 1:
+        return body
+    return states + "\n\n"
+
+
 def _witness(result, report, reference, migration, code, config, source, extension) -> str | None:
     """Return a reason for manual review, or None for an identical trace or lasso."""
     trace = report["trace"]
@@ -227,7 +305,10 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     header = pattern.search(reference)
     if header is None and kind in ("property", "step_property"):
         return "temporal"
-    if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != 2:
+    initial = INITIAL_FAILURE.search(reference) if kind == "invariant" else None
+    if initial is not None:
+        header = initial
+    if header is None or len(re.findall(r"^Error:", reference, re.MULTILINE)) != (1 if initial else 2):
         return "failure-header"
     target = header[1]
     result["ref_target"] = target
@@ -250,7 +331,8 @@ def _witness(result, report, reference, migration, code, config, source, extensi
         labels = enum_labels(migration, code, _unique)
     except (ValueError, RecursionError):
         return "diagnostics"
-    if not _configured(target, config, code, source, labels, kind, extension):
+    finite = finite_binding(configuration_text(config), source, code, extension) if extension else None
+    if not _configured(target, config, code, source, labels, kind, extension, finite):
         return "configuration"
     if (
         report.get("passed") is not False
@@ -258,9 +340,22 @@ def _witness(result, report, reference, migration, code, config, source, extensi
         or report.get("expected") != "ok"
         or (kind != "property" and ("back_to" in report or "back_step" in report))
         or (kind == "step_property" and len(trace) < 2)
-        or "ref_depth" not in result
-        or result["ref_queue"] > result["ref_distinct"]
     ):
+        return "incomplete"
+    if initial:
+        # TLC stops before printing a graph summary. This path certifies one
+        # initial state and supplies no graph metrics or timing baseline.
+        if (
+            reference.splitlines().count("Computing initial states...") != 1
+            or reference.index("Computing initial states...") > initial.start()
+            or COUNTS.search(reference) or DEPTH.search(reference)
+            or len(trace) != 1
+            or any(result[field] != 1 for field in ("depth", "generated", "distinct"))
+        ):
+            return "incomplete"
+        result["ref_trace_length"] = 1
+        return _compare_states([initial[2]], report, code, labels, config, source, migration, extension, finite)
+    if "ref_depth" not in result or result["ref_queue"] > result["ref_distinct"]:
         return "incomplete"
     # A lasso can be longer than the search depth. Require the same
     # completed finite graph summary and verify the closing edge separately.
@@ -287,6 +382,8 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     ):
         return "incomplete"
     body = reference[header.end():summary.start()]
+    if kind in ("deadlock", "invariant"):
+        body = _separate_print_output(body, reference[:header.start()], source, code)
     if kind == "property":
         closing = CLOSURE.search(body)
         if not _same_loop(report, closing):
@@ -296,7 +393,75 @@ def _witness(result, report, reference, migration, code, config, source, extensi
     result["ref_trace_length"] = len(headers)
     if len(headers) != len(trace) or headers[0].start() != 0:
         return "length"
-    return _compare_states(body, headers, report, code, labels, config, source, migration)
+    states = []
+    for i, ref in enumerate(headers):
+        if ref[1] != str(i + 1) or (ref[2] == "Initial predicate") != (i == 0):
+            return "numbering"
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
+        states.append(body[ref.end():end])
+    return _compare_states(states, report, code, labels, config, source, migration, extension, finite)
+
+
+def _deferred_properties(report, reference, code, config):
+    """Identify the exact set that neither safety counterexample settles."""
+    if report["outcome"]["kind"] not in ("invariant", "deadlock", "step_property"):
+        return False
+    # A temporal *branch* is not necessarily one property. Require the setup
+    # notice before safety exploration, and no temporal checking or verdict.
+    notices = re.findall(
+        r"^Implied-temporal checking--satisfiability problem has [1-9]\d* branches\.$",
+        reference, re.MULTILINE,
+    )
+    if len(notices) != 1 or reference.find(notices[0]) >= reference.find("\nError:"):
+        return False
+    rest = reference.replace(notices[0], "")
+    if re.search(r"\b(?:temporal|liveness)\b", rest, re.IGNORECASE):
+        return False
+
+    # Compare all configured properties, including actions checked during BFS.
+    # Reject name collisions or a partially migrated list. Only the Temporal
+    # functions may appear in unchecked, never the failing action or invariant.
+    cfg = configuration_text(config)
+    sections = re.split(
+        r"\b(PROPERT(?:Y|IES)|INIT|NEXT|SPECIFICATION|CONSTANTS?|INVARIANTS?|"
+        r"CHECK_DEADLOCK|(?:ACTION_)?CONSTRAINTS?)\b", cfg
+    )
+    names = []
+    for heading, body in zip(sections[1::2], sections[2::2]):
+        if heading in ("PROPERTY", "PROPERTIES"):
+            entries = body.split()
+            if not entries or any(not re.fullmatch(r"[A-Za-z_]\w*", n) for n in entries):
+                return False
+            names.extend("State::" + _snake(n) for n in entries)
+    if not names or len(set(names)) != len(names):
+        return False
+    # No other configured identifier may collapse onto a property name.
+    identifiers = ["State::" + _snake(n) for n in re.findall(r"\b[A-Za-z_]\w*\b", cfg)]
+    if any(identifiers.count(n) != 1 for n in names):
+        return False
+    model = re.search(r"^model probe \{(.*)\}\s*\Z", code, re.MULTILINE | re.DOTALL)
+    if not model:
+        return False
+    declared = []
+    for section in ("properties", "step_properties"):
+        matches = re.findall(rf"\b{section}\s*=\s*\[([^\]]*)\];", model[1])
+        if not matches and section == "step_properties":
+            continue
+        if len(matches) != 1:
+            return False
+        entries = [item.strip() for item in matches[0].strip().removesuffix(",").split(",")]
+        if section == "properties":
+            if report["unchecked"] != entries:
+                return False
+            for item in entries:
+                if not re.fullmatch(r"State::[A-Za-z_]\w*", item):
+                    return False
+                name = item.removeprefix("State::")
+                signature = rf"^    fn {name}\(\) -> Temporal \{{"
+                if len(re.findall(signature, code, re.MULTILINE)) != 1:
+                    return False
+        declared.extend(entries)
+    return sorted(declared) == sorted(names)
 
 
 def classify(
@@ -313,8 +478,11 @@ def classify(
 ) -> dict:
     """Return a verdict and graph counts for one model named probe.
 
-    Call after successful import. Pass the importer log and generated source to
-    quarantine diagnostics and placeholders. Both streams must be from the same
+    `check` may be one JSON report or JSON lines: the report plus stderr notes
+    from `spock check --json` (a GPU fallback or a cache hit). A note is not a
+    second report. Call after successful import. Pass the importer log and
+    generated source to quarantine diagnostics and placeholders. Both streams
+    must be from the same
     configuration. Supply the original TLC config for finite trace checks.
     Provide the original module for literal constant overrides and
     constant_extension(case, root) for any pinned direct dependency.
@@ -332,7 +500,7 @@ def classify(
         return verdict("check-incomplete")
 
     try:
-        report = json.loads(check, object_pairs_hook=_unique, parse_constant=_invalid_number)
+        report = load_check(check)
     except (ValueError, RecursionError):
         return verdict("invalid-report")
     if (
@@ -358,6 +526,17 @@ def classify(
         result[field] = value
 
     if report.get("unchecked") != []:
+        if (
+            kind in EXIT and EXIT[kind] == spock_exit == stla_exit
+            and isinstance(report.get("unchecked"), list) and report["unchecked"]
+            and isinstance(report.get("trace"), list) and report["trace"]
+            and _deferred_properties(report, reference, code, config)
+        ):
+            result["unchecked"] = report["unchecked"]
+            reason = _witness(result, report, reference, migration, code, config, source, extension)
+            if reason is None:
+                return verdict("early-witness")
+            result["witness_review"] = reason
         return verdict("unchecked")
     if kind == "error":
         return verdict("evaluation-error-review")

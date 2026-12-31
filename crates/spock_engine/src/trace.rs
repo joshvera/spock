@@ -3624,6 +3624,7 @@ model m { init = State::init; next = State::tick; deadlock = false; }
 
     #[test]
     fn an_open_with_no_memory_for_the_store_is_an_error() {
+        let _kept = KEPT_STACK.lock().unwrap_or_else(PoisonError::into_inner);
         let (program, tick) = counter();
         let options = Options::default();
         NO_MEMORY.set(Some("slots"));

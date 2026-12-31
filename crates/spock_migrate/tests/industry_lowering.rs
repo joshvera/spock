@@ -182,3 +182,95 @@ Next == /\ ({guard})
         }
     }
 }
+
+#[test]
+fn inlined_helpers_use_each_callers_element_type_without_a_phantom_default() {
+    let source = r"---- MODULE InlineDomain ----
+EXTENDS Integers
+VARIABLE x
+Copy(f) == [i \in {1} |-> f[i]]
+Init == x = 0
+Next == x' = x
+Good == Copy([i \in {1} |-> TRUE])[1] /\ Copy([i \in {1} |-> 3])[1] = 3
+====";
+    verify(source, 1);
+    for optimize in [true, false] {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\n";
+        let result =
+            migrate_str(source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn product_keys_remain_length_sensitive_with_a_longer_sequence_sentinel() {
+    let source = r"---- MODULE ProductKeys ----
+EXTENDS Integers, Sequences
+VARIABLES lock, seen
+Keys == {1, 2} \X {1}
+Empty == <<1, 1, 1>>
+Init == lock = Empty /\ seen = {}
+Next == \E key \in Keys :
+    /\ lock' = key
+    /\ seen' = seen \cup {key}
+Good == /\ lock \in Keys \cup {Empty}
+        /\ (Len(lock) = 3) = (lock = Empty)
+        /\ Empty \notin seen
+        /\ seen \subseteq Keys
+====";
+    verify(source, 5);
+}
+
+#[test]
+fn named_guard_calls_preserve_branches_and_boolean_context() {
+    let src = r"---- MODULE Named ----
+EXTENDS Integers
+VARIABLE x
+P(i) == i >= 0 \/ i <= 1
+Q == x >= 0 /\ P(x)
+Init == x = 0
+Next == Q /\ (P(x) \/ P(x)) /\ x' = 1
+====";
+    for optimize in [true, false] {
+        for (step, generated) in
+            [("Q", 5), ("P(x) = TRUE", 3), ("P(x) \\/ P(x)", 9), ("Q /\\ (P(x) \\/ P(x))", 17)]
+        {
+            let m = migrate_str(
+                &src.replace("Q /\\ (P(x) \\/ P(x))", &format!("({step})")),
+                Some("INIT Init\nNEXT Next\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            let p = spock_types::load("named.spock", &m.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert_eq!(result.outcome, Outcome::Ok);
+            assert_eq!(result.distinct, 2);
+            assert_eq!(result.generated, generated, "{step}\n{}", m.code);
+        }
+    }
+}
+
+#[test]
+fn configured_models_only_diagnose_signatures_that_can_be_used() {
+    let src = r"---- MODULE Unused ----
+VARIABLE x
+Empty == {}
+Same(a, b) == a = b
+Init == x = 0
+Next == x' = 1
+Good == x = 0 \/ x = 1
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Good\nCHECK_DEADLOCK FALSE\n";
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let unused = migrate_str(src, Some(cfg), &opts).unwrap();
+        assert!(unused.diagnostics.is_empty(), "{:?}", unused.diagnostics);
+        let unconfigured = migrate_str(src, None, &opts).unwrap();
+        assert!(unconfigured.diagnostics.iter().any(|d| d.message.contains("Same")));
+        let used = src.replace("x = 0 \\/ x = 1", "Empty = {}");
+        let configured = migrate_str(&used, Some(cfg), &opts).unwrap();
+        assert!(configured.diagnostics.iter().any(|d| d.message.contains("Empty")));
+    }
+    verify(src, 2);
+}

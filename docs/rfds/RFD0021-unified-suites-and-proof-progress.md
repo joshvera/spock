@@ -100,6 +100,11 @@ each lane a positive share, distributing the remainder deterministically. A mode
 not independently acquire all cores. Proof obligations may run concurrently only within
 that model's share. Coordinator/UI threads are not extra solver workers.
 
+Both `--workers` and `SPOCK_WORKERS` set a ceiling. For floating-point proofs, the
+native solver reuses one session per model so it builds the bit-level circuits once.
+Independent models can still run in parallel. Native proofs without floats and proofs
+using Z3 or cvc5 can use the full lane share.
+
 Capture source bytes during discovery and run all selected cases, including after a
 failure. Preserve discovery order in JSON; human completion output can follow actual
 completion order. Thread creation, worker panic, missing completion and output errors

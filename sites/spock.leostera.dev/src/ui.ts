@@ -232,8 +232,8 @@ export function siteFooter(): string {
     <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a> · ${versionEl(EXAMPLES_VERSION, LATEST_CHANGELOG_PATH)}</p>
     <p class="footer-links">
       <a href="${REPO}">GitHub</a>
-      <a href="https://crates.io/crates/spock-cli">crates.io</a>
       <a href="https://www.npmjs.com/package/spock-cli">npm</a>
+      <a href="https://crates.io/crates/spock-cli">crates.io</a>
       <a href="/learn">Learn</a>
       <a href="/features">Features</a>
       <a href="/compare">Compare</a>

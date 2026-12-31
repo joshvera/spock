@@ -1,0 +1,2690 @@
+{
+  "revision": "a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6",
+  "snapshot_sha256": "5faf7bc59a5240a9490dbebee7984a3ea0d0d4a6519bdd7d2c0f561ad18293c4",
+  "stla": "1683d27277d2f049f53dbc4f72fb2ffd83615404ae5e6ff9256429abdfb1fa7d",
+  "files": {
+    "inventory": "e1c2e077d3da016a723af5da0d8ae249d626bbb48622a61230a50bf588717d55",
+    "cases": {
+      "tests/compare/lines/Bad.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "f17a69d1f1d0294964140aff26df2e8c7beb38a5669a217c43721456ec69b4f1"
+      },
+      "tests/compare/lines/Live.cfg": {
+        "status": "early-witness",
+        "exit": 11,
+        "sha256": "b1db766593bc2c06e47e47e764ef6753ac3d196af846611c882b3ad570283a9a"
+      },
+      "tests/compare/lines/M.cfg": {
+        "status": "witness-match",
+        "exit": 11,
+        "sha256": "1fae54f1267cb0ef4b052de2289ee67bf991fd3118d11c7bfdd6fbb9161da6e0"
+      },
+      "tests/spec/found/ArgumentBesideEnabled.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9a3c0f55e1b5e9ae5d5c25d0b15e5cc2321de9e682f2da414e86c6f279f5be4a"
+      },
+      "tests/spec/found/ArgumentOnce.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e73eeefe6e69bf96b78bac995fe56972513f4d907a4b3a13b1a14655f32631f3"
+      },
+      "tests/spec/found/AskEachState.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c8a1c50caff40a65e54d243796a1a2544a0b8c4e8ed55c7c63762445486a599f"
+      },
+      "tests/spec/found/AsksApart.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "088cedd540d8c98e4a7ad68a1403c7ced31e5586080a694145ef95c6c922ecdf"
+      },
+      "tests/spec/found/AsksInsideOk.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "58965e6c3322b94b77e0c0bb267d007cb37f22545d5479ea2b5680412e072dad"
+      },
+      "tests/spec/found/BitLimits.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "94aa7d9dbf8e3aee53851f6aa4529c939717b5563d4bfa6b1b10db79c5344420"
+      },
+      "tests/spec/found/BoundByTest.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6ce921e5685576a75b7eec1dbcc782a4211c27669c8724b7f87d29f7bf057fb6"
+      },
+      "tests/spec/found/BoundOnce1.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "139957457d489fbb8114251b631a983d14ee5a75ac219afe6cbffeb0d8af21a3"
+      },
+      "tests/spec/found/BoundOnce2.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a5be98dd7a18cebd1af62207e937efc4a705e78304c9e0c90db2efc1de8168af"
+      },
+      "tests/spec/found/BoundOnce3.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3cd8953cfe9ae91194ebc2e36103f11194499c3daf25b376e09fb1387a771a02"
+      },
+      "tests/spec/found/ClosureOfASet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bf4eab7705ce6cb5be0baed4ca7c71c8849fabf79874eac29f5f82e9e0754b18"
+      },
+      "tests/spec/found/CodeInTheMiddleOfInit.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b71469d52756147605dd6fafd85e8225be5bec237c8e547fa0b85f4e5d1dc597"
+      },
+      "tests/spec/found/ComeAgainLate.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c9c06fd8d6c52c55379a2d16a84aa1062926e18e52cda1ef19daa2f5e1771fac"
+      },
+      "tests/spec/found/CoverageOfFairness.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "21e62029c1c93410b65eff81318a55a62a42b4d6fa2e512033532dec05c6aa40"
+      },
+      "tests/spec/found/DoubledStep.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "42256b8c0e8469b90aa449b49e338adc2911ac38e38b4e534f2c7c3188df0154"
+      },
+      "tests/spec/found/EmptyFunction.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "830feca6c97d29372a4b557d5e692b608288d8b4ca51d52fdc7e28437769919a"
+      },
+      "tests/spec/found/EnabledAsksForAnArgument.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2b173a5be49d023193dbe866e915421645b792f6e741ac8d30e44a8ff066372e"
+      },
+      "tests/spec/found/EnabledInALambda.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9441aef1bbb859d88ac7df2191100092c2416301848fe03d56d010bb33abbf14"
+      },
+      "tests/spec/found/EnabledWaysMeetAgain.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "20fa23c8700857bc2d34986aa903d3b6105fd133f40521b1cbfe99d4d5a532ad"
+      },
+      "tests/spec/found/EnabledWithAFullWord.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "069d61fee7bd7fb750b8eef8f48fdee675905a1f787a2129b756522f6e6fb878"
+      },
+      "tests/spec/found/EnabledWithoutAnotherState.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "43a418f0fd1589277ee9c6d27ff890949955d847b3b31af0356a92b44235aed8"
+      },
+      "tests/spec/found/EnabledWithoutAnotherStateBad.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "4a23102de5f3618c5d3cad2cc62a2b0f52d4c758b72ed27ea22ee86a03fc25f5"
+      },
+      "tests/spec/found/EndAfterInitialState.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "2c7aa4158d33d8e50eb04f264ccc81865c1325d5d550223a97da02daaf3fafdf"
+      },
+      "tests/spec/found/EndWithErrorBehind.cfg": {
+        "status": "early-witness",
+        "exit": 12,
+        "sha256": "f76999b93085c7f671ff32c85028213256ed5e98518daeb36d28ef6ecdb8d741"
+      },
+      "tests/spec/found/EndWithGraph.cfg": {
+        "status": "early-witness",
+        "exit": 12,
+        "sha256": "b2cd2e85e2e4d3e230f0faf853153ec45b58db666e68582340777d5587e203b0"
+      },
+      "tests/spec/found/EvaluatedSet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9bccee986ff47c85a2425108ec354e82653abb667fd11f2b012b995afeae963e"
+      },
+      "tests/spec/found/FairKindsHolds.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cd89295a1c9f2d70c84aff5c9ab9bc472025452848798897b7dfb29cdea44286"
+      },
+      "tests/spec/found/FirstThousand.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1c771c7831f2da75520337b004599046b2f697b6f07a7d393a4cb1e57a57414e"
+      },
+      "tests/spec/found/ForbiddenStepInCircle.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2b769bfe864b161cea21cdf19ee885a982964b475eac754f13accc50c3b7dc9e"
+      },
+      "tests/spec/found/FormsOfCalls.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c82302f49602606ee6f0bc5306b9137d1474613bdb528b068b8b68d740436ebf"
+      },
+      "tests/spec/found/FormsOfNames.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d0bb1bc85e22d6b093696931fafebca33aa0321d2e56c4d369ab43af0632d8c3"
+      },
+      "tests/spec/found/FormsOfScenes.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "12a660f05c3455677bb3e3b08d8a7e1ffc08c65332e05d9ccbcbe35a882d5bc3"
+      },
+      "tests/spec/found/FromOtherCode.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cc7abf011bb6304a23127fc01d0458d9af484c8466ca5862e829b30bff2d0570"
+      },
+      "tests/spec/found/FunctionInTheFirstStates.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ccec6d7ed1e659b9738d98fe36ab1ea06b8df9f6129ebebddb377d4f07f769f1"
+      },
+      "tests/spec/found/FunctionOnKeptSet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "47fcb9a6e60a30c59bca7cdab7c4891245e75971d637673ba4dd2d4110d63e47"
+      },
+      "tests/spec/found/GoesThroughAUnion.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ff7e36c45e187d2c4fc1972762b1dcc8c4fecefc9c62b90c5e8dba8fde010edc"
+      },
+      "tests/spec/found/GroupOrder.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "7dfdc6448d90bfb29c22f44153269cb3b2faf588e8ee6f0c890c8c668c87ce1d"
+      },
+      "tests/spec/found/GroupPrints.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0152e4047ac2f2e4c49b0ba480d58c7a07fb80f7ee463d09994a805043877adc"
+      },
+      "tests/spec/found/GroupTrace.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "948435e84f1a10870a7310b9498a6749244edd1b55203619c4f45d1ae2afc4c9"
+      },
+      "tests/spec/found/GrowsFarther.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f45fe4d1105b53be86a737544e759d4c4b73e4dcbfc2ad1634108947803d543d"
+      },
+      "tests/spec/found/GrowsTwice.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "989774581df610f327478b11a28187143161828036d7f807d0c4a5b9e58aa479"
+      },
+      "tests/spec/found/HalfOfANegativeInteger.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "057f5b9bfd53ac00a56a27e72b7e788f182ed87d2bdc9d2c82b1d1260d6a5b3b"
+      },
+      "tests/spec/found/HalfOfANegativeNumber.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c69be7367fa8251828d78631c9c2b4d025864b143788b5f8e15db6158bd56733"
+      },
+      "tests/spec/found/IfKeepsAFunction.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0cd43d2d6903901575f70bd379ef8ed705f8601ef86bfac441dfbd8107491bee"
+      },
+      "tests/spec/found/InitialStateAsked.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "746f9c34a635765d7eed439fb8496d424f51dbd27b828ff4fde78be8ed56a022"
+      },
+      "tests/spec/found/KeptAlways.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "dac0554c8591aebd0319bed3092efaa66051b6db18038d90602f6b9bb9da6a65"
+      },
+      "tests/spec/found/KeptBehindView.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3ec19aa57c8bc0fdc33791271778d46dc33ac2f2408361987e19b3b9049e40cb"
+      },
+      "tests/spec/found/KeptEmpty209.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d8d435b627946b8b894cc38a0353490dd83280120ac1bc5ebae9af5f6e73be66"
+      },
+      "tests/spec/found/KeptEmpty210.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "90c2d680d07e9c5879398949b1faa455cea8651190bda9cb2fc2e2fef30f776e"
+      },
+      "tests/spec/found/KeptFunction01.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "aeb4ebba00ed30c75e1c805bde63a1e41add9c95c13785338ed7a023734f4c68"
+      },
+      "tests/spec/found/KeptFunction02.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cc6e8326fa60d04013aa9c426cb4c6f4e9b0b7d3b6c57fe6a7ba37029f6e3424"
+      },
+      "tests/spec/found/KeptFunction03.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e8c65a7f5a076a92ea552c6d1a92808cbe2e6ce85955b16322ceda765419bbf7"
+      },
+      "tests/spec/found/KeptFunction11.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7b2330ae18e734f7f7a3cd34439397a9201e942608d79c77436788e6b8d92c78"
+      },
+      "tests/spec/found/KeptFunction12.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "354d925d1ff6da2e4576f9553f651ee6c15d7eaa85e218f37a80c7d23e8bc596"
+      },
+      "tests/spec/found/KeptFunction13.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4e144128364977f21f7edc4464fb2c672bc1291239fefd7ea3f196586ecc7cc4"
+      },
+      "tests/spec/found/KeptFunction14.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4fbfdd9f27024deb240d4e8aa135b2917c714111615f08494b5cfa13aff17bda"
+      },
+      "tests/spec/found/KeptFunction18.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1b3ab753848c9046b1db94509e91774271eaf38ac8378855d3353ccc1a945d1c"
+      },
+      "tests/spec/found/KeptUsed.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "d471566a3ff58f23d349f29ec4b8d441eb4f7e8d94fb9d49f8e010196284f788"
+      },
+      "tests/spec/found/KeptWhileWider.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "83bb7314abbea58a451e16c8f73f6a216fbfe06a0b084a30a1e5a91802e39810"
+      },
+      "tests/spec/found/KeptWithout.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "05395d3328d3ff798e6df47d665bcc216560798776415659b29751b40b966ade"
+      },
+      "tests/spec/found/KnownWords.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c2a7275417832f6c1c6cd0f79e1c317a5b5ce631ec5cc9a20b0374230e7c3dc9"
+      },
+      "tests/spec/found/LargeTableau.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6ea516eccc85150c9c1cd79b2fa52fd15266d2c3fe64845eb23209ff18d4faf1"
+      },
+      "tests/spec/found/LargeTableauLater.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "845237ece7e049e4bb1e00fb5ac7286147bd49ee0a191f2796aba9f9b9df07c0"
+      },
+      "tests/spec/found/LargeTableauNever.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "efd5a57c7cfef8c64cb4506a9777b60cecb75e2fdf15fc7d498b2e6efbb05ebb"
+      },
+      "tests/spec/found/LastStateIsLate.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0c35e5b1d9ecaa58c0403e7eeb65bc02e3f0368aa07e21b83ceeb343f13c1c65"
+      },
+      "tests/spec/found/LastStatePlain.cfg": {
+        "status": "early-witness",
+        "exit": 12,
+        "sha256": "1946657953412196c7a7b81347f24641ebbc80bde3d5e9ee08a1a883656cea45"
+      },
+      "tests/spec/found/LateForm.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2fb1ab81b0d3db5eba73ec185ca5843e6f081ffb87632aa61fe941ed5d77f9e8"
+      },
+      "tests/spec/found/LateManyNextStates.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5cb6fd19db81be679cf02d90547c6c466af6c2341b135782524357532dabc77e"
+      },
+      "tests/spec/found/LateManyNextStatesBad.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "ef6d60e4c17e9040f0dd588f1070aaee5b223d461376bc8ae250ea94b0aab222"
+      },
+      "tests/spec/found/LateSteps.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f7204042121ef2d97fcc710c487338aff01b615771494ef62f87b15b4e555abb"
+      },
+      "tests/spec/found/LateStepsOfAnotherComponent0.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "94a4ade33949f577d54bf502eb22f3b5734691e86def85265cb035472c9a3c96"
+      },
+      "tests/spec/found/LateStepsOfAnotherComponent1.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "e67ebdfad0d17de2dd24d757775009871b88dd021999a15954cb27a5c875a575"
+      },
+      "tests/spec/found/LazySets.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "830a07bc840cc9b927c29499142b9c1b48ab18c5b53a781a497f6083b7507a41"
+      },
+      "tests/spec/found/LengthsInOrder.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "b000af6be80f8d116c818cb71279d58210258f58f1ac7c48408308c264666dc6"
+      },
+      "tests/spec/found/ListedByAnother.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d72183e3e0391a6bb5c0fe1510278deca5e0d68834f9e3e97f04e5d0f5ae8393"
+      },
+      "tests/spec/found/ListedByAnotherWorker.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2652a01770936e163911b2fd67a76ae6266c72465e5596b8dbeb8bd2d521e2ec"
+      },
+      "tests/spec/found/ListedLeft.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bd1262c54a24a0e2c8b36f353a79a3c269834b894ae1eada035c9a8739340472"
+      },
+      "tests/spec/found/ListsGrowLate.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "94fb92660b40712d257547e15c8fe87f46644c8373e1961fc8ae2d4155909021"
+      },
+      "tests/spec/found/LongBeforeTheFirstState.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9083fe9416c662f39a5ea1ecda8f0ae3ab712273b7376dd66f8398a965e4c07f"
+      },
+      "tests/spec/found/LoopsForManyFunctions.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "6edffb713f022b0962f6e97d1b3851df79db5787ba0f57b4079bd2d790a1f8e8"
+      },
+      "tests/spec/found/Lots0.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f8cae4537438f87703a2fd3f57bc49478f1298410dcffcec893738ad605acbe3"
+      },
+      "tests/spec/found/ManyActions35.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d2a00e2fd25832de3d973fcafef7c9173d48588198353fcbc4efda627d819a00"
+      },
+      "tests/spec/found/ManyActions70.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cf7a925e8c6dd8a34bd7f80a6d5e8b9abcf1255e536ac9f42d6186bfcd9566e9"
+      },
+      "tests/spec/found/ManyNext.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "21a689a6e2bb4fc3efd8289285df869222b36f83af2d183fa39516224c627580"
+      },
+      "tests/spec/found/ManyPredicates.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8a80fdb7618281fd27bb63bbb8f769960af1bf80341459875a8845ceb0c4866d"
+      },
+      "tests/spec/found/ManyPredicatesFail.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "72bb216ae5d9246b79ff84eaa67b8b6147a0e780cd1cc3fe9fa75168bb5e2d5d"
+      },
+      "tests/spec/found/MistakeInTheStore.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c76cee6a7d5e1f9754d9a6e8d8582c79625c07124fba4dee0f21cc75bfb5c3b4"
+      },
+      "tests/spec/found/MovedToFirst.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "15fce6d606e302316d076d136e2002108afb203918313b6135498222a57701ad"
+      },
+      "tests/spec/found/NameInBothStates.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1fd37d26c7f7301daefb8cf7d583372b75c45e0d4e3b130689b48efe0f5eb018"
+      },
+      "tests/spec/found/NameInEnabled.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dddec4b497ece1423e48dfcf2a64290bd012cc30b20c0f8b01f0cf3115c51644"
+      },
+      "tests/spec/found/NameOfAFunction.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3ef69fee55db67d8723be522186f88ce06a5cd9c125b7be6c08fe555e8a9cc91"
+      },
+      "tests/spec/found/NameWithWays.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "08bb08cbd408a785af0ddb2e06887192d7eb3c51ce05c06e7397f992d6ff2bcb"
+      },
+      "tests/spec/found/NamesUseNames.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a5320c35964cf88f7ad3089a4762184a2c850606e3e5ef7d8b9fd0440faa7554"
+      },
+      "tests/spec/found/NeverReached.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e5c1db5dd30582e2b44bc6d48e6e760063edfb7fa88819a64220000268778cd2"
+      },
+      "tests/spec/found/NextOfLastFails.cfg": {
+        "status": "early-witness",
+        "exit": 12,
+        "sha256": "e7ced3ecae74faf41a7d4a7fb3d421edda3e21c4d05623db61c10f24b76932d8"
+      },
+      "tests/spec/found/NumbersFirst.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4c63222ed98fc87798bc3b585a72e391416174d2fc4db3af2e8fa238977b0d09"
+      },
+      "tests/spec/found/NumbersGrow.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7542bbef24dd3322e79246fce33882778cfa8f2fb45ac260165701d1245e07d8"
+      },
+      "tests/spec/found/PairsOfWorkers.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2fbce3029d58e2f52d217c24231df8b248fcb2b249eb377706e0b0d50c536c4a"
+      },
+      "tests/spec/found/PartOrCount.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1cce686a564fbf542e910e948c6d1fb66db18b4c730792fad6036fc88203a0d0"
+      },
+      "tests/spec/found/PassedOperator.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5a404884c92957410f1b3ec8b0e6b10251118ecba0e4362bc19d05f8e85887d2"
+      },
+      "tests/spec/found/PassedSetIntoAState.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dc7d57c48034de09ab54f559e5034e992b6fdd19347c4b76e8bd56d257eb5ff3"
+      },
+      "tests/spec/found/PassedSetOfPairs.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d36817b70230b446b5b0623886d760e99d8da80cef832816e9f0d413ac688ae5"
+      },
+      "tests/spec/found/PlainAny.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "3e3805744465132dcf9e3570cc374a9eeb47ec28db139a467d934dc22648547f"
+      },
+      "tests/spec/found/PlainMany.cfg": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "f48408886bf45b8a9a6b5a1be40943382cf88bc743c74f59cc0e9e535ee18411"
+      },
+      "tests/spec/found/PrintAsMadeInTuple.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "79067bdb3727057da169ac6b027504302cd03499e5ba0add1595d38d478ef452"
+      },
+      "tests/spec/found/PrintAsMadeInitial.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "42f431edb48aa0fdf330e0883dabf1cff1eb05339c0ef80309405822c0cdb411"
+      },
+      "tests/spec/found/PrintAsMadeWithin.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9274660441a037b13979c8a7b1a7bf3966b902a7e0a883d2ee6d5914e8315849"
+      },
+      "tests/spec/found/PrintBesideChecks.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ae9d788bcaf59f25914efc6ef656a7217b5824a6c44eb276328e7115115154fc"
+      },
+      "tests/spec/found/PrintInFairAction.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "46f3d5a1f52ae1ad0861a079c9aa5c190a7f95ae57be4696b7695e7be1f29c6b"
+      },
+      "tests/spec/found/PrintInFullSet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "33e372f53ac412a9ad39ba4ef6859e277a43e59c5e44fa366c18a7dc40c1d48c"
+      },
+      "tests/spec/found/PrintInTableau.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "daef1fe70c871ac3799be0bf4529b2abaffd8887fe9287fcc0b57e69766a5d77"
+      },
+      "tests/spec/found/PrintsInTwoInvariants.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dc451d06849f28cf23cb16be23a659fe1f52d4c91f37dce0a5138b66d12acd5f"
+      },
+      "tests/spec/found/RecGraph.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5e26f468dd01c12995d8f1f03879cc30dce6fb865dc3166dbcbaaf8cb081da17"
+      },
+      "tests/spec/found/RereadCall.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4f990493721adb50a2d231c6c32556c13d16f2bd402c32a0e9b1cb14e76444c4"
+      },
+      "tests/spec/found/RowLimits.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "52970b7fecbd3c652b0fa7022ae9962db53de0d52d1d2b376ced10eb97a194df"
+      },
+      "tests/spec/found/RowOfLists.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0f14c3a4414f3d34f255386d52d733379d97dd0f492e033dd90db8149285ce5c"
+      },
+      "tests/spec/found/RowOfRecords.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2bb100eed437b3b4b16c16d978cc3e35cdfad65e325a2522ea6a4563d7738c30"
+      },
+      "tests/spec/found/SameVariableTwice.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ec6b12a2d9ee3e860845c5f4933d8aec64ee39926c8004dede3d1d48fe72d010"
+      },
+      "tests/spec/found/SelfCollects.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ba9a1c3ab70983802b79446acfec78891808c69c2c349acc896f76e6e2ea5db9"
+      },
+      "tests/spec/found/SelfCollects20.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "74e824528ca8a338ba8864d0f4104cf70e12454ad05442819434d976eb6276d9"
+      },
+      "tests/spec/found/SelfCollects300.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "fb8cd0560531a4e0e547da1eeb69015252b3fef394df9db3c2dc4e78add2a634"
+      },
+      "tests/spec/found/SelfCollects60.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a91a980c40b8f8b686d6f6e03ea82460c94e4cec05706b2a5030e312a631dae4"
+      },
+      "tests/spec/found/SelfInside.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c2bee1a0d97cac2dd4e43b06922feeb22a6e9997137a18dac128c8f47221e84f"
+      },
+      "tests/spec/found/SelfKnows.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bad5c9ad450cbea3cb354cf7a27e0a1a5baf9ba008b1a485239880012591d992"
+      },
+      "tests/spec/found/SelfMany.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b8c0cee6c83627681bac4770688baa362c2f0858f6a9807f9f5e9ea02d27055f"
+      },
+      "tests/spec/found/SelfOneMore.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d55abe7f15526009a09bfcca2df74f8d9cf458c48835f84a4685a292c1f7a4d6"
+      },
+      "tests/spec/found/SelfTogether.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9c6cafbd99178500517ea263c8e5a937516964748f5671dd9d5c4bd83ffb5f08"
+      },
+      "tests/spec/found/SetTwiceInItself.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "037f688e7e9bc1bafb81506aaace8e5b96de05e4476c28239309a41e7213af09"
+      },
+      "tests/spec/found/SetsInSetsFirst.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6fe5eb32a43a24033a690cd716be306f0227257a853f4fd27a7a04bad5486ffe"
+      },
+      "tests/spec/found/SetsInSetsGrow.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "370b8e041c71729f273907616ae7ee0321b363f0d2c6bb2bcb91ee9d716e7543"
+      },
+      "tests/spec/found/SetsInSetsOnce.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ec55e901e2d39df7ca198bd8b597df1fa78523b603b0f690f1a21a473a5ef155"
+      },
+      "tests/spec/found/SetsInSetsOrder.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1b39c6493d37f57f38dffa2e3f073f9ee72543c37a0b572c5966299f627d191d"
+      },
+      "tests/spec/found/SetsInSetsParts.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "79c6d78552fd1d761ef5a6d39052435f13fb5437756682942b4b0016c9d6aacb"
+      },
+      "tests/spec/found/SetsInSetsWalks.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f1307ffa2ed2226995c9d4cf2d9166d7329529563d4c48bd25664013388f545c"
+      },
+      "tests/spec/found/SmallSets.cfg": {
+        "status": "witness-match",
+        "exit": 11,
+        "sha256": "b3a3dc6842b94f2f4bedb353549df7374af14e8e7e28a29ad271e91069dd38d0"
+      },
+      "tests/spec/found/SoonManyNextStates.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "65e77c3ea952e394b94fe400e68cc3dca6918308869e73647167be8cfee41b11"
+      },
+      "tests/spec/found/SoonManyNextStatesBad.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "c914a6f7a97e3130d3b6347a9d4ee91d1eb56884e1c9a6dd65ce692d2ef243ad"
+      },
+      "tests/spec/found/StatesFromTheDisk.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6446947275b0307aa57cf2b7d0620d9685a046aed7cf4b3383e3469ab9511a16"
+      },
+      "tests/spec/found/StoreBeginsAgain.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "08191fd45c92dc687ebfe9a45dc315c95349f20c38077afaf9902e42eec21436"
+      },
+      "tests/spec/found/StringNever.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c580e8aef362eec1ce13f05142d328d5d97ca49b16b21eb467915af32667cc21"
+      },
+      "tests/spec/found/StringOrder.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3e5eab49e834347c75f6a93ce700eecd2f74272354342416e72091b93587589c"
+      },
+      "tests/spec/found/ThinRowsFromTheFirst.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "57c49243d8a7cabdf6ee7558ea9bf98a45aa424c008f13d30da133ef19f00f6f"
+      },
+      "tests/spec/found/TwoArguments.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e94b4c44165b55e36fa73f50dac4d64eaf7cfc3cda6bfa4bb916750a33ce51af"
+      },
+      "tests/spec/found/TwoWaysMeet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "515f073bebd145863a28bf04218135c42dc4305f9f2fff49defb26173709ee84"
+      },
+      "tests/spec/found/TwoWaysOfAConstant.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6a89b23fa0cf5d30442663db5ddad5bcce55544929c7a09b7b686babcb9fecf2"
+      },
+      "tests/spec/found/UnionAsArgument.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "31feed244d75bc3fc2c7ca25cc69bbdc96740a93cc43a647cfd78020500bfb85"
+      },
+      "tests/spec/found/UnionInAUnion.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9f25cb23a6ed95e7b98d12437f4d646d33a47aeca916c416832d6c6e9390b9f2"
+      },
+      "tests/spec/found/ViewOfFew.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "869fc685546a7840896f86fbc0321f2eb6cb623374ed0a59cbd7be39341c5027"
+      },
+      "tests/spec/found/ViewPrintsLive.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "38898ca1a0a203f93f796a17edc287563faf2a197663faa906ca456377d94302"
+      },
+      "tests/spec/found/WaysKeptInit.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "29fe068ceb9d724015490e282bda3cbc9655ee4e7ac85b70356b360499059193"
+      },
+      "tests/spec/found/WaysMeet.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3767555dbbdada0be5d7469e08cd61b89d491d8418fdbea1fb126daf16b063a0"
+      },
+      "tests/spec/found/WideAndLate.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a53d27c391f1fe7df125d759cd5776894ae3096712c3f71d1d0eb3fd2c63c99b"
+      },
+      "tests/spec/found/WideAndLateBad.cfg": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "f5733edc91ceb8703113e88a6cab41681b9d991f9b6384bf50807ccf5ab4e4dc"
+      },
+      "tests/spec/found/WideInside.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "41ef24c6049740038b889015b9915ca8ffa1a60c411751ab0dbffa1822d362f6"
+      },
+      "tests/spec/found/WitnessGives.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0021b421f049ac185ca990551a3439cd99409ef82786ac022e12a7b1ad5e3f2f"
+      },
+      "tests/spec/found/WordsWithoutBits.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e16396ae581ace50bb0e07865fb21609feb0742285cdd3a5d9e42196b5036522"
+      },
+      "tests/spec/memory/Arm.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "fba7662be9b683b15110904b9a4705911f0e436667c066ff8c16a7e0676ac660"
+      },
+      "tests/spec/memory/Arr.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "646343e9bda058b0578581197bec9e822c5d561b4a8381751ef9c58f5abcca26"
+      },
+      "tests/spec/memory/Big.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f8b4ce802459d709aca33eb207459cb1fde1317e9049c81a384b9928ac5a8bcb"
+      },
+      "tests/spec/memory/Const.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4e11056f9228030708ffed62cf680aabfabf442e324bd4191e811e11e2696bc7"
+      },
+      "tests/spec/memory/G13.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4d433dfe7fbb5522f76f5e43d9ad9ff004e0966cb04390f5b19bc7f269547d3f"
+      },
+      "tests/spec/memory/Large.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "807a649356cff11e74e8c62cefd446378bd0ea133372d6fd893aca12c7e41166"
+      },
+      "tests/spec/memory/LongFunction.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8cfdd3d392767c02f8f40d5d6636b3791f097f29f17f119982acf15850323da2"
+      },
+      "tests/spec/memory/Sm5.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7a90d73147567892f7416f315f4b7172a35a9f88f1411448140ea3fda5434700"
+      },
+      "tests/spec/memory/Wide.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "742dd0801a351ef4d447c6af795191f5b0882aee5b644ea57a56ebff8cfc9fbe"
+      },
+      "tests/spec/model/Stop.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "21991650cf3faee24affa609b42e940e0bcd1836638e010744e193cf29f88524"
+      },
+      "tests/spec/points/Files.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "83327a6e6e32adfb92795456cfdcc3806bf879eae83476e9e7913b89f6343f55"
+      },
+      "tests/spec/slow/Exc.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "aeecfd24a1a1c7c349d3f35dba540ed5ccc164d8962a23342a2d0117473e9099"
+      },
+      "tests/spec/slow/Forms.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d2d1cc3da1761a6a5e4549050fd6ffaad92850d90696a0e9a1f4024d5f902951"
+      },
+      "tests/spec/slow/P0.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6d5cf45dd9bc3a58da2518c487351cff4fdc82d2d82654a58ce70cfb3834aa4d"
+      },
+      "tests/spec/slow/P6.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3403993fc03fe2fa31a516747fa513da13bc8427697389b5b1947da45f61b276"
+      },
+      "tests/spec/slow/P8.cfg": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "723989dc2a107ad7bc6e518fb6341672583022a0ea05b2e3ab686b733989e9b9"
+      }
+    }
+  },
+  "cases": {
+    "inventory": "b087b858fe08cfb415f30b177d3015f9c4743344f16c93cb060825d0f8442c15",
+    "cases": {
+      "tests/compare/cases/config.txt/comments-in-config": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9b3742cc82d6c80b35490f1aab0a51b8ba2ef7448b0290d01010273a8e1c09c7"
+      },
+      "tests/compare/cases/config.txt/constant-unknown": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "34d51cad4dd0233c018070b402c90b86743ba705e61383bed0182c378935958d"
+      },
+      "tests/compare/cases/config.txt/constraint-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8646af64805b3f20120de0d6547610a2b97e294f37e8829cb2c4e4e995509185"
+      },
+      "tests/compare/cases/config.txt/property-spec-without-fairness": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "ca5336c64115fd65c01f8ddba4c2afdb780571ae445493e11fd2ebd1aa292933"
+      },
+      "tests/compare/cases/config.txt/property-theorem": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7e5887d6e5780863f95344baf62d83d1952570382b0fa283f8537d3435067b48"
+      },
+      "tests/compare/cases/config.txt/property-without-spec": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "6b46646673f1efdd68e7b7f796086cd88a4be19bf5cd7555793ff6aaec41a01b"
+      },
+      "tests/compare/cases/config.txt/spec-instance-direct": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8c098212262906ce4c11c355b49b9dce7f1cde276cbaf328265c9bec9356af57"
+      },
+      "tests/compare/cases/config.txt/spec-subscript-let": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8ccbfef5d435a7086ced86e863939bc90245616affca1d7d4516b07fbe92ea09"
+      },
+      "tests/compare/cases/config.txt/substitution-builtin": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1e0bec7c232e7a583db1ac0510eb5c490f1e95e544b76ab0f75d12026f710c52"
+      },
+      "tests/compare/cases/config.txt/substitution-in-module-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5757d4cd6940f465b0071612e24e3c4e539106a4eee0a146d69c12205941797a"
+      },
+      "tests/compare/cases/config.txt/substitution-infix-missing": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c21d411043e7ed6a7017c227ccb39cca5ab12b7914fe4844d086930f9b9250b7"
+      },
+      "tests/compare/cases/config.txt/view": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "354ffb9dbbead52d467b1e99b39700c75d41e470a263ebaf8f7322f2fe5271fa"
+      },
+      "tests/compare/cases/eval.txt/enabled-in-init": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3c7658c2762a533d4a6b97cfcf43543ef0b371f4bf494915bd6963df45370176"
+      },
+      "tests/compare/cases/eval.txt/liveness-case": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "957dea1cda7d9712e96524be80d32fa80dcb9a608339b4544200cccd2940f8b2"
+      },
+      "tests/compare/cases/eval.txt/liveness-constraint": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b9ec5b8995e17637900554b8b42265a10fb6aa9ee57585d83a7e96502575dc26"
+      },
+      "tests/compare/cases/eval.txt/primed-constant": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e22bd785a8f98217dbdbf916630a189a60d4bd6fa62038167bb948490ac2fe83"
+      },
+      "tests/compare/cases/eval.txt/sequences-compare": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "37491ddcfb2231f01c7b854c240e85a92020fa2b8af3f1716ea0f1e2c8cdad3d"
+      },
+      "tests/compare/cases/eval.txt/unchanged-expression": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1670c81439848438dd3b0b3d3a85638efeacba0a2af7ae4a8459dc936babde6e"
+      },
+      "tests/compare/cases/eval.txt/unchanged-odd": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "33c066e69d30979770043f096ecd1fb7f9ef7e0a1467dce1717618de5cbe7cb2"
+      },
+      "tests/compare/cases/forms.txt/enabled-angle": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "fa6520b7b4ecd14211df8964b6d882ce86c3528e9ed9d0d5fd4e19f3ddd9365b"
+      },
+      "tests/compare/cases/forms.txt/enabled-assert-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "008367626fb9baadb1b44bbbd3265cc269d5c02cb6f9b7791d68b38770ce5dfd"
+      },
+      "tests/compare/cases/forms.txt/enabled-box": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f88dad6b4e0aba01313a615769b68a4dfc15ae5a7e093d05b411a846e86eb55d"
+      },
+      "tests/compare/cases/forms.txt/enabled-case": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "aa08010b4d851bbb9fb4c5d367c1e9d0965565e0a6303b047b742091a396751e"
+      },
+      "tests/compare/cases/forms.txt/enabled-case-both": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a85b8df7a1dfce9353119130329327a35c08912979bade0129a74136ae8fb213"
+      },
+      "tests/compare/cases/forms.txt/enabled-case-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f35dbf10673d3534980748dd4d61956ec77c7aa62bcbb018cd7d8040207a0f3e"
+      },
+      "tests/compare/cases/forms.txt/enabled-choose": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b9992d65155c52493ff4a43a80558f9af651ced30796cefc5c0cb3ef182de351"
+      },
+      "tests/compare/cases/forms.txt/enabled-enabled": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "94c1f6beb584dcb3b04dfc74350bb129656914b8bf7b1e4519bee566c58b1e30"
+      },
+      "tests/compare/cases/forms.txt/enabled-equal-after-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0da0a2950ab9fe8da1210b0e98aa9aa087e16d1fdf28082290b60bf58e78e43d"
+      },
+      "tests/compare/cases/forms.txt/enabled-equal-after-same": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "478de03fdd445f1b9120bc82f4bf51f070003f807640f4a185a64f0dc08e8afd"
+      },
+      "tests/compare/cases/forms.txt/enabled-equal-other-first": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2262dcd3b4560a16b74fbfdd2a72335edc9f311bfb1bebd58841468f72d152df"
+      },
+      "tests/compare/cases/forms.txt/enabled-equiv-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d4910509b71004ddb81b4f2c2e06b0785b66d1c1b0b82e05a2c393595a52e856"
+      },
+      "tests/compare/cases/forms.txt/enabled-exists": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "71f2131b8a3ccfd7aa709572804575904e4f052b1e91fd42afd6466c3b27c588"
+      },
+      "tests/compare/cases/forms.txt/enabled-exists-tuple": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "852b0105a963809777815600c3c709d7219796fefeae1841b247048358878a4b"
+      },
+      "tests/compare/cases/forms.txt/enabled-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1e9a5e922201f2eab55e2c0c7189b581809d742e6e0b700f2b72c046692bc8a9"
+      },
+      "tests/compare/cases/forms.txt/enabled-forall": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "18f2483c27fe2fa6d679c1a0f8b3d5e096bcecc2434746506ba3d30b9ee79bee"
+      },
+      "tests/compare/cases/forms.txt/enabled-forall-empty": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b9665ab6e6235ff171c0c06442f2471429444d68bd8530e599b2a10b52eee134"
+      },
+      "tests/compare/cases/forms.txt/enabled-forall-two": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e0746221dc8952ffe25897dcbb3f458308f828aa1d58763f59cef35c3614b793"
+      },
+      "tests/compare/cases/forms.txt/enabled-forall-two-contradiction": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7002d920191286c3b68c8f13f2ea5e51aa7b2340d48450ba9e09ca6065b43b74"
+      },
+      "tests/compare/cases/forms.txt/enabled-function": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "94ac7dd74961c34236ef64ac0c029a88a65d3922ecc58b16e71a6f8ec89fbcea"
+      },
+      "tests/compare/cases/forms.txt/enabled-function-except": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "404f91ca5352349fc892931f6ea87c99209338717fa244e16d7dd0afbaf85fc6"
+      },
+      "tests/compare/cases/forms.txt/enabled-function-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "113f9a00994f4a2452e6852d033e0fdf4611a17416bb5a3f93f6373cbcbd89b0"
+      },
+      "tests/compare/cases/forms.txt/enabled-function-lambda": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5f2f19a057989a19f721697c4f83ac88e1d4e8ac3d324c9a3a2a6fb9d6e12261"
+      },
+      "tests/compare/cases/forms.txt/enabled-function-lambda-tuple": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "fd36e005b8396983ca4e3d534385a4383578a1b984e85e1b09b5dbbd1a4f8eb0"
+      },
+      "tests/compare/cases/forms.txt/enabled-function-lambda-two": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b28e63cda3cfb296951c616d4d70d8999ff6c1c5d4aee479d9404fc7bf191a02"
+      },
+      "tests/compare/cases/forms.txt/enabled-function-of-sequence": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e6a4392bd80356442234057776d687ce25aab51f33e63dab1d5c63c72d5807c0"
+      },
+      "tests/compare/cases/forms.txt/enabled-if": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c80d397576b32b12bc12cbdf8e117c88df6ee42722bc0d9743f658162d31e51b"
+      },
+      "tests/compare/cases/forms.txt/enabled-implies": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d4143e59da715779ddb19681435d57f3559b9b8fe57ccf8af9d46d61299a455b"
+      },
+      "tests/compare/cases/forms.txt/enabled-implies-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9da6c7e68bd7e62be4d3a2e5ad8ca39c3da61c8384914d3af1c4080bd54a508e"
+      },
+      "tests/compare/cases/forms.txt/enabled-in": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8c16ff8990fffc725f1cf947f215f314a5f8ef27a60dc257721262135c7d87fe"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "66c525980753fb9c39a826f4a2ba7592923a089aa6919b6ad7e3c5a3b718f26f"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-after-outside": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "42790598aced782e3edd9ef493f28eadb99c9d8fd538bcb101ad2c65cd3956e7"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-boolean": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d6f30b67ffc50806dda98fd690a857166ef70368ecc8f10b271790edce6590f6"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-filter": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0f536f03a57c421da04da48673dd252c73185c2ed907a02557f0a854c37c0cdf"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-functions": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3ca655d28154d3ba28ef1742b40fa26d5775b1dc8ac0dd8453d93f697ac93dbd"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-map": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "373a501c0fc6c68c7c4a1c0eba008c1226a1d98a3833d20e285cabd7948a6151"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-nat-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b71548f805b8e1e3d1bdd17143c5d64229cc5401643f4d8894c4400aa36108b3"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5b26c3802e80b2deb4419a1a7600910675f6d123596d4b61b64b1d25a33b86c4"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-other-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "aa686f9b319dd98daca5ba8a31cb8d12dc033499822e481fc7d0d1d0d5bfe62a"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-records": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "16697a6e69264a2edd66b5fd198745848c5448db12fd36cc7b25ef6bc8a9c7e1"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-seq-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a65672fbef87d9507c9a01987858fd5dc5494a3f15399b5940f567be72117dbe"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-string-set-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d73367ef9e86378da247a68ca3fcf70d7ef047228f64cdbca971f93d16ae97e8"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-subset": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e48f7fc278b08d1fd2b274e15aab5fe044c3cf51321400986a82f67418ca2a1d"
+      },
+      "tests/compare/cases/forms.txt/enabled-in-union": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f55054f6166135b0499e746602065f2c9ff15b64fa5667875248278ab8a7d2ca"
+      },
+      "tests/compare/cases/forms.txt/enabled-label": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a681e6d82f439c701f9bd65b98cc6e29c0ed23774e4fb59cc065ff2229986499"
+      },
+      "tests/compare/cases/forms.txt/enabled-label-parameters": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2177ddeeacdc11501c69596ed5d20086f463dad1981def0e3cb94ca9668b04a9"
+      },
+      "tests/compare/cases/forms.txt/enabled-lazy": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "34159937e24c0107c648b154a6ef1e9d296bf5e21d358e89e05e2ef31a0d3f66"
+      },
+      "tests/compare/cases/forms.txt/enabled-lazy-twice": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2aa551e45dd3a3d7681d5863a242ea8c0932b5161965dc06ffd8ed3fdf62c23f"
+      },
+      "tests/compare/cases/forms.txt/enabled-lazy-value": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c347dfa0030673764e5904f577d49fcf408d4690978d6f37ac64a33ab1e9eddc"
+      },
+      "tests/compare/cases/forms.txt/enabled-let": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0a6908a6740618ac80469ca886d28eab996207de23cd6281deeb449697905a98"
+      },
+      "tests/compare/cases/forms.txt/enabled-let-function": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1ec038869a2f88ae288e96543db9d9c1bee50b45aea41a5b6873a5a425be60ee"
+      },
+      "tests/compare/cases/forms.txt/enabled-let-operator": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7fa4c53ef526eebc194e881f3772f3be3d5840cb53d6f38adc903ac8673bacf2"
+      },
+      "tests/compare/cases/forms.txt/enabled-missing": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "99af31f40a155be54b99efedde48641ef16e09a656a90ae22e73706595eec800"
+      },
+      "tests/compare/cases/forms.txt/enabled-not-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1dcab06a4bc6a6111662df3428439d68f485636df504a39d7bded6081fedf7a7"
+      },
+      "tests/compare/cases/forms.txt/enabled-notin": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "276d8a20e9fc1ebfecf9bc3cb851b149b4bf929af8015e1327d5365b2c9def3f"
+      },
+      "tests/compare/cases/forms.txt/enabled-operator-action": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c1fc94e1193795e107c652f01236bd22d25cc56eb8ef62228557b57e90b4bf9e"
+      },
+      "tests/compare/cases/forms.txt/enabled-operator-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1332c46e3c8f474d9deebdd320b7542542d18b55e649bc98a5f12bae108148a6"
+      },
+      "tests/compare/cases/forms.txt/enabled-or": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c2ae87b97a02d7131758ab639865d86215c7478d876701337c85b4d3e7a6e259"
+      },
+      "tests/compare/cases/forms.txt/enabled-order": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "36285cfa6e19f89a7530e7a4a486768530251dcdf20bb6ae544b2f0f966b35b5"
+      },
+      "tests/compare/cases/forms.txt/enabled-print": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a1ffa4d1ca90761295313804ca2e00dfbb6d40e2556ca4e4351031934e7416e5"
+      },
+      "tests/compare/cases/forms.txt/enabled-record": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a37c51a2e0d89e1e4bedcd66f7c702a72ba7c455c2d071eba12db2fdcc9dc41f"
+      },
+      "tests/compare/cases/forms.txt/enabled-sequence": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bb7a570ce41e7c238ea10ff0dd648037227bd74398f81418f76bc6576473004d"
+      },
+      "tests/compare/cases/forms.txt/enabled-subseteq": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "563a0dcb0a1917c9225b8a70c95d3602f46efa1c7d98ac8e15410a39ab4242ce"
+      },
+      "tests/compare/cases/forms.txt/enabled-subseteq-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6bcb8e8c8643b82133c6809ec0e4e74f1ade13574f3abe6de2731f64139103c0"
+      },
+      "tests/compare/cases/forms.txt/enabled-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1d4cfb1a53ad47b484d63701e750fb23e14f7a18ffb225ee1fbf409f88222d64"
+      },
+      "tests/compare/cases/forms.txt/enabled-unchanged": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6f36dfa5414be56f2f83072a50ed275c1f50f6c9d6231219cd353810353e0544"
+      },
+      "tests/compare/cases/forms.txt/enabled-unequal-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b45f90b47aa77e2a71c02ca93d13600626a224316190c73592997e90b310dc43"
+      },
+      "tests/compare/cases/forms.txt/init-assert-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "63a6ca1485b2ac4b1893d01e8164a7ee2e0c31bb2268c2457a9ffb402d0d8617"
+      },
+      "tests/compare/cases/forms.txt/init-choose": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "176eb7eb7fee0f935c3eb11c7e44dd3e4b88880adb55aa804e525760ae67c531"
+      },
+      "tests/compare/cases/forms.txt/init-enabled": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5e5a13b3d2d7a651243d37f8b50c75ce1a1b8bdd55c38b2ce436817d74503879"
+      },
+      "tests/compare/cases/forms.txt/init-equal-after-same": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "593fd55752bd4e0cd0df6f4e489037c18f43e452bed63dcf9ad29b641ba9e0d1"
+      },
+      "tests/compare/cases/forms.txt/init-equal-other-first": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "406fc50c79edf460b26323c91ae7bdfd4c85f8884d317a291d7a29ecbc84dee9"
+      },
+      "tests/compare/cases/forms.txt/init-equiv-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "de8f494980ea9eae60766d0281699dc1a8e8411f17af0fa79632d1fb8fdddfaf"
+      },
+      "tests/compare/cases/forms.txt/init-exists": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a559933e8f0f573322a0566f71eefc41f64b74caa44159828e1a175969f03dbc"
+      },
+      "tests/compare/cases/forms.txt/init-exists-tuple": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e20e743ed795632b3cb26260935e5194e8556700c14a0fab3c842091eefa6c17"
+      },
+      "tests/compare/cases/forms.txt/init-forall-empty": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a582547e99674f8b2a34a28e9d49d0fe24ad05c0ae0fd6ef0988a4acb0d44398"
+      },
+      "tests/compare/cases/forms.txt/init-function": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "15528e14f38183aee202e4f375487125edcbdd184691f025bf43bdfd5c8f6854"
+      },
+      "tests/compare/cases/forms.txt/init-function-except": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "54f0ce4b0001a2261fd7f2fffcd2ddcb377c1d88487fa53e806bbd92f4e5fd95"
+      },
+      "tests/compare/cases/forms.txt/init-function-of-sequence": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "26f3a2a8b6c2fa72fcb600786d11836fbba56aac4980a36df5ecc7436227eaaf"
+      },
+      "tests/compare/cases/forms.txt/init-implies-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "fd0830e43259a35419985a3282438d22454bba8e66d8090e87d9f1fb50ade6b8"
+      },
+      "tests/compare/cases/forms.txt/init-in": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "53618343719ff0b60fb65f2b1d352fd236b3f2b527d864188d49d004efdf778a"
+      },
+      "tests/compare/cases/forms.txt/init-in-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6fea492898fa6ec8e962acf79edd39b62ed123dc9807504a0616352aa7a82527"
+      },
+      "tests/compare/cases/forms.txt/init-in-filter": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "13163107ef529ec5cf9fec937bacf4739145ff52996ef5ea34f2f4211e641a99"
+      },
+      "tests/compare/cases/forms.txt/init-in-map": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0c168ec633dac7bc20a1b80006b1ae97c7402f1620dad06b200c82addd9a37ea"
+      },
+      "tests/compare/cases/forms.txt/init-in-nat-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "03e60c4d728f1333c39ee494feb6559b2cbfdf26f1f51a79f69f0dc07f4b52bb"
+      },
+      "tests/compare/cases/forms.txt/init-in-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7ea5ed54510d710c96f81f53a3e69dee2bb089532b3b92dfd5048ca70a94d49d"
+      },
+      "tests/compare/cases/forms.txt/init-in-union": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b0cd227ecb6eb26b7040946d2b4e45eba97ac08e6f68824fb110fd78a64b7250"
+      },
+      "tests/compare/cases/forms.txt/init-label": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2bf40c5675cefdd01fb69c8beee5c6f6c621b166e65bd631f1daeb79e4a6cf6e"
+      },
+      "tests/compare/cases/forms.txt/init-label-parameters": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d59d07ebebbe5423bc73a413ba0ae5a59d5a4374ef934551afbd370b2fc2f999"
+      },
+      "tests/compare/cases/forms.txt/init-lazy": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2d05fd6b51181c0ce49a285462c2f95ac63fed391cf995685c305850d19abab4"
+      },
+      "tests/compare/cases/forms.txt/init-lazy-twice": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f1dee56bf886582972e899925b205951361536d1a4f8d8f8afb4c9271518f460"
+      },
+      "tests/compare/cases/forms.txt/init-lazy-value": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a52ec7cc077261a78e809b2ae3caa1d449e4668c8ea75a90a316dcf60fab2d29"
+      },
+      "tests/compare/cases/forms.txt/init-let": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "98534145b62b8b6b1ffef1294a8eb8ac739cdbbfb0fcb95853ea1631421974e1"
+      },
+      "tests/compare/cases/forms.txt/init-let-function": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f8e782dcb58ba289e134189b58d4c0447fcfb9e0128023a86b7cec5e59e386f7"
+      },
+      "tests/compare/cases/forms.txt/init-let-operator": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0d5f33f18ae1a49a5035e7db8d81232a80701e915ad43f4a05469268b0167dde"
+      },
+      "tests/compare/cases/forms.txt/init-not-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "152bd1a94521b9632704b678cecdc9204b5123fe30aa1379f452e1873b0d14cb"
+      },
+      "tests/compare/cases/forms.txt/init-notin": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2eb01b208529579853a538eae63a08dcac92604821b606cf335eb8ce03dd70d5"
+      },
+      "tests/compare/cases/forms.txt/init-operator-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "47dce2204d0ee1ad927b2ebce81b0eab3b9122557aad54b2020c512931adde45"
+      },
+      "tests/compare/cases/forms.txt/init-or": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2b099383029b2ef7f6d12b69779a68c3e6178dc94b96310a83aaf1d7ff859697"
+      },
+      "tests/compare/cases/forms.txt/init-order": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4f2fe62099bfd172adc7b97d8abf893995a4d841a6f36c488807881e7d504de7"
+      },
+      "tests/compare/cases/forms.txt/init-print": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "34ebfaac8feb6b6b3ea2cea3df7416277bc4094b014e44765034da6ffc0fa430"
+      },
+      "tests/compare/cases/forms.txt/init-record": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "67efe3d724a7b27fc7d30715b4387a4381a992aa479eb905328d856168782c31"
+      },
+      "tests/compare/cases/forms.txt/invariant-assert": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "4d2c35fc07e4a024e5e89e90db01ba733e9885ed9fb4ea0d84aef4dd348d1b9b"
+      },
+      "tests/compare/cases/forms.txt/invariant-assert-true": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "b99bd2145b2ef6c69b94c085cd68dba6c020df0b69625eceb2130e20f7aa1d72"
+      },
+      "tests/compare/cases/forms.txt/invariant-case": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "426df36c758983825d3620a07e1a06ace00b547e576fdbf185d1e6eb006a6040"
+      },
+      "tests/compare/cases/forms.txt/invariant-case-both": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "eb4fc4edb5c8dc068b23aeae890fbeee646e0ba83cfd9a867bc3305ffb6eebb0"
+      },
+      "tests/compare/cases/forms.txt/invariant-case-other": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0bac9416faee94cd6d9c5849b619d22f02362033ebbf89e5e9207dda5c829d78"
+      },
+      "tests/compare/cases/forms.txt/invariant-choose": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0b342b8993178213159febdf131ab2091941461cbaf3c1eaf877ed3568b4604e"
+      },
+      "tests/compare/cases/forms.txt/invariant-division-zero": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "7e26c1a6347bedbec4cf5e2e9ba93436e729140c3a2751d65524a2d6143ad34e"
+      },
+      "tests/compare/cases/forms.txt/invariant-enabled": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "b170caa8ec7a026d15ae20e4e609f5bc038f2337835ede7b682005aa2096d1ee"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-after-kind": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "62c35d9c07afc410edf022b71422461988ba9061eca5a92a0675a0aca37bd4c8"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-after-other": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "9a41f247cd39ae20a77016caf5466d335d28082296578ecdb16e3153f2e3174a"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-after-same": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0c6aeb23be5290dc707337bad395d9b7ccb30cea81fd2cb770203124cef0d272"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-each-other": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "34b1759ffd517f7368fa7386d61338f3956b8eaa5957e4863cb375a5a91e5099"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-other-first": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "d33578bc34532e73cc7ec6cca864e21a23fb6ff44e5d11e49988febfcd097f99"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-tuple": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "6f52bac2a03c33551a4974bb820937aecb0911f53dd9f07a4cbac0d91e4fc66e"
+      },
+      "tests/compare/cases/forms.txt/invariant-equal-turned": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "3ae8d9e82861b992a8a10d5548ed2599e2b2e9c12183eac7cabd5ac6282559d1"
+      },
+      "tests/compare/cases/forms.txt/invariant-equiv": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "405d69fb148d1c002ed018f99c14cf6ddbe9586539cb14d007e878a8eac68917"
+      },
+      "tests/compare/cases/forms.txt/invariant-equiv-after": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "37fa8811fb9c1a5ca3b3819c9e3f7e96d02eca76f64edf43c09185df753dc8b2"
+      },
+      "tests/compare/cases/forms.txt/invariant-exists": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "eb27e1f2b92fa1f481cdfa989da74f87c261b44060ac2a02da02b6dd7eed454a"
+      },
+      "tests/compare/cases/forms.txt/invariant-exists-empty": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "a515284de6af9d34873b19625b83b8f8ce66512f474ab8373889c7bd44bf7511"
+      },
+      "tests/compare/cases/forms.txt/invariant-exists-tuple": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "c2e6f314b90f38fff185d56c9e60df51baff30d6521f18a6a179b27d65d31b0f"
+      },
+      "tests/compare/cases/forms.txt/invariant-forall": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "77449e657d006b7565a4d81aa97a9025b7edfce62455602faf3b5166f2611e11"
+      },
+      "tests/compare/cases/forms.txt/invariant-forall-empty": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "fc7ea4084a2c4649bfc9ed858050b11840710bb52e2a6818d7ed2e3ff8f6a3df"
+      },
+      "tests/compare/cases/forms.txt/invariant-forall-two": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "4518d56e691ff9b62f1d5328917f8062ff15f10611599091493dd4f732f184c0"
+      },
+      "tests/compare/cases/forms.txt/invariant-forall-two-contradiction": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0491b71215179104603de79e8fa3f5ffdeeb8dc017184779f4dd30c91822f262"
+      },
+      "tests/compare/cases/forms.txt/invariant-function": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "429183839b47fe716a89e8d0435f7e72fe2ac54a78fe13da7c433129eccd6d2f"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-except": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "4448b2abcb6cc2c9d99e13217143849b65af36be03ce6589cce659fa1911b6b3"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-false": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "d743c279b2768a7486ceb5905c6094c5e0ad73a5259e28470d3584a7661d54c0"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-lambda": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "20fe827c70baac8a2105451e64815c176080e70df4299b186dca203dcc8edf31"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-lambda-except": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "7f92824b49e1fc5410deebf3480baf42c9f099f8342241587837910248d00992"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-lambda-tuple": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "511e2f248314be6c5c84a765041adbb25c0a33cf2e9deacd7ce9aa38610bde17"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-lambda-two": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "e7fc1ce1d68184c1eff0ae52d5b936d7497e6c90e9fee6fac99822fa9b761780"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-of-sequence": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "1101f0c6e70e5e9576c5ff697fe6c2807bbb1b57c9dd4c70a0a4c460cce2b24a"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-of-sequence-outside": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0e9d62cd9088f6e12a8ee1cdd86677e04c2568edd7cd2fcb5d86d202452ffa3e"
+      },
+      "tests/compare/cases/forms.txt/invariant-function-outside": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "7ff66aa1413f35db198046b11f9c89205799dd0d65863d374cd32f9277f745d7"
+      },
+      "tests/compare/cases/forms.txt/invariant-if": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "c4c9ca05a790a762773b2b137946c38f04bfe631c718a9fdf15643d399406cfb"
+      },
+      "tests/compare/cases/forms.txt/invariant-implies": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "fda50091b64e645cf2ecb60550b2faacb6d14864c0762ad8d2e963e8d774c28b"
+      },
+      "tests/compare/cases/forms.txt/invariant-implies-false": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "1ecafe13c3c4d97a33911909bbc8f540d7ec1b74ec207cc7c9e9fcdcebf07f14"
+      },
+      "tests/compare/cases/forms.txt/invariant-in": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "ccec4bb9d7b3737c575dc2afb1c8facef4e6effe78f93febc7a1c2d8e50d97fe"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-after": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "ae86242e0840a31f5299351184b5d64591d42f191eea60512db22c85b1593c9e"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-after-outside": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "23f6ee09e1e029f27a56ac43fa12751530f95fa3bfd5bc5fc0a12ec685da7336"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-filter": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "eba2dbc497fa71825787c898e6d7fe7e09cb11a09bc25506bc45d239e7faabfe"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-map": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "b2ef5baa7ac3976bbcad1fa2eabf27ac7570c26ec3c78e90e8ed928625242153"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-nat": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "cc8adafc69f1b79e01592091dcb139259a1ae3ea72b82a9ed1bcb18813dbf6cf"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-nat-after": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "b6636d9beb63a9161e5029d514a1b3de11aa6d363451232d40996b97cdbc69c2"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-other": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "ef7de64c783e38d361370a206c2f052145b8939bf269e4f52e5d02b9baadd894"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-other-false": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "14f439cb697a96325cf643a9d3f13d60004802402ba06141939a1b268b9cf4f5"
+      },
+      "tests/compare/cases/forms.txt/invariant-in-union": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "429a1d3e44eddffff0338eab29d06855ace50a6dae541e1c59816fd447a2548e"
+      },
+      "tests/compare/cases/forms.txt/invariant-label": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "5d8abd8f964faeac63aba4b35e232e2dd65c6ba22b51d02351514d63d48c2684"
+      },
+      "tests/compare/cases/forms.txt/invariant-label-parameters": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "81141ed5a607e87afcad205da260334e7f2aed640f33821d069fec4efaae3778"
+      },
+      "tests/compare/cases/forms.txt/invariant-lazy": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "3851ebf4d6d0e05678cabfda90a6b314b38f2f57e07944628012695dca33fc3e"
+      },
+      "tests/compare/cases/forms.txt/invariant-lazy-twice": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "0a140d9a4ee8b94770da4216a04fe5ee3e8916d7980a382e1730f676b6b888ca"
+      },
+      "tests/compare/cases/forms.txt/invariant-lazy-value": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "a986b77db0be403a5af6371608255637b4fe56bb5bd797b090575aa1f5246b16"
+      },
+      "tests/compare/cases/forms.txt/invariant-let": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "e3a925c7937a741bab0e881ef6090d9136bc4c5fb0e0e50f213449281d9442ee"
+      },
+      "tests/compare/cases/forms.txt/invariant-let-function": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "206547ed1d1a1d7a4ec294ec8e0e9214d9b8a917736373c5064b72d0ca12f8b8"
+      },
+      "tests/compare/cases/forms.txt/invariant-let-operator": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "ebf8c4c7a7cd2db5e942dfad8650f679ddfc7da08f6ee1cc7fed981a774e0ef6"
+      },
+      "tests/compare/cases/forms.txt/invariant-missing": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "de97c1f0518d01334c285f9abfcf5c0753cdec9e1905078439b8cc37d4375519"
+      },
+      "tests/compare/cases/forms.txt/invariant-modulo-zero": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "7f4caae4c59c0042cf38cb077aea272430cbd9c238e1bc4763df6751032ee445"
+      },
+      "tests/compare/cases/forms.txt/invariant-negative-power": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "9d41953d127224ae3c7ca894f31dd8be4d5b2409284e308cda338e4026a5d298"
+      },
+      "tests/compare/cases/forms.txt/invariant-not": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "e7af2387028bb080b792d98f5bd5151ae54cab1b51a19745d760c4061978bca3"
+      },
+      "tests/compare/cases/forms.txt/invariant-not-after": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "13eef8b04233882baf91bdeec9cf1475e8c7cfbd3ec1c505f69cbc4704c5b413"
+      },
+      "tests/compare/cases/forms.txt/invariant-notin": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "9c995cc90cc3110964e5c3639c03f19aca50224b11ce64a8350473566d5a5a44"
+      },
+      "tests/compare/cases/forms.txt/invariant-notin-first": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "d0cde7821d8de9173041bbcd1d06db6262f173b22d24809a71dfc38412535f7a"
+      },
+      "tests/compare/cases/forms.txt/invariant-operator-action": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "866bb1cf42f8b64d3bc78f6b0425afff268623d3061ddbcc677ae2cb88076f07"
+      },
+      "tests/compare/cases/forms.txt/invariant-operator-true": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "8a46b4179c519dff945072255b6d26bf50f2630274f6f7230c868f52e3f27b44"
+      },
+      "tests/compare/cases/forms.txt/invariant-or": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "618fedfbe06bfe1d835c231272cfa102ad70102aabadfc260544d11fb794b860"
+      },
+      "tests/compare/cases/forms.txt/invariant-order": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "d5673dcda4b2792c8478f2bce4bf8a7565ee44a3b480334f8aae8c763effb624"
+      },
+      "tests/compare/cases/forms.txt/invariant-order-string": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "6cc3bfc0d9e43e82b77e966da1c1ad575c817b9638e00f931c74563c6d2197ac"
+      },
+      "tests/compare/cases/forms.txt/invariant-print": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "27f15831a8d85d11def71308254bfb7759c233189befb0a25e4503b0ed4dbd40"
+      },
+      "tests/compare/cases/forms.txt/invariant-record": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "c61faa0429c8941b368c592c07a5a9796b184a5959e0eaf7070185bf73dd105a"
+      },
+      "tests/compare/cases/forms.txt/invariant-string-compare": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "24b24879c00bc562a34286bf65089bfa1b4592784a5c7874ce49b6a74b8d0e26"
+      },
+      "tests/compare/cases/forms.txt/invariant-undefined-order": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "45359d9b7ade4ddbd1a1b4d6e40e1c94a882ac0112e6d4439147caf755e979f2"
+      },
+      "tests/compare/cases/forms.txt/invariant-unequal": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "c803f089d8598f452ecb98fa373339ba6e4f39aa82fe4e97b100bcfb68ba01ef"
+      },
+      "tests/compare/cases/forms.txt/invariant-unequal-after": {
+        "status": "witness-match",
+        "exit": 12,
+        "sha256": "a2b984756c72797c3889c733f84c015365e29d8766b86f2a2336607bbda67498"
+      },
+      "tests/compare/cases/forms.txt/live-false": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "12d8c3effb4dab8dbce00d011920690e913668cd9060c584d26c20d5d73abfc5"
+      },
+      "tests/compare/cases/forms.txt/live-label": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "7d7d566e07c42c52d9ce7ef41e3aafa3a9438ddbd759d30fc15c2243e41b0424"
+      },
+      "tests/compare/cases/forms.txt/live-lazy": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "79778977f75ebe243cf8b57f495957f0d6d90ea4490571e88f8564ae15b05f1b"
+      },
+      "tests/compare/cases/forms.txt/live-lazy-twice": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "c3b1ed9d8fd0b7dfd49eaa0e72a4e4972704591402920c5d0c8c259a65980711"
+      },
+      "tests/compare/cases/forms.txt/live-lazy-value": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "e0b590ce44078a9c8713c9a8d215a55c491dca41506ac9b0349b269c12419d49"
+      },
+      "tests/compare/cases/forms.txt/live-let": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "9bad2e3f8be32d67d32e5b55373344c5e271fe375b0e47f3568ce393b1af5d69"
+      },
+      "tests/compare/cases/forms.txt/live-let-function": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "ba80c1b67200684d56293654ed5d3758b7fbb5de595272a426425f4a1fbd3748"
+      },
+      "tests/compare/cases/forms.txt/live-let-operator": {
+        "status": "witness-match",
+        "exit": 13,
+        "sha256": "acc631ce31bdf01725028dd51842a447dbf8953571425ff450b42eb72f08c27e"
+      },
+      "tests/compare/cases/forms.txt/live-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "af3138eb928826ed38fa6160619277d484380ef17e39d1e4f9dc0657a6a3ab31"
+      },
+      "tests/compare/cases/forms.txt/next-assert-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "19dc29d125d7df2f2353277b1dcd76f96af1b27e6882aa691909884daeb918fe"
+      },
+      "tests/compare/cases/forms.txt/next-box": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "387f6710e7a9ccfc66ce4c0d77d60e4438364879e25f4ed6c17f7a5bba49d1cb"
+      },
+      "tests/compare/cases/forms.txt/next-case": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8ea9b2003996d319e937dc5bf72c38db04949f0cbc26ba2925542f92f5e700a9"
+      },
+      "tests/compare/cases/forms.txt/next-case-both": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cc1c8d6ec354451949f65bcc6c96053b68405d7cbc5920f04ae336297023dbe3"
+      },
+      "tests/compare/cases/forms.txt/next-case-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "23645e6d18aa4218cb8dc4375270220eea83b61b5726e1aeb64848d63e3700a7"
+      },
+      "tests/compare/cases/forms.txt/next-choose": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "82d20c8878c322ad943b0cddb255df45897e99756066a4aadbcd0d5d50dc779c"
+      },
+      "tests/compare/cases/forms.txt/next-enabled": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8191b4badf288940de9d33fc8d0b8af6836f571bb8aa44af61f658bb981681fc"
+      },
+      "tests/compare/cases/forms.txt/next-equal-after-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "703d49aaf1b6d09703c2fb986d54cf1c57fba89602e2d874295ec2e32a9e4a52"
+      },
+      "tests/compare/cases/forms.txt/next-equal-after-same": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8cda0ff8d82fc17fbdff1f6291693b75b19cf02dd77b4fe81602b21063b2ae39"
+      },
+      "tests/compare/cases/forms.txt/next-equal-other-first": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "45da312acde722645db814fea9749cb6187df8e7d914872470c4be2438aefb75"
+      },
+      "tests/compare/cases/forms.txt/next-equiv-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "756610b86ddcf79c3c80b84d9196c5379bbd59d9dfc54004bd92d7011e49a13a"
+      },
+      "tests/compare/cases/forms.txt/next-exists": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4fe5532b5d6438eb2109febeeb0ca9ab05bf031bd2b837ff6989451b055c3120"
+      },
+      "tests/compare/cases/forms.txt/next-exists-tuple": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ca3f2f36a152ca2060b0bb85cedaa2494c9301ce63998acde550707efe4b0f4c"
+      },
+      "tests/compare/cases/forms.txt/next-forall-empty": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "571b1610c9af48ab0581c53ec084ba639664f9fe1fe25c744792d1e782381217"
+      },
+      "tests/compare/cases/forms.txt/next-function": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "80a340803e296e53ff770c6fb8c2a673ea57f5dfcd510cc2a3c8d92bf5d1fc3e"
+      },
+      "tests/compare/cases/forms.txt/next-function-except": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "04556665279bd001f9b262f77d818480d0494a5ff24986704dbbf70eeb90054d"
+      },
+      "tests/compare/cases/forms.txt/next-function-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "235783b6c443d57eb724ffe5f8b93881786ce5da4baea9f945f11fa440b9f342"
+      },
+      "tests/compare/cases/forms.txt/next-function-of-sequence": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a7c0b6a508631cb2ed7466fdc906bdfff51c2dbd0273c0ad03f83c08c9e8c5e2"
+      },
+      "tests/compare/cases/forms.txt/next-if": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bfd69b220b96589a4eff08d709bb60094d57f4a481ba1e136205ae2090df1adb"
+      },
+      "tests/compare/cases/forms.txt/next-implies-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f573de9812ff8f749017c700f4131a258122339597141f35d873a0c91609197d"
+      },
+      "tests/compare/cases/forms.txt/next-in": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "52e57caf76d101e966e6078335482ec6a15a0666bd3f8059cda7d5d276ed21db"
+      },
+      "tests/compare/cases/forms.txt/next-in-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5d27c7c4415d6a46df739b46c65333e31f428ac614bd9347fbe6abef4cc0dced"
+      },
+      "tests/compare/cases/forms.txt/next-in-after-outside": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c91a16cdeee57002a156d0674799f04c58775c9d6966c2efae6a8f78645f6037"
+      },
+      "tests/compare/cases/forms.txt/next-in-filter": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6e278b4af6dc8b09c3cea2a266f31260fe770557c26a209a9294984ddb369c53"
+      },
+      "tests/compare/cases/forms.txt/next-in-map": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c289063ed9ce05e009b9b11e0ad717c26d165680a2d1a3ce41265f26209fe32c"
+      },
+      "tests/compare/cases/forms.txt/next-in-other": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1741fc2c2c6736984fa61b4f5639ec22adfecb25c03736fa21828d693689fd58"
+      },
+      "tests/compare/cases/forms.txt/next-in-other-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "21948121872d87d326494d71dbe3dded2b983e4433bf5d50b8a9427f3c329083"
+      },
+      "tests/compare/cases/forms.txt/next-in-union": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e7793059bb7e0d08f51499eece7d7392c482c7e70f2a72435fb4f174e20fe55f"
+      },
+      "tests/compare/cases/forms.txt/next-label": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d3fc1650f9bb493e9b57a8548b760cfbeaee7c057fd2cb0cf2ca53bf0bf20510"
+      },
+      "tests/compare/cases/forms.txt/next-label-parameters": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ac4f54fcc1f0d2906d864cfcbf4305bc049731463abe441ea07a716da3c672a0"
+      },
+      "tests/compare/cases/forms.txt/next-lazy-value": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7628baea19d293ece44e674792d615be11f0cbde59e36bc7af31de6f42e33cdb"
+      },
+      "tests/compare/cases/forms.txt/next-let": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "383591edbffc1d5390cbad4f59394de5883c1c4216618eb972c592de0bb1de45"
+      },
+      "tests/compare/cases/forms.txt/next-let-function": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e8bc40b75085363afcdcaacca1b6c99559cbdede2c15f6431c32b1099d6a99cc"
+      },
+      "tests/compare/cases/forms.txt/next-let-operator": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ac7de48364eafafa8508286d6e86863ca62b7164fc3183a8672a356525bc3bc6"
+      },
+      "tests/compare/cases/forms.txt/next-not-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c507a7afc0767357038a86f7f0e93cfde562c235631fe320f104c15b45df0fcf"
+      },
+      "tests/compare/cases/forms.txt/next-notin": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "20d6b548603dd2bc4dfae7a3b1c973b3b6c78351a94236de6f1ed63ba4844b2a"
+      },
+      "tests/compare/cases/forms.txt/next-operator-action": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3cea6af7d9aedcc2de6abb86b3e2dc87e594f82a8cd45a327c29132e368e9a70"
+      },
+      "tests/compare/cases/forms.txt/next-operator-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c6e276a4372f68803d92df03aa037820d73086fae5256a63100d85e4af13b68c"
+      },
+      "tests/compare/cases/forms.txt/next-or": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d644bbb34db0d0a2d9b891f1e65f45710d89fe0de1064208f086977c04e5dd7c"
+      },
+      "tests/compare/cases/forms.txt/next-order": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dbd992e14e399d44f96f43f2a4eba63e32bd9b97b0d61921bb2813e03582c93a"
+      },
+      "tests/compare/cases/forms.txt/next-print": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c75d01c067caf37818b7dd5f777fbb1b4b666a11cfb25afb61298b334cc16c4a"
+      },
+      "tests/compare/cases/forms.txt/next-record": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "152df46540d044fa7ba8df72196f2ac730985b8bd49b23f7a13431b6a8bf9db0"
+      },
+      "tests/compare/cases/forms.txt/next-unchanged": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "496963c1a9586b16fb933117b4b79676ea534e1ae7cc5c2a8b3b6ba675678ef3"
+      },
+      "tests/compare/cases/forms.txt/next-unequal-after": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "905405faab987b595498b406b68ca8c372943a99e3d204b86267b4173d937d9f"
+      },
+      "tests/compare/cases/modules.txt/transitive-closure": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e466597192c64006855c5aa2d87f09e2add904e5c6c9979287158d02664232ba"
+      },
+      "tests/compare/cases/modules.txt/transitive-closure-number": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a5e401592b1527dd3b4d51d78f64b4c7f27f9b066a56e8e89f6059ea5698d226"
+      },
+      "tests/compare/cases/values.txt/value-113-1-0": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "71fe3309502a33d88adc66d6f5ddd40bf99da77835f4a86c17eb5b190aa3ab53"
+      },
+      "tests/compare/cases/values.txt/value-114-1-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bb1b01c14a452d3cf32b7bf8d34cf45d7e0367e979eefe6b0a5e0f319985518a"
+      },
+      "tests/compare/cases/values.txt/value-118-2147483647-2147483647": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0b78aca5d485930d06bdb55188133e26d7f09cd1ec394ce8d072542db38e5f58"
+      },
+      "tests/compare/cases/values.txt/value-121-2147483647-in-1-2147483647": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e461d2b6b01375892601e614c6763ce748b4cbb8ec1fc31ec71e8c456c9eeea7"
+      },
+      "tests/compare/cases/values.txt/value-123-1-2-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4b180adece9ce6eebf2f3d68d63686c36207f7cb6ff78a3f0969d701d3b58595"
+      },
+      "tests/compare/cases/values.txt/value-124-1-2-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ca94dc3e8844c21150d0977171c563dcb50d28d784837c02273e5ceccbf98918"
+      },
+      "tests/compare/cases/values.txt/value-126-1-2-subseteq-1-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "193dba7a47bb795ad3c2b157f98405e0b2597f9f050a8c00247d6fed95ebfb0f"
+      },
+      "tests/compare/cases/values.txt/value-127-1-2-subseteq-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "410fa741d714a1228595d3130af729e4a8f64e27f734f568afab050040e43dba"
+      },
+      "tests/compare/cases/values.txt/value-141-1-in-nat-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "53c0c1d45bcf9ae97cf8ba0e5032b0bb6e5fb0260527a5bf4ad675c32955cec1"
+      },
+      "tests/compare/cases/values.txt/value-151-1-in-subset-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d19c97d523494453aaa0f12599c0a2c3ba5905fd09a01939b7cad070c4f43832"
+      },
+      "tests/compare/cases/values.txt/value-152-1-in-subset-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "bda3b25297e16bdb80955f3f544a6a56dd2e4c31e6c7b844b5aa154bb2016836"
+      },
+      "tests/compare/cases/values.txt/value-154-subset-subset-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ebe58ded5a7b3ec2ab04a5e1cd6601c226764358aae47f9f2f82ddf5ec04d766"
+      },
+      "tests/compare/cases/values.txt/value-165-true-false": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2c704d520739e4a9e57f827f2e147d5e3e9f9019514f31c773508d2c458faeab"
+      },
+      "tests/compare/cases/values.txt/value-166-a-b": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0f7de46cd17c91d17b320ad829c80c9b466d4a95f82006ecfe08db516ef54d37"
+      },
+      "tests/compare/cases/values.txt/value-167-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6ccce2ac85c777d2e34e9fbeca701dac59fdf55385a9af4bd4c4a7391204203c"
+      },
+      "tests/compare/cases/values.txt/value-168-1-2-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "40eb6fbe037021ae163911305dc38953c1c45eff84aa08595356a4938b75b1e5"
+      },
+      "tests/compare/cases/values.txt/value-192-": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "27a9e68cea01a3098717affbf203f1cf2e71e610f4b382c5e26d816b29f3e2a7"
+      },
+      "tests/compare/cases/values.txt/value-194-i-in-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0d2c53e3ea3f91bfb9d9ff2a6b7a820ec2c1f075d7b0698f5d4c69778a9a2ddc"
+      },
+      "tests/compare/cases/values.txt/value-195-1-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1d027ee74447f980eb606c3f9735e89420c7c18afa50344a128ec1b042c81e08"
+      },
+      "tests/compare/cases/values.txt/value-198-1-2-2-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2564578176e1c25547b13c0127727bde6fce1ba09288da7952f499d918f9356f"
+      },
+      "tests/compare/cases/values.txt/value-204-len-abc": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8372e3f2c6fa88d8b48eecfcb3fc2f58c82f2e65c8dbd56cfa8c433346122376"
+      },
+      "tests/compare/cases/values.txt/value-205-len": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9864ab97089e8c97e57044b03a22ca1b2887690435cf4b2d005ce6742624b270"
+      },
+      "tests/compare/cases/values.txt/value-217-a-o-b": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2ce85f429ae57aaf18288539f8a562553664b3797269cdda4ada93c19582de70"
+      },
+      "tests/compare/cases/values.txt/value-221-subseq-1-2-3-2-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3c52a7733adb41f249891240dd6df65300eeba84d24c0a3559f88cbc74c934cc"
+      },
+      "tests/compare/cases/values.txt/value-222-subseq-1-2-3-3-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "15df5edc55b191565d52b054322b15777079f1cb3ddae9e829681bc78026ed9b"
+      },
+      "tests/compare/cases/values.txt/value-231-selectseq-1-2-3-lambda-i-i-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7c336276e450a3e913bd4672ced61446ee6e26e3acca27af16207ccfa4517f7b"
+      },
+      "tests/compare/cases/values.txt/value-237-1-1-in-seq-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e739f1aec1df524a7b2689ca8a0f9923e9c73992056355afd4c63557e8f39295"
+      },
+      "tests/compare/cases/values.txt/value-238-1-2-in-seq-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "1b39edb4e7ef5cb50eee2c2fe131e029efb83188feaf9c6c68e10d1cad3e6767"
+      },
+      "tests/compare/cases/values.txt/value-250-cardinality-1-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ba3c105186a4e2916461678a1460ab04b76243f26d013de015939c64d3766107"
+      },
+      "tests/compare/cases/values.txt/value-251-cardinality": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e86c8c990abda382f4bb3594bc20e5f80b92953ebb609a7b1cccfc2eb54dd666"
+      },
+      "tests/compare/cases/values.txt/value-252-isfiniteset-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ce86869ce8ea7a2487977a2e15562a5f82771ac04cf1c302b419d07de56d2a8c"
+      },
+      "tests/compare/cases/values.txt/value-254-isfiniteset-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d62522bed596c73cf84275a92a5282c891fa8056a88fbf0d3a1fdd3930a73f62"
+      },
+      "tests/compare/cases/values.txt/value-255-isfiniteset-subset-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dcdae153478dd9becc01ad6a2761e446954839651e9e8e3de0d3e4e56c0e2baf"
+      },
+      "tests/compare/cases/values.txt/value-260-isfiniteset-string": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "21cadd283f75564ab8b23b68b646aabc3cebe37cc266a791939ac091fba7acdc"
+      },
+      "tests/compare/cases/values.txt/value-265-4-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "351470612b50ee61e925fa087432622b6b9f58351a811ecbce7748f449e79326"
+      },
+      "tests/compare/cases/values.txt/value-267-4-div-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "de976d0c8a0a7fb85dad3c1e6a112691bf6199b8f62a6f4fec762befdf159ebf"
+      },
+      "tests/compare/cases/values.txt/value-269-2-30": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "37c833a7ece9577938f337723b3161fff3a6a00f81fea247eee5db893f011e2e"
+      },
+      "tests/compare/cases/values.txt/value-272-2-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "357fb457ef1f7292bc0b70eac4500736e50bfba1de667ee3d3e4ce198953760e"
+      },
+      "tests/compare/cases/values.txt/value-273-0-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "729c0af56ae9e95d2acdb6e7bd2db7ec84e4e634cf8f9dcdac9d188e5d219445"
+      },
+      "tests/compare/cases/values.txt/value-278-2147483647-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d0997edfb37384b8a6c11222386bec20f41d2ff4b6314aa93c21cb518cf3b990"
+      },
+      "tests/compare/cases/values.txt/value-313-case-false-1-other-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "84c8a717a9a2401990086c9d381d0400bc0c40df3b702b43c5fcd85f0398ee86"
+      },
+      "tests/compare/cases/values.txt/value-320-a-i-in-i": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6fd3f3f589a5f734e7b78d9823fcd92e16433d39cf90965094eb8acb72460901"
+      },
+      "tests/compare/cases/values.txt/value-321-e-i-in-i": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0c409e817a69b200e8de1f849804c4995cfafc8715d1426827bb5ea59b63182b"
+      },
+      "tests/compare/cases/values.txt/value-322-a-i-j-in-1-2-i-j-4": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c2193ed4cb02fa1600dc556fce961c0fd982900a5ba6dbb3e0dfb49816492646"
+      },
+      "tests/compare/cases/values.txt/value-323-e-i-j-in-1-2-i-j": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5c9ed07e1bdd273ca06f7d6eab579169b002c295bde93c99d27bf1525f7e187e"
+      },
+      "tests/compare/cases/values.txt/value-330-choose-i-in-2-1-3-i-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e3ebffbd98e443aa1419553433ff0abb671d0119c7a12b551d34a9575201f40d"
+      },
+      "tests/compare/cases/values.txt/value-331-choose-i-in-b-a-true": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "59adaebdf0a1f6f1006d6f71bbf857acb58fa1e1086482a1a915f27b05007958"
+      },
+      "tests/compare/cases/values.txt/value-332-choose-i-j-in-1-2-2-1-i-j": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "153f4d2c443db455d20a7e760062ca79bc25f7151acd2736b2f983ee7b786b28"
+      },
+      "tests/compare/cases/values.txt/value-337-1-in-i-in-nat-i-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7560b213955323947d3378e01b8b4ad1ce5f79efead11efbfd6368fcc585d064"
+      },
+      "tests/compare/cases/values.txt/value-338-3-in-i-in-nat-i-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "53b382e3deacf3569aa1d90fd5af27289b02245d927c93a7e6350e72b1eabd3a"
+      },
+      "tests/compare/cases/values.txt/value-339-3-in-i-in-nat-i-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7047514a200a68a4d6e0f5c6544048049659c0180c3aac8de0939f353cf8e240"
+      },
+      "tests/compare/cases/values.txt/value-340-i-j-in-1-2-i-j": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ceaf110beae0b4d1569aa6e15270ff83cd2af938dc98fd36aa9c2d586d0715e7"
+      },
+      "tests/compare/cases/values.txt/value-344-i-j-i-in-1-2-j-in-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "15a12b3a4c0e3277377bdb8c5457836727216813769e382496efa5b6388b3084"
+      },
+      "tests/compare/cases/values.txt/value-345-i-j-i-j-in-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7abde5f387576415e4f6444dc9d9412c98d0613c5f7fe09a801745f528edc469"
+      },
+      "tests/compare/cases/values.txt/value-347-i-i-in-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f9f517f92221bee064426e96236e8bf546b98a07f025f6bd3523b65f6a346682"
+      },
+      "tests/compare/cases/values.txt/value-349-a-1-a": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "18ee289aea0b55a5679971db39a5657d08c9fbd0496fcd863da1f5ea7d5633d3"
+      },
+      "tests/compare/cases/values.txt/value-350-a-1-a": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "175b4dcbe87fb322adce05299064e8ab5484a5343468653ae32867b3101a3f57"
+      },
+      "tests/compare/cases/values.txt/value-358-a-1-except-a-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2f3b1007698bc15635849af8964feb32d1489363f93ae0faaaac0805af79833e"
+      },
+      "tests/compare/cases/values.txt/value-360-a-1-except-a-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "17afae41d67ed39d2ce369aef88260e0d7e841b5004e892d8d35c2717094e01f"
+      },
+      "tests/compare/cases/values.txt/value-362-a-1-except-a-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ed32e3fba8f7d4f530bad559a581454a46441f46c461315614b0050ad103da8c"
+      },
+      "tests/compare/cases/values.txt/value-364-a-b-1-except-a-b-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3eab436a8e1df7b6692fd92e6853f1216f7b047769b2739c506c58e77bcb5846"
+      },
+      "tests/compare/cases/values.txt/value-365-1-2-except-1-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ae07ce9fb3ef1cf4e0f5c0e2ea26224fdf2735c53d18e12149ab9a6bfa26c2fe"
+      },
+      "tests/compare/cases/values.txt/value-370-1-2-3-except-2-1-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b6d831942a4ba171f4b1fca9f7a1f5fb85e1c6d3d77f164cf404ec75766b9567"
+      },
+      "tests/compare/cases/values.txt/value-374-i-in-1-2-i-except-1-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "f257e06de0d927d7d5bfb8859720cb8b4fa65413d97993b9759a4f75193a7469"
+      },
+      "tests/compare/cases/values.txt/value-376-i-in-1-2-j-in-1-2-i-except-1-2-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7c8a18f69f0fddb068cfca66fb58b289f5c87b75b5d40d733cc04afcc8cfd898"
+      },
+      "tests/compare/cases/values.txt/value-378-1-except-1-2-1-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2d3e9cd405f2969b8defcc2cdbf9c7bcff585d781d8828b85e45c5222eec358f"
+      },
+      "tests/compare/cases/values.txt/value-400-domain-i-in-5-3-i": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "efd5f0f6d9ae4f5f71cf4923df625f09d7dd6c0b9484fd752f82dbe08da602db"
+      },
+      "tests/compare/cases/values.txt/value-401-domain-i-in-1-2-j-in-1-2-i": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "eb5d69da9fe3b4149f9ce9ea8f9f8f3cde4d26d1c25313a1ff865c3b236756a7"
+      },
+      "tests/compare/cases/values.txt/value-422-boolean": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "42448d329782c39417ca5bff7794cceba8eb97282148d659688434a408ea326d"
+      },
+      "tests/compare/cases/values.txt/value-424-true-in-boolean": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d4cf809220aff340e74594913fddafcbe1896ba9c824bbdcd66a9e1fb42356a4"
+      },
+      "tests/compare/cases/values.txt/value-425-subset-boolean": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "269958c3d2c22e69d0b96e6ec08f4c774ef82f6161307fb25c0c182a99a7f727"
+      },
+      "tests/compare/cases/values.txt/value-432-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3239b15c7737e4c2b06dd82d0f6b99998b037c3814317ea668a6d33c865b7b48"
+      },
+      "tests/compare/cases/values.txt/value-433-1-2-2-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3d7a56828ee6034bc644f1695a906e1e32083c22edf4626750349dc5fd2ab514"
+      },
+      "tests/compare/cases/values.txt/value-434-1-2-1-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e31f5b8207cc41471fea9c0fd96e457c759e0827a4901b39804ae688d9fcacdc"
+      },
+      "tests/compare/cases/values.txt/value-45-i-in-1-3-i-i-in-1-3-i": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "0553cb6fd7b4d624645f0cb811b0b0af077c55a967914556a4f4c0ca08481593"
+      },
+      "tests/compare/cases/values.txt/value-451-assert-true-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3af3e19ba5a3d2d5269a8be21f5b1457a3fb17136e2830bfc241658abf8aeee5"
+      },
+      "tests/compare/cases/values.txt/value-455-print-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "590c6023b3b36440222c8933340321953f427f8decbf929cece6605f04c5aada"
+      },
+      "tests/compare/cases/values.txt/value-456-printt-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "e884486def65bc2c08035d60d335fa214453865e11e9984d5973b2c52c043cb5"
+      },
+      "tests/compare/cases/values.txt/value-458-tlceval-1-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "ad0e4b0b1635d40df7cb5bfcdb26dd5cb10797e4549832dfa72fc943b971c913"
+      },
+      "tests/compare/cases/values.txt/value-459-tlceval-i-in-1-3-i-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6e4732bde1b3af2d80b7d7662569562f556e08fcbded24a9b19f4c71f6d8996a"
+      },
+      "tests/compare/cases/values.txt/value-480-settobag-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8ecf28cb4a1d585c9a3f7283a92f3aaee30f6a931b6e9e9e29f14290503cf829"
+      },
+      "tests/compare/cases/values.txt/value-483-bagtoset-settobag-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a24a8b5c84ac81e6c2eeca9745c9c0ffaa808fcd0cd67cfadffc9c3af43ac878"
+      },
+      "tests/compare/cases/values.txt/value-485-settobag-1-settobag-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6da14a0c8d786636f489912268f2be243020a5f36dd8e41666ea3c90309a3d14"
+      },
+      "tests/compare/cases/values.txt/value-488-settobag-1-settobag-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "390e2d70182e8ac1c6b5543d559bdad7d3648572c2de338a651d1ef4fe3d03d9"
+      },
+      "tests/compare/cases/values.txt/value-491-bagin-1-settobag-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3c6ab0d4f815dc12018776c862541035b58ffe1e5380fcea74f3a0cdf210f3ea"
+      },
+      "tests/compare/cases/values.txt/value-493-bagunion-settobag-1-settobag-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d45ad17d0e1f96275a2d4cb12df595950e94eed8ebb158f7d5dd55aed265c714"
+      },
+      "tests/compare/cases/values.txt/value-494-bagunion-settobag-1-settobag-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "3b40d730f7b4f38a1368c000bd7fbe2dc22912ee30b3c6ca8015ceca63723643"
+      },
+      "tests/compare/cases/values.txt/value-498-settobag-1-sqsubseteq-settobag-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b0fdc888262d50d0b4b879408a33a8168231cf5a47d330d654c2555ff3283600"
+      },
+      "tests/compare/cases/values.txt/value-503-bagofall-lambda-i-i-2-settobag-1-2-3": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "4f3af3ffcecaacad48ec72f1063bee1bb8d5aef204c34cf4d71fc718d5ea1ef5"
+      },
+      "tests/compare/cases/values.txt/value-505-bagcardinality-settobag-1-2": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "427fbc75dccad23537281503b795823fd7a9fefec81f1d0589956cd13cba13e6"
+      },
+      "tests/compare/cases/values.txt/value-507-copiesin-1-settobag-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "37966ed063e7d57aaf8e2b7e2e3eded0aa5445a58720f3e19de76925fe68990a"
+      },
+      "tests/compare/cases/values.txt/value-509-copiesin-2-settobag-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "90b9dd1897cb0e876151b4cc34a84f1d9b6cda11ae603cf066a6b156b5da5b3f"
+      },
+      "tests/compare/cases/values.txt/value-54-huge": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "8a149117ed5113eb5cd38f99dc0f5a1940755f9bab116f0edb2ac737f03046d0"
+      },
+      "tests/compare/cases/values.txt/value-55-cardinality-huge": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "39ff9ef3eb0c21afef1022d52f1c66c0f82a3c70674a32ccd2315c3e390b21ab"
+      },
+      "tests/compare/cases/values.txt/value-56-huge-1-100000": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "9aa3751be37588a313b30800580ca0aa34b909269810500f53574712cfc1e5cf"
+      },
+      "tests/compare/cases/values.txt/value-57-huge-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "dd9593a82be16fb617c75573687d13f4d31b34229978a8ed0dcf502a04026f22"
+      },
+      "tests/compare/cases/values.txt/value-58-i-in-huge-i-99999": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "7f6056e8a6a2d4096a32630ade84dbb442f59b02ca712f4050a1d02d6aab8082"
+      },
+      "tests/compare/cases/values.txt/value-61-1-in-sub": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2891fb2078d045c42a801bfd6f255c4b3eb92a73888597bba279fb0e51267051"
+      },
+      "tests/compare/cases/values.txt/value-62-41-in-sub": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b3359360f7c19468d57a9bf762b12337228f37ec4363cf7765e1f0d67ecec30b"
+      },
+      "tests/compare/cases/values.txt/value-70-i-in-1-20-1-in-fs": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "cec34b169191a92af7f6f30fe8651bec1a9ec937aefdf3f821268678f5912cc2"
+      },
+      "tests/compare/cases/values.txt/value-71-i-in-1-20-21-in-fs": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "fcc0c59b4bbece99518cf01ccf346e387685aef2ba8bb89eff48863fc794be20"
+      },
+      "tests/compare/cases/values.txt/value-74-cardinality-1-5-1-5": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "d9bc1efe2b4935e8e356df6a648c34cb6fa6055bccfb769a58d96347a309204c"
+      },
+      "tests/compare/cases/values.txt/value-75-cardinality-1-31-1": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "5ea6ca026317ad8c050d0c81c487b39176ab1b6750f93ec11cca6c30014190f9"
+      },
+      "tests/compare/cases/values.txt/value-85-1-in-1-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c9c69bdb99bf2c2cc897bf3049fc0d37a39bf4a5117e700b9c13cc0a8b8450a7"
+      },
+      "tests/compare/cases/values.txt/value-86-1-in-1-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b8bc88bad9067ffeac2085b9db6ca1f03f98d7632d2649cb75ff1cb70928024b"
+      },
+      "tests/compare/cases/values.txt/value-87-rs": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "79210ee53dd6cad3e5e5f4bf877e21e3b1783403cfb17cdf1f42cf3d91da1328"
+      },
+      "tests/compare/cases/values.txt/value-88-cardinality-rs": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "2b1e16b4944f86998a0516518276a26681f78c542894fb2958665c49c39c3308"
+      },
+      "tests/compare/cases/values.txt/value-89-a-1-b-true-in-rs": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "c8c29ea97377cf071a70aaa9ee9ae47dc8da9b1c337ae98d5da96d2d631dd4bc"
+      },
+      "tests/compare/cases/values.txt/value-90-a-1-in-rs": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "b7fd69544c97479c70b318c4746cf54358c1ca22e6a412806ea3aca31e78339d"
+      },
+      "tests/compare/cases/values.txt/value-95-a-5-in-a-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "a9f16ce37f72967be2b14f90699742b06c375b0771a35a7bdc4b470616ad2d79"
+      },
+      "tests/compare/cases/values.txt/value-96-a-5-in-a-nat": {
+        "status": "clean-match",
+        "exit": 0,
+        "sha256": "6a36fb85e0fef272ffc0e2afee8d3dfdaac1488c1f61943c884a1f7f3bca5028"
+      }
+    }
+  }
+}

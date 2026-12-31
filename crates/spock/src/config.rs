@@ -10,14 +10,21 @@ use serde::Deserialize;
 pub(crate) const NAME: &str = "spock.toml";
 
 pub(crate) const STARTER: &str = "\
-# Defaults for `spock` and `spock check`. CLI flags override these values.
+# Project defaults for `spock` and `spock check`. CLI flags override these values.
+#
+# Next steps after `spock init`:
+#   1. Write a spec under ./spec, for example spec/counter.spock
+#   2. Run `spock` to check every model under ./spec, or `spock check spec/counter.spock`
+#   3. Run `spock skill` for the coding-agent guide, or `spock --help` for every command
+#
+# Every setting below is optional; delete a line to use the built-in default.
 [check]
 # Stop with an error (not a proof) after finding this many distinct states.
 # max_distinct = 1_000_000
 
-# Try GPU checking when eligible; otherwise fall back to the CPU.
-# Override with --gpu or --no-gpu.
-gpu = false
+# Use GPU acceleration when the model and machine are eligible; Spock falls back
+# to the CPU automatically. Set false (or pass --no-gpu) to stay on the CPU.
+gpu = true
 ";
 
 #[derive(clap::Args)]
@@ -36,11 +43,18 @@ struct Project {
     check: CheckDefaults,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CheckDefaults {
     pub(crate) max_distinct: Option<u64>,
     gpu: bool,
+}
+
+impl Default for CheckDefaults {
+    /// Prefer GPU acceleration; ineligible models and machines fall back to the CPU.
+    fn default() -> Self {
+        Self { max_distinct: None, gpu: true }
+    }
 }
 
 impl CheckDefaults {
@@ -138,6 +152,15 @@ mod tests {
         );
         // Zero has the same meaning as --max-distinct 0, not an unlimited search.
         assert_eq!(parse("[check]\nmax_distinct = 0").unwrap().max_distinct, Some(0));
+    }
+
+    #[test]
+    fn gpu_is_enabled_by_default_and_only_an_explicit_false_turns_it_off() {
+        assert!(CheckDefaults::default().gpu);
+        assert!(parse("").unwrap().gpu);
+        assert!(parse("[check]\nmax_distinct = 1").unwrap().gpu);
+        assert!(parse(STARTER).unwrap().gpu);
+        assert!(!parse("[check]\ngpu = false").unwrap().gpu);
     }
 
     #[test]

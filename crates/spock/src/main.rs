@@ -1,13 +1,15 @@
 //! The `spock` command. `check` (also bare `spock`) and `prove` run the same model suite
 //! (RFD0021): recursive `./spec` discovery or explicit paths, selection, one worker budget,
 //! and typed expectation assessment. `--ignore-expect` gives raw actual-outcome exits.
-//! `--json` keeps each engine's actual report as JSON lines. `trace` never grades
-//! conformance by model expectations.
+//! `--json` keeps each engine's actual report as JSON lines on stdout. Notes are
+//! separate JSON lines on stderr (`kind` is `note`) and are not part of the report.
+//! `trace` never grades conformance by model expectations.
 
 mod cloud_cmd;
 mod cloud_node;
 mod config;
 mod daemon_cmd;
+mod diff_cmd;
 mod dst_wasm;
 mod fmt_cmd;
 mod fuzz;
@@ -33,6 +35,13 @@ use clap::Parser as _;
 use spock_ir::Program;
 use spock_report::{Sources, json};
 use spock_syntax::Span;
+
+// Concurrent native float proofs allocate many short-lived circuit nodes.
+// Use thread-local heaps on musl Linux to avoid allocator contention across models.
+// Keep this in the binary so embedding applications choose their own allocator.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The exit code for an error in the spec, as TLC's.
 const SPEC_ERROR: u8 = 150;
@@ -82,6 +91,11 @@ enum Command {
     Trace(trace::TraceArgs),
     /// Find modeling bugs and state-space bloat, with concrete fixes and verification hints.
     Lint(lint_cmd::LintArgs),
+    /// Compare two specs (`.spock`/`.tla`) or changed specs in git structurally and behaviourally.
+    ///
+    /// Explores both sides exactly (COI+POR disabled), proves state-graph isomorphism up to
+    /// renaming, checks bisimulation/refinement, and emits verified trace or formula witnesses.
+    Diff(diff_cmd::DiffArgs),
     /// Migrate between TLA+ (.tla + .cfg), Quint (.qnt), and statically typed `.spock`.
     ///
     /// Converts `.tla`/`.qnt` -> `.spock` with static type inference and optimizations, or
@@ -93,7 +107,7 @@ enum Command {
     Fmt(fmt_cmd::Args),
     /// Manage the local Spock daemon (warm JIT cache, file-watching pre-warmer, OOM watchdog).
     Daemon(daemon_cmd::DaemonArgs),
-    /// Serve the Model Context Protocol (MCP) over stdio (22 tools, interactive model REPL, resources).
+    /// Serve the Model Context Protocol (MCP) over stdio (23 tools, interactive model REPL, resources).
     Mcp(mcp_cmd::McpArgs),
     /// Serve the language server (LSP) on stdin/stdout for editor integration.
     Lsp,
@@ -174,6 +188,7 @@ fn main() -> ExitCode {
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Trace(args)) => trace::run(args),
         Some(Command::Lint(args)) => lint_cmd::run(args),
+        Some(Command::Diff(args)) => diff_cmd::run(args),
         Some(Command::Migrate(args)) => migrate_cmd::run(args),
         Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Daemon(args)) => daemon_cmd::run(args),
@@ -355,6 +370,9 @@ pub(crate) fn json_stderr_error(message: &str) -> String {
     .to_string()
 }
 
+/// One stderr JSON line for a `--json` note. Callers that merge stdout and stderr
+/// must parse JSON lines and ignore `kind: note`. The actual report is the unique
+/// remaining object; it is not concatenated with this line.
 pub(crate) fn json_stderr_note(spec: &str, model: Option<&str>, message: &str) -> String {
     serde_json::json!({
         "version": 1,

@@ -1,0 +1,33 @@
+// Purely renamed copy of counter_base.spock: field, action, invariant, and model names all changed.
+struct CounterState {
+    count: 0..=4,
+}
+
+impl CounterState {
+    action start() -> CounterState {
+        CounterState { count: 0 }
+    }
+
+    action step(self) -> CounterState {
+        any {
+            {
+                require self.count < 4;
+                CounterState { count: self.count + 1 }
+            },
+            {
+                require self.count == 4;
+                CounterState { count: 0 }
+            },
+        }
+    }
+
+    fn safe_bound(self) -> Bool {
+        self.count <= 4
+    }
+}
+
+model renamed_counter {
+    init = CounterState::start;
+    next = CounterState::step;
+    invariants = [CounterState::safe_bound];
+}

@@ -18,7 +18,9 @@ use spock_ir::{BinOp, Domain, Expr, ExprKind, FnId, LocalId, Type, UnOp};
 
 use crate::{
     code::{Inst, Label, Op2, Reg, Src},
-    compile::{Bind, Compiler, MAX_INLINED, MemoKey, R, Scope, costly, same_simple_expr},
+    compile::{
+        Bind, Compiler, MAX_INLINED, MemoKey, R, Scope, Subroutine, costly, same_simple_expr,
+    },
     rt::{Arith, set_len, set_words},
     word::Word,
 };
@@ -135,8 +137,8 @@ struct Mark {
     iters: u32,
     builders: u32,
     pool: Pool,
-    fns: HashMap<FnId, u32>,
-    pending: Vec<FnId>,
+    fns: HashMap<Subroutine, u32>,
+    pending: Vec<Subroutine>,
     cur_memo: Option<HashMap<MemoKey, (Reg, Label)>>,
     cur_memo_pending: Vec<(MemoKey, Reg, Label)>,
     reads: Option<crate::code::Fields>,

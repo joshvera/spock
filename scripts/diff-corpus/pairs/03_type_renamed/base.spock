@@ -1,0 +1,28 @@
+// Base spec before renaming type `Phase` -> `Stage`.
+type Phase =
+    | Idle
+    | Busy
+    | Done
+
+struct State {
+    phase: Phase,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Idle }
+    }
+
+    action next(self) -> State {
+        match self.phase {
+            Idle => State { phase: Busy },
+            Busy => State { phase: Done },
+            Done => State { phase: Idle },
+        }
+    }
+}
+
+model fsm {
+    init = State::init;
+    next = State::next;
+}

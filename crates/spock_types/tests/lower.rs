@@ -1637,3 +1637,31 @@ fn compare(x: Bool) -> Bool {
     assert!(error("fn f() -> Bool { [][false] }", "").contains("expected `Int`"));
     assert!(error("fn f() -> Seq<Bool> { [].push(1) }", "").contains("expected `Bool`"));
 }
+
+#[test]
+fn a_tuple_len_is_its_component_count() {
+    ok("impl State { fn n(self, t: (Int, String, Bool)) -> Int { t.len() } }", "");
+    assert!(
+        error("impl State { fn n(self, t: Int) -> Int { t.len() } }", "")
+            .contains("has no method len")
+    );
+}
+
+#[test]
+fn a_record_indexes_by_a_variant_naming_its_fields() {
+    ok(
+        "struct Rec { local: Bool, agent_network: Bool, stage: String }
+         type Label = | Local | AgentNetwork
+         impl State { fn bit(self, r: Rec, label: Label) -> Bool { r[label] } }",
+        "",
+    );
+    assert!(
+        error(
+            "struct Rec { local: Bool, n: Int }
+         type Label = | Local | N
+         impl State { fn bit(self, r: Rec, label: Label) -> Int { r[label] } }",
+            "",
+        )
+        .contains("can't be indexed")
+    );
+}

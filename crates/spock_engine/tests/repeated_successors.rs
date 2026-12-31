@@ -23,8 +23,12 @@ model run {{
     {extra}
 }}"#
     );
-    let p = spock_types::load("repeat.spock", &source, None)
-        .unwrap_or_else(|e| panic!("{}", e.render("repeat.spock", &source)));
+    compare_source(&source)
+}
+
+fn compare_source(source: &str) -> Report {
+    let p = spock_types::load("repeat.spock", source, None)
+        .unwrap_or_else(|e| panic!("{}", e.render("repeat.spock", source)));
     let options = Options { workers: 1, max_generated: Some(2_000_000), ..Options::exact() };
     let reference = check_on(&p, &options, Backend::Vm);
     for backend in [Backend::Vm, Backend::MachineCode] {
@@ -76,4 +80,51 @@ fn later_step_to_the_same_target_still_checks_its_source() {
 fn successor_error_after_duplicates_is_not_lost() {
     let report = compare(r#"any { self, self, Self { ..self, x: 1 / (10 - self.x) } }"#, "");
     assert!(matches!(report.outcome, Outcome::Error { .. }));
+}
+
+// The empty and nonempty sets have different tags, so their raw ranges
+// cannot fit a bitmap. The complete state still packs into one word.
+fn packed(body: &str, extra: &str) -> Report {
+    compare_source(&format!(
+        r#"
+type V = | A | B | C | D;
+struct State {{ a: Set<V>, b: Set<V>, c: Set<V>, ready: Bool }}
+impl State {{
+    action init() -> State {{
+        any a in {{A, B, C, D}}.subsets(),
+            b in {{A, B, C, D}}.subsets(),
+            c in {{A, B, C, D}}.subsets() {{
+            State {{ a, b, c, ready: false }}
+        }}
+    }}
+    action next(self) -> State {{ {body} }}
+    fn ok(self) -> Bool {{ !self.ready }}
+}}
+model run {{
+    init = State::init;
+    next = State::next;
+    {extra}
+}}"#
+    ))
+}
+
+#[test]
+fn adjacent_packed_duplicates_cross_flushes_without_losing_counts() {
+    let r = packed("any i in 0..17 { Self { ..self, ready: true } }", "");
+    assert_eq!(r.outcome, Outcome::Ok);
+    assert_eq!(r.distinct_by_depth, [4096, 8192]);
+    assert_eq!(r.generated, 4096 + 8192 * 17);
+}
+
+#[test]
+fn adjacent_packed_duplicates_preserve_error_order_and_witness() {
+    let body = "any i in 0..19 {
+        require i != 18 || 1 / (18 - i) == 1;
+        Self { ..self, ready: i == 17 }
+    }";
+    let r = packed(body, "invariants = [State::ok];");
+    assert!(matches!(r.outcome, Outcome::InvariantViolated { .. }));
+    assert_eq!(r.generated, 4096 + 18);
+    let r = packed(body, "");
+    assert!(matches!(r.outcome, Outcome::Error { .. }));
 }

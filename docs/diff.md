@@ -1,0 +1,126 @@
+# Semantic Diff (`spock diff`)
+
+`spock diff` compares two specifications structurally and behaviourally, using exact
+state-space exploration (COI and POR disabled) so state counts, depths, deadlocks, and
+transition graphs are directly comparable.
+
+## Usage
+
+### Pair mode
+
+```sh
+# Compare two .spock specs
+spock diff old.spock new.spock
+
+# Compare a TLA+ spec + .cfg against a .spock port (or migrated output)
+spock diff DieHard.tla DieHard.cfg specs/die_hard.spock
+
+# Auto-discover sibling .cfg when omitted
+spock diff DieHard.tla specs/die_hard.spock
+
+# Machine-readable NDJSON output (one JSON object per model pair per line)
+spock diff --json old.spock new.spock
+```
+
+### Git mode (default)
+
+Running `spock diff` with no positional arguments inspects all `.spock` and `.tla` files
+changed in your branch and working tree (commits since base, staged, unstaged, and untracked)
+against `--base` (defaulting to `origin/main`, or `HEAD` when `origin/main` does not exist):
+
+```sh
+spock diff
+spock diff --base HEAD~1 --json
+```
+
+### Common flags
+
+- `--json` — emit one JSON object per model pair per line on stdout.
+- `--base <REV>` — base revision for git mode (default `origin/main` else `HEAD`).
+- `--model <NAME>` — compare only the named model.
+- `--max-states <N>` — per-side state exploration limit (default `100_000`).
+- `--depth <K>` — maximum BFS depth per side.
+- `--structural` — report only structural changes (fields, actions, guards, properties,
+  constants) without running behavioural exploration.
+- `--quiet` — suppress human output and report only via exit code.
+
+## Verdicts and exit codes
+
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| `identical` | `0` | Proven bijection between explored transition systems (up to renaming of fields/values). |
+| `bisimilar` | `1` | Proven observable bisimulation over shared state fields (different state counts, identical observable behaviour). |
+| `refines_a_b` / `refines_b_a` | `2` | Proven one-directional deadlock-preserving simulation over shared state fields. |
+| `differs` | `3` | Provably different, accompanied by a verified trace, shared-property, or HML modal-formula witness. |
+| `unknown` | `15` | Exploration hit a cap (`--max-states` / `--depth`), `--structural` was requested, or no witness could be constructed. |
+| `error` | `150` | Parse, typecheck, TLA+ migration, or runtime evaluation error. |
+
+CLI usage errors exit with code `2`.
+
+### Note on `identical` and value renaming
+
+`identical` proves a bijection between the two explored transition systems **up to renaming of
+both fields and values**. As a consequence, changing a constant or guard can still report
+`identical` when the reachable state graphs remain isomorphic — for example, `0 → 1 → 2 → 0`
+versus `0 → 1 → 3 → 0` (via `2 ↦ 3`). Those edits still appear in the `structural` diff
+(`guard_changed`, `consts.changed`).
+
+The isomorphism bijection strictly forbids:
+
+- mapping an initial state to a non-initial state (or vice versa),
+- merging or splitting distinct states,
+- reversing or dropping directed edges or self-loops (each side's transition relation
+  `R ⊆ S × S` is a set of directed pairs matching TLA+ semantics; parallel arms producing the
+  exact same `(u, v)` edge deduplicate to one edge),
+- disagreeing on any shared named property (a shared property passing on one side and failing
+  on the other always reports `differs`).
+
+### Raising `--max-states`: what it buys, what it costs
+
+`spock diff` defaults to `--max-states 100_000` per side so interactive runs and CI jobs stay
+bounded in time and memory. When a pair hits the cap and both sides have matching explored
+prefixes, `spock diff` keeps the verdict `unknown` (exit `15`) and adds a note such as:
+
+```text
+explored prefixes (100000 states each) are isomorphic up to renaming; verdict stays unknown — raise --max-states to prove
+```
+
+Because `spock diff` retains both sides' full state graphs in RAM for exact isomorphism and
+bisimulation proofs, **peak RSS scales linearly (`O(N)`) with states explored**, with a
+spec-dependent constant ranging from **`~1 KB/state`** on small integer specs to
+**`~30–80 KB/state`** on record-heavy distributed-protocol specs (Raft, VSR, KRaft). Wall time
+scales linearly to slightly superlinearly (`~1.1–1.3×` per `4×` state step).
+
+Empirical sweep across a stratified 64-model sample of real-world TLA+ specs that hit a `50_000`
+cap (measured on Apple M1 Ultra, 128 GB RAM; see `docs/notes/diff-caps.md`):
+
+| `--max-states` | Additional capped specs resolved | Capped p50 wall / RSS | Capped p95 wall / RSS | Heavy worst-case (KRaft, ~80 KB/state) |
+| --- | --- | --- | --- | --- |
+| `50_000` | baseline (623 / 1,135 = 54.9% of corpus) | ~0.8s / ~0.5 GB | ~5.8s / ~2.3 GB | ~5.4s / 3.9 GB |
+| `100_000` *(default)* | ~+44 (~58.8% of corpus) | ~2.0s / ~1.0 GB | ~11s / ~4.6 GB | ~12s / ~7.8 GB |
+| `200_000` | ~+118 vs 50k (~65.3% of corpus) | 4.2s / 2.1 GB | 22.7s / 9.1 GB | 27.5s / 16.1 GB |
+| `1_000_000` | resolves 200k–1M models (e.g. `MCCount4`, `HandleReplay`, `test19`) | 16.5s / 7.3 GB | >120s (timeout) | >120s / ~78–80 GB (proj.) |
+
+Practical guidance:
+
+- **Default (`100_000`)**: safe for laptops and 16 GB CI runners; completes in seconds even on
+  large specs while resolving ~59% of real-world models out of the box.
+- **`--max-states 200000`–`500000`**: recommended on 32+ GB machines when a model shows an
+  isomorphic-prefix note and you know its state space is a few hundred thousand states.
+- **`--max-states 1000000+`**: use on high-memory machines (64+ GB RAM) or on compact state
+  spaces (`<10 KB/state`, e.g. `test19` at 400k states takes `1.1s` and `325 MB`; `ChildWorkflows`
+  at 1M states takes `16.5s` and `8.35 GB`). On record-heavy specs (KRaft, VSR, Block12), `1M`
+  per side can exceed 50–80 GB RSS.
+- **Unbounded or huge state spaces**: pass `--depth <K>` for a fast bounded check, or
+  `--structural` to diff declarations without state exploration.
+
+## MCP tool (`spock_diff`)
+
+When running `spock mcp`, agents can call `spock_diff` with either:
+
+- Pair mode: `{ "a": "old.spock", "b": "new.spock" }` (plus optional `a_cfg`, `b_cfg`,
+  `model`, `max_states`, `depth`, `structural`), or
+- Git mode: `{}` (plus optional `base`, `model`, `max_states`, `depth`, `structural`).
+
+For the complete formal contract and JSON schema, see
+[RFD0028](rfds/RFD0028-diff.md).

@@ -332,12 +332,21 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     let args = ["check", "specs/two_phase.spock", "--cache-dir", location];
     let first = spock(&args);
     let second = spock(&args);
+    // Default GPU checks two_phase on Metal when it can. That success is the same
+    // answer as the CPU, so it is stored and the second run must not re-check.
     assert_eq!((second.code, &second.stdout), (first.code, &first.stdout));
     assert!(!first.stderr.contains("answered from the cache"), "{}", first.stderr);
     assert!(
         second.stderr.starts_with("spock: answered from the cache (checked "),
         "{}",
         second.stderr
+    );
+    let cpu = spock(&[&args[..], &["--no-gpu"]].concat());
+    assert_eq!((cpu.code, &cpu.stdout), (first.code, &first.stdout));
+    assert!(
+        cpu.stderr.starts_with("spock: answered from the cache (checked "),
+        "GPU and CPU share the report key: {}",
+        cpu.stderr
     );
     // The cached run prints the first run's time; a fresh run takes its own.
     let untimed = |stdout: &str| stdout.split(" generated in ").next().unwrap().to_string();
@@ -437,6 +446,20 @@ fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
         spock(&["check", "specs/flash_with_mutex.spock", "--model", "live", "--gpu", "--no-cache"]);
     assert_eq!(run.code, 0, "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(run.stderr.contains("falling back to CPU engine"), "stderr:\n{}", run.stderr);
+}
+
+#[test]
+fn a_timed_cpu_check_does_not_open_the_report_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reports");
+    let args =
+        ["check", "specs/two_phase.spock", "--no-gpu", "--cache-dir", path.to_str().unwrap()];
+    let timed = spock(&[&args[..], &["--max-seconds", "30"]].concat());
+    assert_eq!(timed.code, 0, "{}", timed.stderr);
+    assert!(!path.exists());
+    let plain = spock(&args);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(path.join("v1/store").is_file());
 }
 
 #[test]

@@ -18,6 +18,7 @@ class VerdictTests(unittest.TestCase):
             "Model checking completed. No error has been found.\n"
             "3 states generated, 2 distinct states found, 0 states left on queue.\n"
             "The depth of the complete state graph search is 2.\n"
+            "Finished in 00s at (2026-12-28 10:00:00)\n"
         )
         (self.root / "stla.log").write_text(self.reference)
         (self.root / "migrate.log").write_text("")
@@ -26,7 +27,11 @@ class VerdictTests(unittest.TestCase):
 
     def verdict(self, **changes):
         report = {
+            "version": 1,
             "model": "probe",
+            "trace": [],
+            "expected": "ok",
+            "expectation_matched": True,
             "outcome": {"kind": "ok"},
             "distinct": 2,
             "generated": 3,
@@ -59,6 +64,50 @@ class VerdictTests(unittest.TestCase):
             "same-failure-class-review",
         )
         self.row["stla"] = 124
+        self.assertEqual(self.verdict(), "reference-incomplete")
+
+    def test_witness_checks_obligation_and_all_state_values(self):
+        (self.root / "input.cfg").write_text("INIT Init\nNEXT Next\nINVARIANT Safe\n")
+        (self.root / "input.tla").write_text(
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSafe == x = 0\n====\n"
+        )
+        (self.root / "probe.spock").write_text(
+            "struct State { x: Int, }\nimpl State {\n    action next(self) -> State { State { x: 1 } }\n}\nmodel probe { invariants = [State::safe]; }\n"
+        )
+        (self.root / "stla.log").write_text(
+            "Error: Invariant Safe is violated.\nError: The behavior up to this point is:\n"
+            "State 1: <Initial predicate>\nx = 0\n\n"
+            "State 2: <Next line 4, col 9 to line 4, col 14 of module M>\nx = 1\n\n"
+            "2 states generated, 2 distinct states found, 0 states left on queue.\n"
+            "The depth of the complete state graph search is 2.\n"
+            "Finished in 00s at (2026-12-28 10:00:00)\n"
+        )
+        self.row.update(stla=12, check=12)
+        trace = [
+            dict(action=None, args=[], state={"x": 0}),
+            dict(action="State::next", args=[], state={"x": 1}),
+        ]
+
+        def check(name="State::safe"):
+            return self.verdict(
+                outcome=dict(kind="invariant", name=name), passed=False,
+                expectation_matched=False, trace=trace, generated=2,
+            )
+
+        self.assertEqual(check(), "witness-match")
+        self.assertEqual(check("State::other"), "same-failure-class-review")
+        trace[1]["state"]["x"] = True
+        self.assertEqual(check(), "same-failure-class-review")
+        trace[1]["state"]["x"] = 1
+        (self.root / "input.cfg").unlink()
+        self.assertEqual(check(), "same-failure-class-review")
+
+    def test_incomplete_reports_are_not_successes(self):
+        self.assertEqual(self.verdict(version=2), "invalid-report")
+        self.assertEqual(self.verdict(depth=True), "invalid-report")
+        self.assertEqual(self.verdict(trace=[{}]), "incomplete")
+        self.assertEqual(self.verdict(expected="invariant"), "incomplete")
+        (self.root / "stla.log").write_text(self.reference + self.reference)
         self.assertEqual(self.verdict(), "reference-incomplete")
 
     def test_missing_duplicate_and_excluded_cases(self):

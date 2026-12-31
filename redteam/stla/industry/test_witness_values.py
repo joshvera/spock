@@ -23,6 +23,34 @@ class StructuredWitnessTests(unittest.TestCase):
         self.assertFalse(row["eligible"])
         self.assertEqual(row["status"], "witness-match" if expected else "same-failure-class-review", row)
 
+    def test_heterogeneous_tuple_keys_and_recursive_map_values(self):
+        decl = """type ProductVal =
+    | VInt { val: Int }
+    | VStr { val: String }
+
+type ConditionalVal =
+    | VRec1 { val: Rec1 }
+    | VInt { val: Int }
+
+struct Rec1 { crc: ConditionalVal, key: ProductVal, }
+"""
+        ty = "Map<(String, ProductVal), ConditionalVal>"
+        number = {"VInt": {"val": 7}}
+        text = {"VStr": {"val": "7"}}
+        item = {"VRec1": {"val": {"crc": number, "key": text}}}
+        value = [[["k", number], item], [["k", text], number]]
+        printed = '(<<"k","7">> :> 7 @@ <<"k",7>> :> [key |-> "7", crc |-> 7])'
+        self.check(ty, value, printed, declarations=decl)
+        for bad in (printed.replace('"7"', "7", 1), printed.replace("crc |-> 7", "crc |-> 8"),
+                    printed.replace("key", "slot"), printed.replace('key |-> "7"', "key |-> 7")):
+            self.check(ty, value, bad, declarations=decl, expected=False)
+        for bad in ({"VStr": {"val": 7}}, {"VInt": {"val": True}}, {"VInt": {"val": 7, "x": 0}},
+                    {"VInt": {"val": "7"}}, {"VUnknown": {"val": 7}}):
+            self.check(ty, [[["k", bad], item], value[1]], printed, declarations=decl, expected=False)
+        for bad in (decl.replace("VStr", "VInt"), decl.replace("VRec1", "VRec2"),
+                    decl.replace("val: Int", "val: Bool"), decl + decl):
+            self.check(ty, value, printed, declarations=bad, expected=False)
+
     def test_nested_sets_of_records_in_a_map_keep_keys_and_field_names(self):
         decl = "struct Entry { request_id: Int, labels: Set<String>, ready: Bool, }\n"
         ty = "Map<String, Set<Entry>>"
@@ -131,6 +159,108 @@ class EnumWitnessTests(unittest.TestCase):
 
 
 class ModelValueTests(unittest.TestCase):
+    def test_atom_union_with_zero_is_typed_and_closed(self):
+        source = """---- MODULE Sample ----
+AbsentOrNode ==
+    Nodes \\union { 0 }
+====
+"""
+        declarations = """type Nodes;
+
+type AbsentOrNodeVal =
+    | VNodes { val: Nodes }
+    | VInt { val: Int }
+
+fn absent_or_node() -> Set<AbsentOrNodeVal> {
+    ({VNodes { val: _v } for _v in {x for x: Nodes}} | {VInt { val: _v } for _v in {0}})
+}
+
+"""
+        code = declarations + SOURCE.replace("phase: String", "phase: AbsentOrNodeVal")
+        code = code.replace("model probe { ", "model probe {\n    type Nodes = {a, b};\n    ")
+        code = code.replace("; }", ";\n}")
+        config = CONFIG + "CONSTANT Nodes = {a, b}\n"
+        ref = TRACE.replace('"idle"', '0').replace('"busy"', 'a').replace('"done"', 'b')
+
+        def verdict(orig=source, program=code, cfg=config, initial=None, first="a"):
+            frames = json.loads(failure())["trace"]
+            frames[0]["state"]["phase"] = {"VInt": {"val": 0}} if initial is None else initial
+            frames[1]["state"]["phase"] = {"VNodes": {"val": first}}
+            frames[2]["state"]["phase"] = {"VNodes": {"val": "b"}}
+            return classify(12, ref, 12, failure(trace=frames), code=program,
+                            config=cfg, source=orig)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(orig=source.replace("0", "1")),
+            dict(orig=source.replace("Nodes", "Other")),
+            dict(program=code.replace("in {0}", "in {1}")),
+            dict(program=code.replace("| VInt", "| VMaybe")),
+            dict(cfg=CONFIG + "CONSTANT Nodes = {a, c}\n"),
+            dict(first="b"),
+            dict(initial={"VNodes": {"val": "0"}}),
+            dict(initial={"VInt": {"val": False}}),
+            dict(initial={"VInt": {"val": 1}}),
+            dict(initial={"VInt": {"val": 0, "extra": True}}),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+
+    def test_pooled_bare_scalars_and_sets_need_exact_independent_bindings(self):
+        definitions = """type OpsAtom;
+const OWNER: OpsAtom;
+const NONE: OpsAtom;
+const OPS: Set<OpsAtom>;
+"""
+        model = """model probe {
+    type OpsAtom = {a, b, Owner, None};
+    const OWNER = Owner;
+    const NONE = None;
+    const OPS = {a, b};
+    invariants = [State::no_late_cas];
+}
+"""
+        code = definitions + SOURCE.split("model probe")[0].replace(
+            "phase: String", "phase: OpsAtom"
+        ) + model
+        cfg = CONFIG + "CONSTANTS\n    Owner = Owner\n    None = None\n    Ops = {b, a}\n"
+        frames = json.loads(failure())["trace"]
+        ref = TRACE
+        for frame, atom in zip(frames, ("a", "None", "Owner")):
+            ref = ref.replace('"' + frame["state"]["phase"] + '"', atom)
+            frame["state"]["phase"] = atom
+        check = failure(trace=frames)
+
+        def verdict(text=code, config=cfg, trace=ref):
+            return classify(12, trace, 12, check, code=text, config=config)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(text=code.replace("OWNER = Owner", "OWNER = None")),
+            dict(text=code.replace("b, Owner", "b, c, Owner")),
+            dict(text=code.replace("OPS = {a, b}", "OPS = {a, None}")),
+            dict(config=cfg.replace("Owner = Owner", "Owner = None")),
+            dict(config=cfg.replace("None = None", '\\* None = None')),
+            dict(config=cfg.replace("Ops = {b, a}", "Ops = {b, b, a}")),
+            dict(config=cfg.replace("Ops = {b, a}", "Ops = {a, Owner}")),
+            dict(config=cfg.replace("Ops =", "INVARIANT P\n    Ops =")),
+            dict(config=cfg + "CONSTANT Ops = {a, b}\n"),
+            dict(config=cfg + "CONSTANT Owner <- None\n"),
+            dict(trace=ref.replace("phase = None", 'phase = "None"')),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+
+        # Aliases and overlapping subsets need the exact same spelling on
+        # both sides and an independent identity for every shared atom.
+        shared = "const FIRST: OpsAtom;\nconst EXTRA: Set<OpsAtom>;\n" + code.replace(
+            "    const OWNER =", "    const FIRST = a;\n    const EXTRA = {a, b};\n    const OWNER ="
+        )
+        bound = cfg + "    First = a\n    Extra = {b, a}\n    a = a\n    b = b\n"
+        self.assertEqual(verdict(shared, bound), "witness-match")
+        for bad in ("    a = a\n", "    b = b\n", "    First = a\n", "    Extra = {b, a}\n"):
+            self.assertEqual(verdict(shared, bound.replace(bad, "")), "same-failure-class-review")
+        for old, new in (("FIRST = a", "FIRST = b"), ("EXTRA = {a, b}", "EXTRA = {b}")):
+            self.assertEqual(verdict(shared.replace(old, new), bound), "same-failure-class-review")
+
     def check(self, *, ref=None, values=None, domain="n1, n2", cfg="n2, n1", expected=False):
         code = "type Nodes;\n" + SOURCE.replace("ids: Set<Int>", "ids: Set<Nodes>")
         code = code.replace("model probe { ", "model probe {\n    type Nodes = {" + domain + "};\n    ")
@@ -284,6 +414,63 @@ Statuses == {Idle, Busy}
                        code=code or self.code, source=self.module if module is None else module,
                        migration=self.log if log is None else log)
         self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_omitted_scalars_must_be_declared_and_used_only_in_the_domain(self):
+        code = self.code.replace("const IDLE: Statuses;\n", "").replace("    const IDLE = Idle;\n", "")
+        module = """---- MODULE Pending ----
+CONSTANTS Idle, Busy
+Statuses == {Idle, Busy}
+VARIABLES x, y
+====
+"""
+        self.check(code=code, module=module, valid=True)
+        self.check(code=code, module=module.replace("CONSTANTS Idle, Busy", "CONSTANT Busy"))
+        self.check(code=code, module=module.replace("====", "First == Idle\n===="))
+        self.check(code=code, module=module.replace("VARIABLES x", "\\cup {Extra}\nVARIABLES x"))
+        self.check(code=code, module=module, config=self.config.replace("Idle = Idle", "Idle = Busy"))
+        self.check(code=code.replace("type Statuses = {Idle, Busy}", "type Statuses = {Busy}"),
+                   module=module)
+        self.check(code="const IDLE: Statuses;\n" + code, module=module)
+
+    def test_optional_record_fields_keep_enum_labels_and_numeric_bounds(self):
+        code = """type Status =
+    | Nil
+    | Busy
+
+type Partitions = 1..=NUM_TOPICS * MAX_PER_TOPIC;
+struct Reply {
+    error: Option<Status>, partition: Partitions, epoch: Option<0..=4 + 2 * MAX + EXTRA>,
+}
+""" + SOURCE.replace("phase: String", "phase: Option<Reply>")
+        log = (self.log + '  - string-set enums: synthesized 1 compact unit enum(s)\n'
+               '  - string-set labels: {"Status":[["Nil","Nil"],["Busy","Busy"]]}\n')
+        ref = TRACE.replace('"idle"', 'Nil').replace(
+            '"busy"', '[error |-> "Nil", partition |-> 3, epoch |-> 0]'
+        ).replace('"done"', '[error |-> Nil, partition |-> 1, epoch |-> Nil]')
+        frames = json.loads(failure())["trace"]
+        for frame, value in zip(frames, (
+            "None",
+            {"Some": {"error": {"Some": "Nil"}, "partition": 3, "epoch": {"Some": 0}}},
+            {"Some": {"error": "None", "partition": 1, "epoch": "None"}},
+        )):
+            frame["state"]["phase"] = value
+
+        def verdict(trace=ref, text=code, report=log, config=self.config):
+            return classify(12, trace, 12, failure(trace=frames), code=text, config=config,
+                            migration=report)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(trace=ref.replace('"Nil"', 'Nil')),
+            dict(trace=ref.replace("epoch |-> 0", "epoch |-> Nil")),
+            dict(trace=ref.replace("partition |-> 1", "partition |-> 2")),
+            dict(trace=ref.replace("error |-> Nil", 'error |-> "Nil"')),
+            dict(text=code.replace(" * MAX_PER_TOPIC", " * ")),
+            dict(text=code.replace("0..=4", "0..=4()")),
+            dict(report=log.replace('["Nil","Nil"]', '["nil","Nil"]')),
+            dict(config=self.config.replace("Nil = Nil", "Nil = Busy")),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
 
     def test_sentinel_and_all_atoms_require_exact_bindings(self):
         self.check(valid=True)
@@ -559,3 +746,64 @@ fn messages() -> Set<DataMsgVal> {
                          ("| VRec11", "| VOther"), ("ok: Bool", "ok: Int"),
                          ("Rec10 { t:", "Rec11 { t:"), ("VRec10 { val: _v", "VRec11 { val: _v")):
             self.check(code=self.code.replace(old, new))
+
+
+class QueueWitnessTests(unittest.TestCase):
+    module = """---- MODULE Queues ----
+CONSTANTS Sender, Readers, Pending
+Tick == [t |-> "tick"]
+Resume == [t |-> "resume"]
+Start(i) == [t |-> "start", id |-> i]
+====
+"""
+    code = """type Atom;
+const SENDER: Atom;
+const READERS: Set<Atom>;
+const PENDING: Set<Atom>;
+
+type UnionVal2 =
+    | VRec1 { val: Rec1 }
+    | VRec2 { val: Rec2 }
+
+struct Rec1 { t: String, }
+struct Rec2 { t: String, id: Atom, }
+fn tick() -> Rec1 { Rec1 { t: "tick" } }
+fn resume() -> Rec1 { Rec1 { t: "resume" } }
+fn start(id: Atom) -> Rec2 { Rec2 { t: "start", id } }
+""" + SOURCE.replace("history: Seq<Int>", "history: Set<UnionVal2>").replace(
+        "probe { ", "probe {\n    type Atom = {p1, r1};\n    const SENDER = p1;\n"
+        "    const READERS = {r1};\n    const PENDING = {};\n    "
+    ).replace("; }", ";\n}")
+    config = CONFIG + "CONSTANTS\nSender = p1\nReaders = {r1}\nPending = {}\n"
+
+    def test_union_uses_tags_and_full_record_layouts(self):
+        trace = json.loads(failure())["trace"]
+        entries = [
+            [],
+            [{"VRec1": {"val": {"t": "tick"}}}],
+            [{"VRec2": {"val": {"t": "start", "id": "p1"}}}],
+        ]
+        for frame, entry in zip(trace, entries):
+            frame["state"]["history"] = entry
+        ref = TRACE.replace('<<>>', '{}').replace('<<1, 2>>', '{[t |-> "tick"]}')
+        ref = ref.replace('<<1, 2, 2>>', '{[t |-> "start", id |-> p1]}')
+
+        def verdict(reference=ref, code=self.code, config=self.config, source=self.module):
+            return classify(12, reference, 12, failure(trace=trace), code=code, config=config,
+                            source=source)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(reference=ref.replace('"tick"', '"resume"')),
+            dict(reference=ref.replace("id |-> p1", "id |-> r1")),
+            dict(code=self.code.replace("SENDER = p1", "SENDER = r1")),
+            dict(config=self.config.replace("Pending = {}", "Pending = {r1}")),
+            dict(config=self.config + "p1 = p2\n"),
+            dict(source=self.module.replace("Pending", "Pending, p1")),
+            dict(source=self.module.replace("id |->", "name |->")),
+            dict(source=self.module.replace('"resume"', '"other"')),
+            dict(code=self.code.replace("VRec1", "VRec2")),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+        entries[2][0]["VRec2"]["val"]["t"] = "tick"
+        self.assertEqual(verdict(ref.replace('"start"', '"tick"')), "same-failure-class-review")

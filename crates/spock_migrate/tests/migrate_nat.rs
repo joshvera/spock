@@ -1,4 +1,5 @@
 //! Nat is an infinite set. Testing a number is different from enumerating the set.
+//! Unsupported primes and unbounded choices must never produce placeholder values.
 use spock_engine::{Options, Outcome, check};
 use spock_migrate::{MigrateOptions, migrate_str};
 
@@ -20,7 +21,7 @@ fn refuses(body: &str, cfg: &str) {
     }
 }
 
-fn outcome(body: &str, cfg: &str, optimize: bool) -> Outcome {
+fn check_report(body: &str, cfg: &str, optimize: bool) -> spock_engine::Report {
     let r =
         migrate_str(&model(body), Some(cfg), &MigrateOptions { optimize, ..Default::default() })
             .unwrap();
@@ -28,14 +29,17 @@ fn outcome(body: &str, cfg: &str, optimize: bool) -> Outcome {
     let p = spock_types::load("nat.spock", &r.code, None).unwrap();
     let report = check(&p, &Options { workers: 1, ..Options::exact() });
     assert!(report.unchecked.is_empty());
-    report.outcome
+    report
+}
+
+fn outcome(body: &str, cfg: &str, optimize: bool) -> Outcome {
+    check_report(body, cfg, optimize).outcome
 }
 
 #[test]
 fn nonenumerable_domains_cannot_return_a_verdict() {
     for inv in [
         r"\A n \in Nat : n <= 10",
-        r"11 \notin {n \in Nat : TRUE}",
         r"11 \notin {n : n \in Nat}",
         r"11 \notin DOMAIN [n \in Nat |-> n]",
         r"LET B == Nat IN 11 \notin B",
@@ -43,6 +47,33 @@ fn nonenumerable_domains_cannot_return_a_verdict() {
         refuses(&format!("Init == x = 0\nNext == UNCHANGED x\nInv == {inv}"), CFG);
     }
     refuses("Init == x = 0\nNext == \\E n \\in Nat : n = 11 /\\ x' = n\nInv == x = 0", CFG);
+}
+
+#[test]
+fn filtered_nat_membership_checks_the_candidate_pointwise() {
+    for optimize in [true, false] {
+        let violated = check_report(
+            r"Init == x = 0
+Next == UNCHANGED x
+Inv == 11 \notin {n \in Nat : TRUE}",
+            CFG,
+            optimize,
+        );
+        assert!(
+            matches!(violated.outcome, Outcome::InvariantViolated { .. }),
+            "11 \\notin {{n \\in Nat : TRUE}}, optimize={optimize}: {:?}",
+            violated.outcome
+        );
+        for inv in [r"11 \in {n \in Nat : TRUE}", r"-1 \notin {n \in Nat : TRUE}"] {
+            let report = check_report(
+                &format!("Init == x = 0\nNext == UNCHANGED x\nInv == {inv}"),
+                CFG,
+                optimize,
+            );
+            assert_eq!(report.outcome, Outcome::Ok, "{inv}, optimize={optimize}");
+            assert_eq!(report.distinct, 1, "{inv}, optimize={optimize}");
+        }
+    }
 }
 
 #[test]
@@ -125,7 +156,6 @@ fn unsupported_prime_is_not_false() {
 fn unsupported_choose_has_no_fabricated_domain() {
     refuses("Init == x = 1\nNext == UNCHANGED x\nInv == x = (CHOOSE y : y = 1)", CFG);
 }
-
 #[test]
 fn negative_membership_and_configured_domains() {
     for optimize in [true, false] {

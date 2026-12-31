@@ -105,6 +105,51 @@ class IndustryClassificationTests(unittest.TestCase):
         ):
             self.assert_status("invalid-report", 0, REFERENCE, 0, text)
 
+    def test_gpu_fallback_note_does_not_hide_the_report(self):
+        # v0.22 defaults GPU on. `spock check --json` then writes a stderr note
+        # before the report. Merged logs must classify, not return invalid-report.
+        note = json.dumps({
+            "version": 1,
+            "kind": "note",
+            "spec": "probe.spock",
+            "model": "probe",
+            "message": (
+                "spock: GPU ineligible (type Int does not have a finite GPU domain); "
+                "falling back to CPU engine"
+            ),
+        })
+        merged = note + "\n" + report() + "\n"
+        row = self.assert_status("clean-match", 0, REFERENCE, 0, merged)
+        self.assertEqual(row["distinct"], 2000)
+        # The same note may follow the report if the two streams flush late.
+        self.assert_status("clean-match", 0, REFERENCE, 0, report() + "\n" + note)
+        self.assert_status("clean-match", 0, REFERENCE, 0, note + "\n" + note + report())
+        # Raft MCCountPV5, the case that first showed the merged note.
+        measured = REFERENCE.replace("3,000", "2,673,121").replace("2,000", "113,968").replace(
+            "1,000", "21"
+        )
+        raft = note + "\n" + report(distinct=113968, generated=2673121, depth=21)
+        row = self.assert_status("clean-match", 0, measured, 0, raft)
+        self.assertEqual((row["distinct"], row["generated"], row["depth"]), (113968, 2673121, 21))
+        bad = report(outcome={"kind": "invariant", "name": "State::safe"}, trace=[{}])
+        self.assert_status("same-failure-class-review", 12, "Error", 12, note + "\n" + bad)
+        diagnostic = json.dumps({
+            "version": 1, "kind": "diagnostic", "spec": "probe.spock", "model": "probe",
+            "message": "nope", "detail": "nope",
+        })
+        for text in (
+            note,
+            diagnostic + "\n" + report(),
+            note + "\n" + report() + "\n" + report(),
+            json.dumps({"version": True, "kind": "note", "spec": "p", "model": None, "message": "x"})
+            + "\n" + report(),
+            json.dumps({
+                "version": 1, "kind": "note", "spec": "probe.spock", "model": "probe",
+                "message": "x", "outcome": {"kind": "ok"},
+            }) + "\n" + report(),
+        ):
+            self.assert_status("invalid-report", 0, REFERENCE, 0, text)
+
     def test_failures_require_separate_witness_review(self):
         bad = report(outcome={"kind": "invariant", "name": "State::safe"}, trace=[{}])
         self.assert_status("unexpected-status", 0, REFERENCE, 0, bad)
@@ -200,6 +245,76 @@ class WitnessTests(unittest.TestCase):
         self.assertFalse(row["eligible"], row)
         return row
 
+    def test_violation_in_the_first_initial_state_has_no_graph_summary(self):
+        state = TRACE.split("<Initial predicate>\n")[1].split("\n\nState 2")[0]
+        setup = "Computing initial states...\n"
+        header = "Error: Invariant NoLateCAS is violated by the initial state:\n"
+        final = "\n\nFinished in 00s at (2026-12-28 10:00:00)\n"
+        ref = setup + header + state + final
+        frame = json.loads(failure())["trace"][0]
+        check = failure(trace=[frame], depth=1, distinct=1, generated=1)
+        row = self.compare(ref, check)
+        self.assertEqual(row["status"], "witness-match", row)
+        self.assertEqual(row["ref_trace_length"], 1)
+        self.assertNotIn("ref_generated", row)
+        for text in (
+            ref.replace(setup, ""), setup + ref, header + ref,
+            ref.replace("NoLateCAS", "WrongName"),
+            ref.replace("delta = -1", "delta = 1"),
+            ref.replace("delta = -1", "delta = -1\n/\\ delta = -1"),
+            ref.replace(final, ""), ref + "truncated", "Warning: invalid\n" + ref,
+            "3 states generated, 2 distinct states found, 0 states left on queue.\n" + ref,
+        ):
+            self.assertEqual(self.compare(text, check)["status"], "same-failure-class-review")
+        for override in (
+            dict(depth=2), dict(generated=2), dict(passed=True),
+            dict(trace=[frame, frame]), dict(trace=[frame | dict(action="State::tick")]),
+        ):
+            invalid = json.dumps(json.loads(check) | override)
+            self.assertEqual(self.compare(ref, invalid)["status"], "same-failure-class-review")
+
+    def test_early_failure_preserves_every_deferred_temporal_property(self):
+        setup = "Implied-temporal checking--satisfiability problem has 3 branches.\n"
+        cfg = CONFIG + "PROPERTY EventuallyDone\nPROPERTY MustRun\n"
+        code = SOURCE.replace("    action tick", """    fn eventually_done() -> Temporal { always(done) }
+    fn must_run() -> Temporal { eventually(run) }
+    action tick""").replace(
+            "model probe {", "model probe { properties = [State::eventually_done, State::must_run,];"
+        )
+        deferred = ["State::eventually_done", "State::must_run"]
+        check = failure(unchecked=deferred)
+        args = dict(ref=setup + TRACE, config=cfg, code=code, check=check)
+        row = self.compare(**args)
+        self.assertEqual(row["status"], "early-witness", row)
+        self.assertEqual(row["unchecked"], deferred)
+        self.assertEqual(row["ref_target"], "NoLateCAS")
+        deadlock = TRACE.replace("Invariant NoLateCAS is violated", "Deadlock reached")
+        row = self.compare(setup + deadlock, failure(
+            unchecked=deferred, outcome={"kind": "deadlock"}
+        ), 11, code, cfg)
+        self.assertEqual(row["status"], "early-witness", row)
+        for change in (
+            dict(ref=TRACE),
+            dict(ref=setup * 2 + TRACE),
+            dict(ref=setup + "Finished checking temporal properties\n" + TRACE),
+            dict(ref=setup + TRACE.replace('phase = "busy"', 'phase = "idle"')),
+            dict(ref=setup + TRACE.replace("NoLateCAS", "MustRun")),
+            dict(ref=setup + "Warning: incomplete\n" + TRACE),
+            dict(code=code.replace("-> Temporal", "-> Bool")),
+            dict(code=code.replace("properties =", "step_properties =")),
+            dict(code=code.replace("State::must_run,", "")),
+            dict(config=cfg + "PROPERTY More\n"),
+            dict(config=cfg + "PROPERTY MustRun\n"),
+            dict(config=CONFIG + "PROPERTY EventuallyDone\n\\* PROPERTY MustRun\n"),
+            dict(check=failure(unchecked=deferred[:1])),
+            dict(check=failure(unchecked=["State::no_late_cas", *deferred])),
+            dict(check=failure(unchecked=[None, None])),
+            dict(check=failure(unchecked=deferred, passed=True)),
+            dict(check=failure(unchecked=deferred, trace=[])),
+        ):
+            row = self.compare(**(args | change))
+            self.assertEqual(row["status"], "unchecked", change)
+
     def test_full_finite_witnesses_are_separate_from_benchmarks(self):
         row = self.compare()
         self.assertEqual(row["status"], "witness-match", row)
@@ -210,6 +325,37 @@ class WitnessTests(unittest.TestCase):
         self.assertEqual(self.compare(deadlock, check, 11)["status"], "witness-match")
         row = self.compare(deadlock, check, 11, config=CONFIG + "CHECK_DEADLOCK FALSE")
         self.assertEqual(row["status"], "same-failure-class-review")
+
+    def test_literal_print_repeated_after_the_trace(self):
+        source = """---- MODULE Toy ----
+EXTENDS TLC
+Init == Print("starting", TRUE)
+====
+"""
+        code = SOURCE.replace("impl State {", """impl State {
+    action init() -> State {
+        require {
+            let _print_args = ("starting", true);
+            _print_args.1
+        };
+    }""")
+        output = '"starting"  TRUE\n' * 2
+        prefix = "Computing initial states...\n" + output + "Finished computing initial states: 2\n"
+        ref = prefix + TRACE.replace("7 states generated", output + "7 states generated")
+        args = dict(ref=ref, source=source, code=code)
+        self.assertEqual(self.compare(**args)["status"], "witness-match")
+        for changes in (
+            dict(source=""), dict(source=source.replace("Print", "\\* Print")),
+            dict(code=SOURCE), dict(code=code.replace("true", "false")),
+            dict(ref=ref.replace("starting", "other", 1)),
+            dict(ref=ref.replace(output, "", 1)),
+            dict(ref=ref.replace("7 states generated", '"another"  TRUE\n7 states generated')),
+            dict(ref=ref.replace("7 states generated", "/\\ hidden = FALSE\n7 states generated")),
+            dict(ref=ref.replace("7 states generated", "Warning: diagnostic\n7 states generated")),
+            dict(ref=ref.replace("delta = 1", "delta = 2")),
+        ):
+            row = self.compare(**(args | changes))
+            self.assertEqual(row["status"], "same-failure-class-review", changes)
 
     def test_all_values_names_and_types_must_match_even_in_middle_states(self):
         for old, new in (

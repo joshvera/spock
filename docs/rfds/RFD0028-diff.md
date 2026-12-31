@@ -1,0 +1,201 @@
+# RFD0028 - Semantic specification diff (`spock diff`)
+
+- Feature Name: `diff`
+- Status: Implemented
+- Author: Spock Contributors
+- Start Date: 2026-12-30
+
+## Summary
+
+`spock diff` compares two specifications — `.spock` against `.spock`, `.tla` (+ `.cfg`) against
+`.spock`, or `.tla` (+ `.cfg`) against `.tla` (+ `.cfg`) — or every specification changed in a
+Git working tree and branch relative to a base revision. It reports both a **structural diff**
+(fields, constants, actions, arms, guards, and properties) and a **sound behavioural verdict**
+over exact, unreduced transition-system exploration (COI, POR, and automatic symmetry disabled).
+
+Verdicts follow strict mathematical soundness rules:
+
+- `identical` requires a proven, independently verified bijection between the explored
+  transition systems preserving initial states and transitions (up to renaming of fields and
+  values) — never a heuristic.
+- `bisimilar` requires a proven, independently verified observable bisimulation over shared
+  state fields.
+- `refines_a_b` / `refines_b_a` requires a proven, independently verified deadlock-preserving
+  (completed) simulation in one direction and its absence in the other.
+- `differs` requires an independently verified witness: a concrete trace reachable in one side
+  and provably unreachable in the other, a shared property passing on one side and failing on
+  the other, or a model-checked distinguishing Hennessy–Milner Logic (HML) modal formula.
+- Anything else — including state-cap or depth-cap truncation without an earlier verified
+  witness — returns `unknown`, never a guess.
+
+## Motivation
+
+Line-oriented text diffs tell you which characters changed in a specification, not whether the
+reachable behaviour changed. A pure refactoring (renaming fields, atoms, constructors, actions,
+or splitting helpers) creates a large textual diff while leaving the transition system
+isomorphic; a one-character guard typo (`<` vs `<=`) creates a tiny textual diff that silently
+alters reachability or introduces deadlocks.
+
+`spock diff` also provides an automated equivalence check for TLA+ -> Spock migrations: passing
+`spock diff a.tla a.cfg b.spock` lowers the TLA+ side through `spock_migrate`, explores both
+sides identically, and proves whether the migrated or hand-ported `.spock` model preserves the
+transition system.
+
+## CLI contract
+
+```sh
+spock diff [OPTIONS] [ARGS...]
+```
+
+### Modes
+
+- **Pair mode**:
+  - `spock diff A B` — compares `.spock <-> .spock`, `.tla <-> .spock`, or `.tla <-> .tla`
+    (auto-discovering `<stem>.cfg` next to a `.tla` file when present).
+  - `spock diff a.tla a.cfg b.spock` (or `spock diff a.spock b.tla b.cfg`).
+  - `spock diff a.tla a.cfg b.tla b.cfg`.
+- **Git mode** (default when no positional arguments are given):
+  - `spock diff` finds all changed `.spock` and `.tla` files (commits since `--base`, staged
+    edits, unstaged edits, untracked files, and `.tla` files whose sibling `.cfg` changed),
+    reads the old side from `git show <base>:<path>`, and diffs each model pair.
+
+### Options
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--json` | off | Emit one JSON object per model pair per line (NDJSON) on stdout. |
+| `--base <REV>` | `origin/main` else `HEAD` | Base revision for git mode (invalid with positional files). |
+| `--model <NAME>` | all paired models | Select a specific model name. |
+| `--max-states <N>` | `100_000` | Maximum distinct reachable states explored per side. |
+| `--depth <K>` | unlimited | Maximum BFS depth explored per side (1-indexed, matching TLC / `spock check`). |
+| `--structural` | off | Compute structural diff only; skip behavioural exploration (verdict is `unknown`). |
+| `--quiet` | off | Suppress human-readable output; exit code still reflects the worst verdict. |
+
+### Exit codes
+
+When multiple model pairs are compared, the process exits with the code of the worst verdict
+(`identical < bisimilar < refines_* < differs < unknown < error`):
+
+| Code | Meaning |
+|---|---|
+| `0` | `identical` (or no changed specs in git mode) |
+| `1` | `bisimilar` |
+| `2` | `refines_a_b` or `refines_b_a` (also CLI usage errors) |
+| `3` | `differs` (accompanied by a verified witness) |
+| `15` | `unknown` (cap hit, `--structural`, or undecided without a witness) |
+| `150` | `error` (parse, typecheck, migration, or runtime evaluation error) |
+
+## JSON output schema
+
+With `--json`, `spock diff` writes one JSON object per model pair per line on stdout:
+
+```json
+{
+  "a": { "path": "...", "cfg": null, "model": "..." },
+  "b": { "path": "...", "cfg": null, "model": "..." },
+  "verdict": "identical|bisimilar|refines_a_b|refines_b_a|differs|unknown|error",
+  "structural": {
+    "fields": { "added": [], "removed": [], "changed": [] },
+    "actions": {
+      "added": [],
+      "removed": [],
+      "changed": [
+        { "name": "...", "arms_added": [], "arms_removed": [], "guard_changed": [] }
+      ]
+    },
+    "properties": { "added": [], "removed": [] },
+    "consts": { "added": [], "removed": [], "changed": [] }
+  },
+  "behaviour": {
+    "a": { "states": 14, "depth": 7, "deadlocks": 0, "truncated": false },
+    "b": { "states": 14, "depth": 7, "deadlocks": 0, "truncated": false }
+  },
+  "witness": null,
+  "properties": [
+    { "name": "State::safe", "kind": "invariant", "a": "pass", "b": "fail" }
+  ],
+  "notes": []
+}
+```
+
+`witness` is one of:
+
+- `null` (for `identical`, `bisimilar`, `refines_*`, `unknown`, `error`),
+- `{"kind": "trace", "side": "a"|"b", "trace": ["{ x: 0 }", "..."]}`, or
+- `{"kind": "property", "formula": "...", "side": "a"|"b"}` (a named property or verified HML
+  formula satisfied by `side` and not by the other side).
+
+`properties` is omitted when empty (`skip_serializing_if = "Vec::is_empty"`).
+
+## Reference-level explanation
+
+### Exact exploration (`spock_engine::explore_graph`)
+
+Both sides are lowered to `spock_ir::Program` and explored by `spock_engine::explore_graph`
+with COI, POR, and `auto_symmetry` disabled so state counts, depths, edges (including explicit
+self-loops), and deadlock counts are directly comparable. Unlike `spock check`, exploration does
+not halt on the first invariant or deadlock violation; it explores the complete reachable graph
+up to `max_states` and `max_depth`, counting every expanded state with zero raw successors
+(excluding valid `terminal` states) as a deadlock and recording per-property violations.
+
+Exploration also tracks `complete_depth`: the highest BFS level whose states were all fully
+expanded. If exploration truncates, witnesses are only accepted up to `complete_depth + 1`
+states (where the opponent graph is guaranteed complete).
+
+### TLA+ lowering
+
+Any `.tla` side is lowered through `spock_migrate::migrate_file` (or `migrate_str` in git mode)
+with its explicit or sibling `.cfg` file, producing `.spock` source that is then parsed,
+typechecked, and explored identically to native `.spock` specs.
+
+### Decision pipeline and verification
+
+1. **Shared property check**: Assumptions, invariants, range/type checks, step properties, and
+   temporal properties are evaluated on both sides. If a property with the same name passes on
+   one side and fails on the other, `differs` is returned with a `property` witness.
+2. **Isomorphism (`identical`)**: When neither side is truncated, `spock_diff` first attempts an
+   $O(|V| + |E|)$ exact state-preserving bijection (when schemas match) and otherwise runs
+   1-WL color refinement with budgeted individualization-refinement backtracking on the rooted
+   directed transition systems. Every candidate bijection is independently verified before
+   returning `identical`.
+
+   **Value-renaming consequence**: Because isomorphism allows renaming of both *fields and
+   values*, an edit to a constant or guard can still yield `identical` whenever the two
+   reachable transition graphs are isomorphic. For example, a 3-cycle `0 → 1 → 2 → 0` and a
+   3-cycle `0 → 1 → 3 → 0` are proven `identical` via the value renaming `2 ↦ 3`. Such edits
+   surface in the `structural` section (`actions.changed[].guard_changed`, `consts.changed`,
+   `fields`) rather than as a behavioural divergence.
+
+   **What the bijection does NOT allow**:
+   - An initial state cannot map to a non-initial state (and vice versa): `u ∈ I_A ⇔ φ(u) ∈ I_B`.
+   - Distinct states cannot be merged or split: `φ: S_A → S_B` must be a bijection.
+   - Edge direction and self-loops cannot be altered: `(u, v) ∈ R_A ⇔ (φ(u), φ(v)) ∈ R_B`.
+     (Note: each side's transition relation `R ⊆ S × S` is a set of directed transitions —
+     deduplicated per `(u, v)` pair, matching TLA+ next-state relation semantics — so parallel
+     action arms that emit the exact same `(u, v)` state pair collapse to one edge rather than
+     tracking multigraph multiplicity.)
+   - Shared property verdicts cannot disagree: if a named property passes on one side and fails
+     on the other, step 1 returns `differs` regardless of graph isomorphism.
+3. **Observable bisimulation and refinement (`bisimilar`, `refines_a_b`, `refines_b_a`)**: When
+   neither side is truncated and both sides share at least one non-ghost state field, partition
+   refinement computes the coarsest observable bisimulation (preserving common-field valuations
+   and deadlock status) and independently verifies it. If not bisimilar, greatest-fixpoint
+   completed simulation is checked in both directions (permitting stuttering on internal-only
+   fields when one side has strictly more fields) and independently verified.
+4. **Witnessed divergence (`differs`)**:
+   - Shortest concrete observable trace via subset-construction BFS on common fields, verified
+     on both graphs within `complete_depth`.
+   - Renaming-invariant structural trace witnesses (empty vs non-empty init, step-$k$ deadlock
+     reachability mismatch, trace-length impossibility, or Pigeonhole simple path longer than
+     the opponent's state space).
+   - Cleaveland-style Hennessy–Milner Logic (HML) distinguishing formula synthesized from the
+     partition refinement tree and independently model-checked on both graphs (`eval_hml`).
+5. **Sound fallback (`unknown`)**: If none of the above produces a proof or verified witness,
+   `spock diff` returns `unknown` with explanatory `notes`.
+
+## MCP integration (`spock_diff`)
+
+`spock mcp` exposes the `spock_diff` tool supporting both pair mode (`a`, optional `a_cfg`, `b`,
+optional `b_cfg`) and git mode (omitting `a` and `b`, with optional `base`), plus `model`,
+`max_states`, `depth`, and `structural`. All file paths enforce the MCP server's workspace-root
+containment policy.

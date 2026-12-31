@@ -397,6 +397,24 @@ well-definedness checks everywhere. `Nat` is likewise unbounded here, with a non
 predicate; each `Int`-to-`Nat` conversion is a `negative Nat` well-definedness obligation,
 not a hypothesis added to `next` ([RFD0018](RFD0018-natural-numbers.md)).
 
+#### Rational semantics (`Rational`)
+
+In states, actions and predicates, `spock prove` and `spock check --symbolic` use
+unbounded mathematical rationals. The SMT encoding uses `Real` in the linear
+fragment. Multiplication requires a constant operand and division requires a
+nonzero constant divisor. Explicit checking and concrete `const` evaluation
+require the reduced numerator and positive denominator to fit signed 64-bit
+integers.
+
+The decoder applies signs and reduces quotients before checking those bounds.
+A witness outside them still establishes the solver's verdict. For example,
+halving 1 repeatedly produces `1/9223372036854775808` at depth 63. A symbolic
+report keeps states 0 through 62 and includes `trace_decode_error` with the
+first omitted state (numbered from zero), field or argument, and value. The
+prefix's last state may still satisfy the invariant. A failed proof keeps each
+decodable side of the counterexample to induction and includes `decode_error`
+on the failure. JSON omits both diagnostic fields when decoding succeeds.
+
 #### Decidability and `unknown` diagnostics
 
 Following Ivy [S4, S5], `spock_smt` checks whether each VC lies in the decidable

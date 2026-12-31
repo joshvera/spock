@@ -1,6 +1,6 @@
 //! A large Cartesian product may promote init before exploring a single
 //! state. It must still demand errors and choose the first witness in order.
-use spock_engine::{Backend, Options, Outcome, check, check_on};
+use spock_engine::{Backend, Options, Outcome, Seed, check, check_on, seed};
 
 #[test]
 fn eager_initial_choices_preserve_error_order() {
@@ -34,7 +34,15 @@ model run {{
             assert!(matches!(reference.outcome, Outcome::Error { .. }));
         }
         for workers in [1, 4] {
-            let result = check(&p, &Options { workers, ..Options::exact() });
+            let opts = Options { workers, ..Options::exact() };
+            let Seed::Done(seeded) = seed(&p, &opts) else {
+                panic!("seeding missed an initial violation or evaluation error");
+            };
+            assert_eq!(seeded.outcome, reference.outcome);
+            assert_eq!(seeded.distinct, reference.distinct);
+            assert_eq!(seeded.generated, reference.generated);
+            assert_eq!(seeded.depth, reference.depth);
+            let result = check(&p, &opts);
             assert_eq!(result.outcome, reference.outcome);
             assert_eq!(result.distinct, reference.distinct);
             assert_eq!(result.generated, reference.generated);

@@ -11,11 +11,11 @@ from pathlib import Path
 
 
 REVISION = "a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6"
-SHA256 = "1b5ea4028e8c09190fa936bacd06927b30d8af1cacc364df02bc2f8436b503b6"
+SHA256 = "5faf7bc59a5240a9490dbebee7984a3ea0d0d4a6519bdd7d2c0f561ad18293c4"
 ARCHIVE = Path(__file__).with_name("fixtures.tar.xz")
 INPUT = re.compile(
     r"tests/(?:(?:spec|compare/lines|lang/deep)/(?:[\w-]+/)*[\w-]+\.(?:tla|cfg)"
-    r"|compare/cases/[\w-]+\.txt)",
+    r"|compare/lines/lines\.txt|compare/cases/[\w-]+\.txt)",
     re.ASCII,
 )
 

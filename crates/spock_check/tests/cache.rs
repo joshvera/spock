@@ -1,7 +1,7 @@
 //! The cache answers a run only with the report of the same build on the same program and
 //! options (RFD0002): every edit that can change the answer misses, and nothing else does.
 
-use spock_check::{Cache, Checked, Source, check};
+use spock_check::{Cache, Checked, Source, cached_in, check, remember};
 use spock_engine::{Options, Outcome, Report};
 use spock_ir::Program;
 
@@ -64,6 +64,21 @@ fn a_second_run_is_answered_with_the_first_runs_report() {
     let fresh = check(&program, &options(1), None);
     assert!(!cached(&fresh));
     assert_eq!(answer(&fresh.report), answer(&first.report));
+}
+
+#[test]
+fn a_remembered_report_is_the_next_sessions_hit() {
+    let f = cache();
+    let program = load(SPEC, "a");
+    let first = check(&program, &options(1), None);
+    let session = f.cache.session();
+    remember(&program, &options(1), &session, &first.report);
+    session.commit();
+    let session = f.cache.session();
+    let hit = cached_in(&program, &options(1), &session).expect("stored report");
+    assert!(cached(&hit));
+    assert_eq!(hit.report.elapsed, first.report.elapsed);
+    assert_eq!(answer(&hit.report), answer(&first.report));
 }
 
 #[test]

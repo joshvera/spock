@@ -91,7 +91,7 @@ impl BuildId {
         {
             binary.digest
         } else {
-            let digest = Digest::of_bytes(&fs::read(&path).ok()?);
+            let digest = Digest::of_reader(fs::File::open(&path).ok()?).ok()?;
             known.retain(|binary| binary.path != path);
             known.insert(0, Binary { path, stat, digest });
             known.truncate(MAX_BINARIES);

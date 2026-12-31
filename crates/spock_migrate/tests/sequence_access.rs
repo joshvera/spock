@@ -90,3 +90,91 @@ Bad == \A item \in ToEntries(Entries) : item.n < 2
         |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
     );
 }
+
+#[test]
+fn literal_arguments_use_sequence_context_and_keep_evaluation_errors() {
+    let source = r#"---- MODULE LiteralSequences ----
+EXTENDS Integers, Sequences
+VARIABLE i
+Init == i = 0
+Next == UNCHANGED i
+Good == /\ <<1,2,3>> \in Seq(Nat)
+        /\ <<1,-2,3>> \notin Seq(Nat)
+        /\ <<>> \in Seq(Nat)
+        /\ <<>> \o <<>> = <<>>
+        /\ <<>> \o <<2,3>> = <<2,3>>
+        /\ Append(<<>>, "a") = <<"a">>
+        /\ SelectSeq(<<-1,2,-3,4>>, LAMBDA v : v \in Nat) = <<2,4>>
+        /\ SelectSeq(<<TRUE,FALSE>>, LAMBDA v : v) = <<TRUE>>
+Bad == <<1,-2,3>> \in Seq(Nat)
+Partial == <<-1, 1 \div i>> \in Seq(Nat)
+===="#;
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
+    run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
+}
+
+#[test]
+fn symbolic_sequence_equality_observes_both_domains() {
+    let source = r"---- MODULE SequenceEquality ----
+EXTENDS Integers, Sequences
+VARIABLE i
+Init == i = 0
+Next == i' = 1 - i
+Good == /\ Seq({1}) = Seq({1})
+        /\ Seq({i, 1}) = Seq(i..1)
+        /\ Seq({}) # Seq({i})
+        /\ Seq({}) = Seq(1..0)
+        /\ (i = 0 \/ Seq({1 \div i}) = Seq({1}))
+Bad == Seq({i}) = Seq({0})
+Partial == Seq({1}) # Seq({1 \div i})
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+    run(source, "Partial", |o| matches!(o, Outcome::Error { .. }));
+}
+
+#[test]
+fn local_seq_operator_compares_its_results() {
+    let source = r"---- MODULE LocalSeq ----
+EXTENDS Naturals
+VARIABLE i
+Init == i = 0
+Next == UNCHANGED i
+Seq(s) == s % 2
+Good == Seq(1) = Seq(3)
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+}
+
+#[test]
+fn empty_sequences_still_demand_the_domain_of_seq() {
+    let source = r"---- MODULE Demand ----
+EXTENDS Integers, Sequences
+VARIABLES i, xs
+Init == i = 0 /\ xs = <<>>
+Next == i' = 1 /\ xs' = <<1>>
+Good == /\ (i = 0 \/ xs \in Seq({1 \div i}))
+        /\ <<>> \in Seq({i})
+        /\ xs \in Seq(i..i)
+        /\ (xs \notin Seq(2..1) \/ i = 0)
+        /\ (i = 0 \/ xs \notin Seq({i + 1}))
+Bad == xs \in Seq({i + 1})
+Partial == xs \in Seq({1 \div i})
+Bounds == xs \in Seq(1..(1 \div i))
+Literal == <<>> \notin Seq({1 \div i})
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace, .. } if trace.len() == 2),
+    );
+    for property in ["Partial", "Literal", "Bounds"] {
+        run(source, property, |o| matches!(o, Outcome::Error { .. }));
+    }
+}

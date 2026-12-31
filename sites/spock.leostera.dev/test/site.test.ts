@@ -5,6 +5,7 @@ import { OUT, render } from '../scripts/examples.ts';
 import { EXAMPLES } from '../src/try/examples.ts';
 import { fastestRun, featuredGroup, heroTabs, verifiedTime } from '../../../bench/featured/results.ts';
 import { heroBenchChart } from '../src/results.ts';
+import { GUIDE_PATHS, SIBLING_GUIDES } from '../src/guides.ts';
 import { handle } from '../src/worker.ts';
 import { paint } from '../src/sessions.ts';
 
@@ -49,107 +50,178 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('/typed-tla.pdf');
   });
 
-  test('serves the install guide as Markdown', async () => {
+  test('serves the install guide as Markdown with npm-first commands and progressive-disclosure links', async () => {
     const res = handle(new Request('https://spock.leostera.dev/install.md'));
     expect(res).not.toBeNull();
     expect(res!.status).toBe(200);
     expect(res!.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+    expect(res!.headers.get('cache-control')).toBe('public, max-age=300');
     expect(res!.headers.get('x-content-type-options')).toBe('nosniff');
     const txt = await res!.text();
-    expect(txt).toContain('spock skill');
-    expect(txt).toContain('spock_trace');
-    expect(txt).toContain('vitest-spock');
-    // The example reads the post-state from the system rather than scripting the expected trace.
-    expect(txt).toContain('action: "cancel", args: [], state: { free: stock.free, held: stock.held }');
-    expect(txt).toContain('requireAllFields: true');
-    expect(txt).toContain('requireFields');
-    // Agents install or upgrade to the latest release, never keep whatever is installed.
-    expect(txt).toContain('releases/latest');
-    expect(txt).toContain('install.sh | sh');
-    expect(txt).toContain('install.sh | SPOCK_CUDA=1 sh');
-    expect(txt).toContain('checked on CUDA GPU');
-    expect(txt).toContain('spock-cli@latest');
-    expect(txt).not.toMatch(/\(v0\.\d+\)/);
-  });
-
-  test('project onboarding uses spec/ with bare and explicit commands', async () => {
-    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
-    const workflow = guide.slice(guide.indexOf('## Workflow in a project'));
-    expect(workflow).toContain('spec/<protocol>.spock');
-    for (const command of [
+    for (const token of [
+      'npm install -g spock-cli@latest',
+      'bun add -D spock-cli',
+      'install.sh | sh',
+      'install.sh | SPOCK_CUDA=1 sh',
+      'checked on CUDA GPU',
+      'spock-cli@latest',
+      'spock skill',
+      'spock init',
       'spock spec/',
-      'spock check spec/protocol.spock --model small',
-      'spock check --gpu spec/protocol.spock --model large',
-      'spock prove spec/protocol.spock --model any_n --triage-depth 6',
-      'spock check spec/protocol.spock --model any_n --symbolic --depth 8',
-    ]) expect(workflow).toContain(command);
-    expect(workflow).not.toContain('specs/');
-    expect(workflow).toContain('Bare `spock` is `spock check` with the same arguments and defaults to `./spec`');
-    expect(workflow).toContain('each model\'s `expect`');
+      'spock check',
+      'spock prove',
+      'spock test',
+      'spock trace',
+      'spock fmt',
+      'spock lint',
+      'spock migrate',
+      'spock daemon',
+      'spock mcp',
+      'spock lsp',
+      'spock upgrade',
+      'Do you want just the setup, or a spec-driven bug hunt?',
+    ]) expect(txt).toContain(token);
+    expect(txt.indexOf('npm install -g spock-cli@latest')).toBeLessThan(txt.indexOf('install.sh | sh'));
+    for (const sibling of SIBLING_GUIDES) {
+      expect(txt).toMatch(new RegExp(`\\]\\((?:\\.\\/)?${sibling.filename.replace('.', '\\.')}(?:#[^)]+)?\\)`));
+    }
+    expect(txt).not.toMatch(/\(v0\.\d+\)/);
+    expect(txt).not.toMatch(/\bunreleased main\b|\bon (?:current )?main\b|\bnot yet released\b/i);
   });
 
-  test('the install guide covers 0.14.0 and preserves the 0.13.0 migration boundary', async () => {
-    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
-    const release = guide.indexOf('## New in Spock 0.14.0');
-    expect(release).toBeGreaterThan(guide.indexOf('## Keep verifying'));
-    expect(guide).not.toContain('unreleased');
-    expect(guide).toContain('In 0.14.0 these grade each model\'s `expect`');
-    const section = guide.slice(release).replace(/\s+/g, ' ');
+  test('serves every Markdown guide with 200, empty HEAD, 405 POST, and sibling links from install.md', async () => {
+    const origin = 'https://spock.leostera.dev';
+    expect(GUIDE_PATHS).toEqual([
+      '/install.md',
+      '/syntax.md',
+      '/migrate_from_tla.md',
+      '/migrate_from_quint.md',
+      '/daemon.md',
+      '/bug_hunting.md',
+      '/migration.md',
+    ]);
+    for (const path of GUIDE_PATHS) {
+      const get = handle(new Request(origin + path))!;
+      expect(get.status).toBe(200);
+      expect(get.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+      expect(get.headers.get('cache-control')).toBe('public, max-age=300');
+      expect(get.headers.get('x-content-type-options')).toBe('nosniff');
+      expect((await get.text()).trim().length).toBeGreaterThan(0);
+
+      const head = handle(new Request(origin + path, { method: 'HEAD' }))!;
+      expect(head.status).toBe(200);
+      expect(head.headers.get('content-type')).toBe('text/markdown; charset=utf-8');
+      expect(await head.text()).toBe('');
+
+      const post = handle(new Request(origin + path, { method: 'POST' }))!;
+      expect(post.status).toBe(405);
+      expect(post.headers.get('allow')).toBe('GET, HEAD');
+    }
+    const install = await handle(new Request(`${origin}/install.md`))!.text();
+    for (const sibling of SIBLING_GUIDES) {
+      expect(install).toContain(sibling.filename);
+    }
+  });
+
+  test('bug_hunting.md preserves consent boundaries, the 7-step loop, proof limits, and trace instrumentation', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/bug_hunting.md'))!.text();
+    expect(guide).toMatch(/wait for the answer/i);
+    expect(guide).toMatch(/setup only/i);
+    expect(guide).toMatch(/opt-in does not authorize production access/i);
+    for (const step of [
+      'Map the promised behavior',
+      'Challenge the design',
+      'Drive the real implementation',
+      'Turn a discrepancy into a test',
+      'Repair and replay',
+      'Prove what can be proved',
+      'Repeat within the agreed scope',
+    ]) expect(guide).toContain(step);
+    for (const boundary of [
+      'A regression test must fail before the fix and pass after it.',
+      "a matching finite prefix alone doesn't establish completion",
+      "a proof of the model isn't a proof",
+      'obligations as not checked, not passes.',
+      'spock trace gen FILE --model NAME',
+      'spock test',
+      'requireAllFields: true',
+      'requireFields',
+      'action: "cancel", args: [], state: { free: stock.free, held: stock.held }',
+      'spock_trace',
+      'vitest-spock',
+    ]) expect(guide).toContain(boundary);
+    expect(guide).toMatch(/mode\s*=\s*dst/);
+    expect(guide).toMatch(/mode\s*=\s*drive/);
+    expect(guide).not.toMatch(/\bunreleased main\b|\bon (?:current )?main\b|\bnot yet released\b/i);
+  });
+
+  test('syntax.md covers core language features and authoring tooling', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/syntax.md'))!.text();
+    for (const token of ['Nat', 'exists', 'spock fmt', 'spock.toml', 'spock lsp']) {
+      expect(guide).toContain(token);
+    }
+    expect(guide).toMatch(/fn\([^)]*\)/);
+    expect(guide).toMatch(/\buse\b/);
+    expect(guide).toMatch(/root/i);
+    expect(guide).toMatch(/\bany\b/);
+    expect(guide).toMatch(/fairness/i);
+    expect(guide).toMatch(/\bview\b/i);
+  });
+
+  test('migrate_from_tla.md and migrate_from_quint.md cover bidirectional spock migrate workflows', async () => {
+    const tla = await handle(new Request('https://spock.leostera.dev/migrate_from_tla.md'))!.text();
+    expect(tla).toContain('spock migrate');
+    expect(tla).toContain('--to tla');
+    expect(tla).toContain('TypeOK');
+    expect(tla).toMatch(/parity|TLC/i);
+
+    const quint = await handle(new Request('https://spock.leostera.dev/migrate_from_quint.md'))!.text();
+    expect(quint).toContain('spock migrate');
+    expect(quint).toContain('--to quint');
+    expect(quint).toContain('Quint');
+    expect(quint).toMatch(/\.qnt/i);
+  });
+
+  test('migration.md preserves the 0.13->0.14 and 0.16->0.17 migration facts', async () => {
+    const guide = await handle(new Request('https://spock.leostera.dev/migration.md'))!.text();
+    expect(guide).toContain('# Moving from 0.16.0 to 0.17.0');
+    expect(guide).toContain('fn(...) { ... }');
+    const v14 = guide.indexOf('# Moving from 0.13.0 to 0.14.0');
+    expect(v14).toBeGreaterThan(-1);
+    const section = guide.slice(v14).replace(/\s+/g, ' ');
     for (const fact of [
-      'These features shipped in 0.14.0.',
-      'https://github.com/leostera/spock/blob/main/docs/migration.md',
-      '`exists x: T { .. }` is the Boolean "there is" quantifier.',
-      '0.14.0 rejects it in a `Bool` expression',
-      '`any p: Proc { self.a(p), self.b(p) }` takes either step for each `p`',
-      '0.13.0 has no `exists`',
-      'including zero',
-      'a negative value is an error, never clamped or wrapped',
-      'checked signed 64-bit integer, so overflow is an error',
-      '`spock prove` and `--symbolic` treat it as unbounded',
-      '`--root DIR` if given, else the entry file\'s nearest ancestor directory named `spec`, else the entry file\'s own directory',
-      'import cycles are errors',
-      'one total `--workers N` budget',
-      'Each model is graded against its `expect`, `ok` by default.',
-      '`--quiet` prints `.` or `E` per model',
-      '`--ignore-expect` gives raw actual-outcome exits',
-      'one report per model as JSON lines, with `expected`, `expectation_matched` and `passed`',
-      '`spock test` is removed: run `spock check` with the same arguments.',
-      'Bare `spock` is `spock check` with the same arguments.',
-      'It counts obligations, never states',
-      'A consecution CTI never matches `expect = invariant(..)`',
-      'A matching initiation failure is a reachable violation',
-      'variants are vertical',
+      'This guide targets **0.14.0**.',
+      'Replace Boolean existential `any` with `exists`',
+      '0.13.0: any p: Proc { self.ready[p] }',
+      '0.14.0: exists p: Proc { self.ready[p] }',
+      'Nondeterministic actions still use `any`.',
+      'any p: Proc { self.send(p), self.retry(p) }',
+      'Every arm starts from the same state.',
+      '`Nat` includes zero.',
+      'negative values are errors, not clamps or wrapping conversions.',
+      'CPU checks use the existing signed i64 representation and report overflow',
+      'SMT uses unbounded naturals.',
+      "The default is the nearest containing directory named `spec`, otherwise the entry file's directory.",
+      '`--root DIR` overrides module resolution',
+      'escaping links and cycles are refused; shared dependencies are allowed.',
+      '`--workers N` is one total search/solver budget across the suite',
+      "Both suite commands grade each model's `expect`.",
+      'Quiet changes presentation only: dots/E, unexpected details, then a summary.',
+      'Use `--ignore-expect` in scripts that inspect raw verdicts or require the old exit codes:',
+      'one actual report per model with `expected`, `expectation_matched` and `passed`',
+      '`spock test` is removed. Run `spock check` with the same arguments',
+      'Bare `spock` now runs `spock check`',
+      'Proof progress goes to stderr with real phases and obligation counts, never invented state counts',
+      'consecution CTIs remain incomplete for an expected violation even if separate triage reaches the pre-state.',
+      'Current proof grading recognizes matching initiation failures as reachable violations',
+      'Variants use one constructor per line',
       '`spock init [DIR]`',
       '`[check].max_distinct`',
       '`[check].gpu = true`',
       '`spock lsp`',
-      'not on the Marketplace',
-      'Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift',
-      'unpublished examples, not new integration packages',
+      'not a published Marketplace package.',
+      'Go, pytest, Jest, Vitest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift',
     ]) expect(section).toContain(fact);
-    expect(guide).toContain('spock trace gen FILE --model NAME');
-    expect(guide).toContain('spock test');
-  });
-
-  test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {
-    const guide = await handle(new Request('https://spock.leostera.dev/install.md'))!.text();
-    const consent = guide.indexOf('## Choose how far to go');
-    const workflow = guide.indexOf('## Workflow in a project');
-    expect(consent).toBeGreaterThan(guide.indexOf('## Learn the language'));
-    expect(workflow).toBeGreaterThan(consent);
-    expect(guide).toContain('Do you want just the setup, or a spec-driven bug hunt?');
-    expect(guide).toContain('wait for the answer');
-    expect(guide).toContain('If the user wants **setup only**, stop');
-    expect(guide).toContain('The opt-in does not authorize production access');
-    for (const step of [
-      'Map the promised behavior', 'Challenge the design', 'Drive the real implementation',
-      'Turn a discrepancy into a test', 'Repair and replay', 'Prove what can be proved',
-      'Repeat within the agreed scope',
-    ]) expect(guide).toContain(step);
-    expect(guide).toContain('A regression test must fail before the fix and pass after it.');
-    expect(guide).toContain("a matching finite prefix alone doesn't establish completion");
-    expect(guide).toContain("a proof of the model isn't a proof");
-    expect(guide).toContain('obligations as not checked, not passes.');
   });
 
   test('old setup prompts redirect to the read-only install guide', async () => {
@@ -321,6 +393,12 @@ describe('spock.leostera.dev worker', () => {
     expect(html.split('<footer')[0]).not.toContain('The Little Checker');
     expect(html).toContain('href="/try"');
     expect(html).toContain('href="/install.md"');
+    expect(html).toContain('href="/syntax.md"');
+    expect(html).toContain('href="/migrate_from_tla.md"');
+    expect(html).toContain('href="/migrate_from_quint.md"');
+    expect(html).toContain('href="/daemon.md"');
+    expect(html).toContain('href="/bug_hunting.md"');
+    expect(html).toContain('href="/migration.md"');
     expect(html).toContain('href="/compare/tla"');
     expect(html).toContain('href="/compare/quint"');
     expect(html).toContain('href="/compare/lemmascript"');

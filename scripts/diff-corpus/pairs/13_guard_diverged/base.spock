@@ -1,0 +1,38 @@
+// Base spec cycling 0 -> 1 -> 2 -> 0 (neither refines nor is refined by variant).
+struct State {
+    count: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action step_0(self) -> State {
+        require self.count == 0;
+        State { count: 1 }
+    }
+
+    action step_1(self) -> State {
+        require self.count == 1;
+        State { count: 2 }
+    }
+
+    action reset(self) -> State {
+        require self.count == 2;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.step_0(),
+            self.step_1(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

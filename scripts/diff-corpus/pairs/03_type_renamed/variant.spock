@@ -1,0 +1,28 @@
+// Variant spec with type `Phase` renamed to `Stage`.
+type Stage =
+    | Idle
+    | Busy
+    | Done
+
+struct State {
+    phase: Stage,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Idle }
+    }
+
+    action next(self) -> State {
+        match self.phase {
+            Idle => State { phase: Busy },
+            Busy => State { phase: Done },
+            Done => State { phase: Idle },
+        }
+    }
+}
+
+model fsm {
+    init = State::init;
+    next = State::next;
+}

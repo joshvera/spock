@@ -10,8 +10,8 @@
 //! an entry's words stay valid for the store's life. Publishing a slot with Release makes
 //! the entry's words visible to a reader that loads it with Acquire.
 //!
-//! The table grows only when no other thread uses the store ([`Store::grow`]): the search
-//! grows it between levels, while its workers wait.
+//! Between levels the search can grow the table while its workers wait. During a level,
+//! live growth waits only for inserts and keeps old tables alive for concurrent readers.
 
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
@@ -100,9 +100,8 @@ const ID_BITS: u32 = 48;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
 /// An entry's header holds its length in these bits, under its kind.
 pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
-/// Per-writer direct-mapped L1 cache for small (len <= 6) compound values (records, messages,
-/// tuples, short sets/seqs/maps): 256 * 64B = 16 KiB (one cache line per entry), avoiding
-/// global `Store` table probes, atomics, and `Store::entry` pointer chasing on hits.
+/// Per-writer direct-mapped cache, 512 cache lines. Short entries keep
+/// the words inline. Larger entries point back to immutable store words.
 const SMALL_L1_SIZE: usize = 512;
 const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
 const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
@@ -111,7 +110,8 @@ const SMALL_L1_MAX_LEN: usize = 6;
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct SmallL1 {
-    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (2..=7).
+    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: size code.
+    /// Codes 2..=7 are inline lengths plus one, 8 marks longer entries.
     /// Zero means empty (valid entries are always non-zero).
     meta: u64,
     word: Word,
@@ -128,19 +128,43 @@ fn small_l1_meta(kind: Kind, len: usize, hash: u64) -> u64 {
     (((len as u64) + 1) << 60) | ((kind as u64) << 56) | (hash & SMALL_L1_HASH_MASK)
 }
 
-#[repr(align(128))]
+// Keep the chunk directory read by all workers ahead of the writer's frequently
+// modified counters and flags. On 64-bit Linux they occupy separate cache lines.
+#[repr(C, align(128))]
 struct Arena {
     chunks: Box<[AtomicPtr<u64>]>,
     /// Each chunk's length in words, for freeing it.
     sizes: Box<[AtomicUsize]>,
-    /// Entries this arena's writer published.
-    count: AtomicUsize,
-    claimed: AtomicBool,
     /// Where the arena's last writer left off, for the next one: a [`StoreWriter`]'s chunk,
     /// offset and next chunk.
     left: Mutex<(Option<usize>, usize, usize)>,
-    /// `true` while this writer is probing `Store::slots` inside `StoreWriter::intern`.
+    /// Entries this arena's writer published.
+    count: AtomicUsize,
+    claimed: AtomicBool,
+    /// Set while this writer can publish to the current table.
     in_intern: AtomicBool,
+}
+
+impl Arena {
+    /// Count a publication and ask for a load-factor check every 4096 entries.
+    /// Other workers only read this count. The exclusive writer claim hands off
+    /// the last count on reuse, so no atomic read-modify-write is needed.
+    #[inline]
+    fn record_entry(&self) -> bool {
+        let count = self.count.load(Ordering::Relaxed) + 1;
+        self.count.store(count, Ordering::Relaxed);
+        count & 0xfff == 0
+    }
+}
+
+/// A worker can catch an allocation panic and keep its writer. Release the arena on
+/// unwind too, or another worker waiting to grow the table could spin forever.
+struct Inserting<'a>(&'a AtomicBool);
+
+impl Drop for Inserting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Heap-allocated slot table wrapper so readers can load a thin pointer atomically
@@ -454,7 +478,7 @@ impl Store {
     /// other writers are actively computing in parallel. Quiesces only active `in_intern`
     /// probes (bounded hash lookups, never VM loops or barriers), so this cannot deadlock.
     fn grow_live(&self, target_log2: u32) {
-        let _guard = self.grow_mu.lock().expect("store grow lock");
+        let guard = self.grow_mu.lock().expect("store grow lock");
         if self.slots().len() >= (1usize << target_log2) {
             return;
         }
@@ -470,6 +494,7 @@ impl Store {
         let res = unsafe { self.grow_inner(target_log2, threads, false) };
         self.growing.store(false, Ordering::Release);
         self.grow_cv.notify_all();
+        drop(guard); // Report allocation failure outside the lock.
         res.unwrap_or_else(|no| panic!("{no}"));
     }
 }
@@ -558,7 +583,7 @@ pub struct StoreWriter<'s> {
     single_thread: bool,
     /// Per-writer cache of empty compound values (`words.is_empty()`), indexed by `Kind`.
     empty_words: [Word; 10],
-    /// Per-writer 32 KiB cache-line-aligned L1 cache for `1 <= words.len() <= 6` values.
+    /// Per-writer 32 KiB cache for nonempty compound values.
     small_l1: Box<[SmallL1; SMALL_L1_SIZE]>,
 }
 
@@ -673,11 +698,23 @@ impl<'s> StoreWriter<'s> {
             slot.w[..len].copy_from_slice(words);
             return word;
         }
-        if self.single_thread {
+        // Longer values use a distinct size code. A matching tag is
+        // only a hint: verify the full length and contents before reuse.
+        let idx = (hash as usize) & SMALL_L1_MASK;
+        let meta = small_l1_meta(kind, SMALL_L1_MAX_LEN + 1, hash);
+        let cached = &self.small_l1[idx];
+        if cached.meta == meta && words_eq(self.store.words(cached.word), words) {
+            return cached.word;
+        }
+        let word = if self.single_thread {
             self.intern_single(kind, words, hash)
         } else {
             self.intern_shared(kind, words, hash)
-        }
+        };
+        let slot = &mut self.small_l1[idx];
+        slot.meta = meta;
+        slot.word = word;
+        word
     }
 
     /// Single-threaded path: zero `SeqCst` barriers and zero atomic CAS contention.
@@ -699,11 +736,7 @@ impl<'s> StoreWriter<'s> {
                     let id = self.stage(kind, words);
                     slots[i].store((tag << ID_BITS) | id, Ordering::Relaxed);
                     self.commit(words.len());
-                    let prev = arena.count.load(Ordering::Relaxed);
-                    arena.count.store(prev + 1, Ordering::Relaxed);
-                    if (prev & 0xfff) == 0xfff && store.len() * 2 > slots.len() {
-                        need_grow = true;
-                    }
+                    need_grow = arena.record_entry() && store.len() * 2 > slots.len();
                     break Some(Word::compound(kind.tag(), id));
                 }
                 if slot >> ID_BITS == tag {
@@ -778,8 +811,9 @@ impl<'s> StoreWriter<'s> {
                 store.wait_for_grow();
             }
             arena.in_intern.store(true, Ordering::SeqCst);
+            let inserting = Inserting(&arena.in_intern);
             if store.growing.load(Ordering::SeqCst) {
-                arena.in_intern.store(false, Ordering::Release);
+                drop(inserting);
                 store.wait_for_grow();
                 continue;
             }
@@ -802,10 +836,7 @@ impl<'s> StoreWriter<'s> {
                     ) {
                         Ok(_) => {
                             self.commit(words.len());
-                            let prev = arena.count.fetch_add(1, Ordering::Relaxed);
-                            if (prev & 0xfff) == 0xfff && store.len() * 2 > slots.len() {
-                                need_grow = true;
-                            }
+                            need_grow = arena.record_entry() && store.len() * 2 > slots.len();
                             break Some(Word::compound(kind.tag(), id));
                         }
                         Err(winner) => slot = winner,
@@ -831,7 +862,7 @@ impl<'s> StoreWriter<'s> {
             };
 
             let target_log2 = slots.len().trailing_zeros() + 1;
-            arena.in_intern.store(false, Ordering::Release);
+            drop(inserting);
 
             if need_grow {
                 store.grow_live(target_log2);
@@ -950,6 +981,32 @@ pub(crate) mod tests {
         READ.set(0);
         drop(store);
         assert_eq!(READ.get(), 1, "one chunk made, of {CHUNKS} in each of two arenas");
+    }
+
+    #[test]
+    fn long_cache_hits_check_the_entire_value() {
+        for single in [false, true] {
+            let store = Store::new(8, 1);
+            store.set_single_threaded(single);
+            let mut writer = store.writer(0);
+            let words = [Word::int(7); 9];
+            let a = writer.intern(Kind::Seq, &words);
+            assert_eq!(a, writer.intern(Kind::Seq, &words));
+            let shorter = writer.intern(Kind::Seq, &words[..8]);
+            let mut other = words;
+            other[8] = Word::int(8);
+            let b = writer.intern(Kind::Seq, &other);
+            assert_ne!(a, shorter);
+            assert_ne!(a, b);
+            // Simulate tag collisions with a different length or a different last word.
+            let index = entry_hash(Kind::Seq, &words) as usize & SMALL_L1_MASK;
+            for wrong in [shorter, b] {
+                assert_eq!(writer.intern(Kind::Seq, &words), a);
+                writer.small_l1[index].word = wrong;
+                assert_eq!(writer.intern(Kind::Seq, &words), a);
+            }
+            assert_ne!(writer.intern(Kind::Tuple, &words), a);
+        }
     }
 
     #[test]
@@ -1081,8 +1138,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_insert_and_growth_leave_the_store_available() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let store = Store::new(4, 2);
+        let mut writer = store.writer(0);
+        // A worker catches allocation failures without dropping its writer.
+        writer.next_chunk = CHUNKS;
+        let result = catch_unwind(AssertUnwindSafe(|| writer.intern(Kind::Seq, &[Word::TRUE])));
+        assert!(result.is_err());
+        assert!(!store.arenas[0].in_intern.load(Ordering::Acquire));
+
+        NO_MEMORY.set(Some("slots"));
+        let result = catch_unwind(AssertUnwindSafe(|| store.grow_live(5)));
+        NO_MEMORY.set(None);
+        assert!(result.is_err());
+        assert_eq!(store.capacity(), 16);
+        store.grow_live(5);
+        let word = store.writer(1).intern(Kind::Seq, &[Word::TRUE]);
+        assert_eq!(store.words(word), &[Word::TRUE]);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
     fn writers_racing_store_each_value_once() {
-        let store = Store::new(16, 8);
+        // Force repeated live growth while other writers race to publish the same keys.
+        let store = Store::new(5, 8);
         let words: Vec<Vec<Word>> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..8)
                 .map(|t| {
@@ -1107,6 +1188,14 @@ pub(crate) mod tests {
                 })
                 .collect()
         });
+        assert_eq!(store.len(), 2000);
+        assert!(store.capacity() >= 2000);
+        // A fresh writer has an empty cache and must find every published ID.
+        let mut again = store.writer(0);
+        for (k, &word) in words[0].iter().enumerate() {
+            let k = k as i32;
+            assert_eq!(word, again.intern(Kind::Set, &[Word::int(k), Word::int(-k)]));
+        }
         assert_eq!(store.len(), 2000);
         for other in &words[1..] {
             assert_eq!(other, &words[0], "every writer got the same words");

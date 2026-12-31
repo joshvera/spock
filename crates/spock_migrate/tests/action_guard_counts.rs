@@ -1,0 +1,110 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn guard(expr: &str, expected: Option<u64>) {
+    let source = format!(
+        r"---- MODULE Guard ----
+EXTENDS Integers
+VARIABLE x
+P == x >= 0 \/ x <= 1
+Local(z) == LET b == 1 IN IF x < b THEN (z = 0 \/ z <= b) ELSE z = 0
+Witness(z) == \E i \in {{1,2}} : i >= z
+Init == x = 0
+Next == /\ {expr}
+        /\ x' = 1
+===="
+    );
+    for optimize in [true, false] {
+        let output = migrate_str(
+            &source,
+            Some("INIT Init\nNEXT Next\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(
+            output.typecheck_errors.is_empty(),
+            "{:?}\n{}",
+            output.typecheck_errors,
+            output.code
+        );
+        let program = spock_types::load("case.spock", &output.code, None).unwrap();
+        let result = check(&program, &Options::exact());
+        if let Some(generated) = expected {
+            assert_eq!(result.outcome, Outcome::Ok, "{expr}\n{}", output.code);
+            assert_eq!(result.distinct, 2);
+            assert_eq!(result.generated, generated, "{expr}\n{}", output.code);
+        } else {
+            assert!(
+                matches!(result.outcome, Outcome::Error { ref message, .. } if message.contains("zero")),
+                "{:?}\n{}",
+                result.outcome,
+                output.code
+            );
+        }
+    }
+}
+
+#[test]
+fn existential_action_guards_enumerate_satisfying_witnesses() {
+    guard(r"(\E i \in {1,2}: i >= x)", Some(5));
+    guard(r"Witness(x)", Some(5));
+    guard(r"((\E i \in {1,2}: i >= x) = TRUE)", Some(3));
+    guard(r"(\E i \in {1,2}: TRUE \/ TRUE)", Some(9));
+}
+
+#[test]
+fn a_later_action_witness_can_demand_an_error() {
+    guard(r"(\E i \in {1,2}: i = 1 \/ 1 \div (2-i) = 1)", None);
+    guard(r"((\E i \in {1,2}: i = 1 \/ 1 \div (2-i) = 1) = TRUE)", Some(3));
+}
+
+#[test]
+fn universally_quantified_alternatives_multiply_only_overlaps() {
+    guard(r"(\A i \in {1,2}: TRUE \/ TRUE)", Some(9));
+    guard(r"(\A i \in {1,2}: i = 1 \/ TRUE)", Some(5));
+    guard(r"(\A i \in {1,2}: i = 1 \/ i = 2)", Some(3));
+    guard(r"(TRUE \/ (\A i \in {1,2}: TRUE \/ TRUE))", Some(11));
+    guard(r"((\A i \in {1,2}: TRUE \/ TRUE) = TRUE)", Some(3));
+    guard(r"(\A i \in 1..0: TRUE \/ TRUE)", Some(3));
+}
+
+#[test]
+fn universal_guards_demand_alternatives_only_on_reachable_paths() {
+    guard(r"(\A i \in {1,2}: TRUE \/ 1 \div 0 = i)", None);
+    guard(r"(IF x >= 0 THEN TRUE ELSE (\A i \in {1,2}: TRUE \/ 1 \div 0 = i))", Some(3));
+    guard(r"(TRUE \/ (\A i \in 1..2: FALSE \/ 1 \div (i-2) = 5))", Some(3));
+}
+
+#[test]
+fn nested_action_choices_preserve_boolean_contexts_and_multiplicity() {
+    guard(r"(TRUE \/ (P /\ P))", Some(11));
+    guard(r"((P /\ P) \/ FALSE)", Some(9));
+    guard(r"(x = 1 => P)", Some(4));
+    guard(r"(P => TRUE)", Some(3));
+    guard(r"(IF P THEN TRUE ELSE (TRUE \/ TRUE))", Some(3));
+    guard(r"(IF P THEN P ELSE FALSE)", Some(5));
+    guard(r"(IF x=0 THEN P ELSE (P /\ P))", Some(7));
+    guard(r"(IF x>=0 THEN P ELSE (1 \div 0 = x \/ TRUE))", Some(5));
+    guard(r"((x=1 => P) = TRUE)", Some(3));
+}
+
+#[test]
+fn universal_alternatives_only_branch_when_the_premise_holds() {
+    guard(r"(TRUE => \A i \in {1,2}: i = 1 => TRUE \/ TRUE)", Some(5));
+    guard(r"(FALSE => \A i \in {1 \div 0}: TRUE \/ TRUE)", Some(3));
+    guard(r"(\A i \in {1,2}: i = 2 => TRUE \/ 1 \div (i-1) = 1)", Some(5));
+    guard(r"(\A i \in {1,2}: i = 1 => TRUE \/ 1 \div (i-1) = 1)", None);
+}
+
+#[test]
+fn a_guarded_disjunct_demands_only_the_selected_witness_domain() {
+    guard(r"(TRUE \/ (TRUE /\ (\E i \in {1,2}: i > 0)))", Some(7));
+    guard(r"(TRUE \/ (FALSE /\ (\E i \in {1 \div 0}: i = 1)))", Some(3));
+    guard(r"(TRUE \/ (TRUE /\ (\E i \in {1 \div 0}: i = 1)))", None);
+}
+
+#[test]
+fn named_guards_keep_local_bindings_in_each_selected_path() {
+    guard("Local(0)", Some(4));
+    guard("Local(0) = TRUE", Some(3));
+}

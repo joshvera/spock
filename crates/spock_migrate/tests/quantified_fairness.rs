@@ -73,3 +73,80 @@ fn dependent_domain_errors_are_demanded_only_for_existing_outer_values() {
         assert!(matches!(run(&empty, "Done", opt), Outcome::TemporalViolated { .. }));
     }
 }
+
+#[test]
+fn fairness_of_an_inlined_conditional_requires_a_changing_step() {
+    let source = r"---- MODULE Queue ----
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+Advance == /\ x = 0
+           /\ IF y = 1 THEN UNCHANGED vars ELSE x' = 1 /\ UNCHANGED y
+SystemNext == Advance \/ UNCHANGED vars
+Next == SystemNext \/ (x = 1 /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Advance)
+Done == <>(x = 1)
+====";
+    for opt in [true, false] {
+        for strength in ["WF", "SF"] {
+            let src = source.replace("WF", strength);
+            assert_eq!(run(&src, "Done", opt), Outcome::Ok);
+            let stutter = src.replace("y = 1 THEN", "y = 0 THEN");
+            assert!(matches!(run(&stutter, "Done", opt), Outcome::TemporalViolated { .. }));
+        }
+    }
+}
+
+#[test]
+fn fairness_supplies_the_type_of_an_otherwise_unused_parameter() {
+    let source = r"---- MODULE Dormant ----
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Dormant(i) == FALSE
+Fair == \A i \in BOOLEAN : WF_x(Dormant(i))
+Spec == Init /\ [][Next]_x /\ Fair
+Never == <>(x = 1)
+====";
+    for optimize in [false, true] {
+        let cfg = "SPECIFICATION Spec\nPROPERTY Never\nCHECK_DEADLOCK FALSE\n";
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(source, Some(cfg), &opts).unwrap();
+        assert!(m.diagnostics.is_empty(), "{:?}\n{}", m.diagnostics, m.code);
+        assert!(m.code.contains("dormant(i: Bool)"), "{}", m.code);
+        assert!(matches!(run(source, "Never", optimize), Outcome::TemporalViolated { .. }));
+    }
+}
+
+#[test]
+fn fairness_recognizes_guarded_cases_of_named_actions() {
+    // ModelAliasDiscovery's Advance includes a guarded CASE of named actions.
+    let source = r"---- MODULE Routed ----
+VARIABLE x
+Init == x = 0
+Move(to) == x' = to
+Route == /\ x = 0
+         /\ CASE x = 0 -> Move(1) [] OTHER -> Move(2)
+Advance == Route \/ (x = 1 /\ x' = 2)
+Next == Advance \/ UNCHANGED x
+Spec == Init /\ [][Next]_x /\ WF_x(Advance)
+Done == <>(x = 2)
+====";
+    for optimize in [false, true] {
+        for strength in ["WF", "SF"] {
+            let src = source.replace("WF", strength);
+            assert_eq!(run(&src, "Done", optimize), Outcome::Ok);
+            let stutter = src.replace("Move(1)", "Move(0)");
+            assert!(matches!(run(&stutter, "Done", optimize), Outcome::TemporalViolated { .. }));
+        }
+        // An unbound branch can admit arbitrary successors.
+        let partial = source.replace("OTHER -> Move(2)", "OTHER -> TRUE");
+        let m = migrate_str(
+            &partial,
+            Some("SPECIFICATION Spec\nPROPERTY Done\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(m.typecheck_errors.iter().any(|s| s.contains("explicit successor bindings")));
+    }
+}

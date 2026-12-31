@@ -153,11 +153,15 @@ See [RFD0024](docs/rfds/RFD0024-project-configuration.md).
 Install **0.21.0** and keep its examples at the same tag:
 
 ```sh
-cargo install --locked spock-cli --version 0.21.0
-# npm alternative: npm install -D spock-cli@0.21.0
+npm install -D spock-cli@0.21.0
+# or globally: npm install -g spock-cli@0.21.0
+# cargo (build from source): cargo install --locked spock-cli --version 0.21.0
 git clone --branch v0.21.0 https://github.com/leostera/spock && cd spock
 spock examples/
 ```
+
+For the full progressive-disclosure guide (install, basic commands, `spock skill`, syntax,
+migrations, daemon upkeep, bug hunting), start at [docs/install.md](docs/install.md).
 
 To build from source, use that same release checkout:
 
@@ -221,8 +225,20 @@ kernels. A liveness violation triggers CPU replay to produce a concrete trace.
 
 ## Go deeper
 
-- [Migration guide](docs/migration.md) covers `exists`/`any`, `Nat`, rooted imports,
-  suite exits, JSON and formatter behavior in 0.14.0.
+- [Install & quick start](docs/install.md) — progressive-disclosure guide covering install,
+  basic commands, `spock skill`, project setup, and where to go next.
+- [Language & syntax reference](docs/syntax.md) — exhaustive syntax, types, actions,
+  properties, models, actors, and trace rules.
+- [Migrating from TLA+](docs/migrate_from_tla.md) and
+  [Migrating from Quint](docs/migrate_from_quint.md) — porting existing specs and using
+  `spock migrate`.
+- [Daemon upkeep](docs/daemon.md) — running, inspecting, watching, and troubleshooting
+  `spock daemon` (warm Cranelift JIT cache, CUDA worker, and OOM watchdog).
+- [Spec-driven bug hunting](docs/bug_hunting.md) — mapping contracts, driving real
+  implementations, minimizing counterexamples, and proving invariants.
+- [Migration guide](docs/migration.md) covers version-to-version upgrade notes, including
+  `exists`/`any`, `Nat`, rooted imports, suite exits, JSON and formatter behavior in 0.14.0
+  and `fn(...) { ... }` closures in 0.17.0.
 - **Real-code testing (`spock test` & `spock trace`):** declare `test name { .. }` blocks
   for universal WASI DST (`spock-dst-wasm`: Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, C)
   or model-driven `mode = drive` with automatic `ddmin` shrinking, or validate NDJSON traces

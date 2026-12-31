@@ -47,6 +47,8 @@ pub struct OpDef {
     pub body: Expr,
     pub is_local: bool,
     pub is_recursive: bool,
+    /// Named theorem, only checkable as a property relative to its specification.
+    pub is_theorem: bool,
     pub span: Span,
 }
 

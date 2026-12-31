@@ -61,96 +61,58 @@ pub(crate) struct Graph {
     succ: Vec<u32>,
 }
 
-/// Builds a [`Graph`] a run of states at a time, as the search finishes each level, so the
-/// steps it finds needn't all be kept until the end: only each state's successors, sorted and
-/// without repeats or stutters.
-pub(crate) struct GraphBuilder {
-    start: Vec<u32>,
-    succ: Vec<u32>,
-    /// Whether the steps outgrew `u32` indices.
-    full: bool,
-}
-
-impl Default for GraphBuilder {
-    fn default() -> GraphBuilder {
-        GraphBuilder::new()
-    }
-}
-
-impl GraphBuilder {
-    pub fn new() -> GraphBuilder {
-        GraphBuilder { start: vec![0], succ: Vec::new(), full: false }
-    }
-
-    /// States added so far.
-    pub fn states(&self) -> usize {
-        self.start.len() - 1
-    }
-
-    /// Adds the next `n` states, numbered from [`GraphBuilder::states`] on, and `steps`, all
-    /// from those states, given as pairs in any order, with repeats and stutters.
-    ///
-    /// The steps are bucketed by their source, a counting sort, and then each state's few
-    /// successors are sorted, so it takes time linear in the steps rather than a sort of
-    /// them all.
-    pub fn add(&mut self, n: usize, steps: &[(u32, u32)]) {
-        let base = self.states();
-        let mut count = vec![0u32; n + 1];
-        for &(s, t) in steps {
-            if s != t {
-                count[s as usize - base + 1] += 1;
-            }
-        }
-        for s in 0..n {
-            count[s + 1] += count[s];
-        }
-        let mut fill = count.clone();
-        let mut succ = vec![0u32; count[n] as usize];
-        for &(s, t) in steps {
-            if s != t {
-                let at = &mut fill[s as usize - base];
-                succ[*at as usize] = t;
-                *at += 1;
-            }
-        }
-        for s in 0..n {
-            let next = &mut succ[count[s] as usize..count[s + 1] as usize];
-            next.sort_unstable();
-            let first = self.succ.len();
-            for &t in next.iter() {
-                if self.succ.len() == first || self.succ[self.succ.len() - 1] != t {
-                    self.succ.push(t);
-                }
-            }
-            if self.succ.len() >= u32::MAX as usize {
-                self.full = true;
-            }
-            self.start.push(self.succ.len() as u32);
-        }
-    }
-
-    /// The graph, or none if its steps outgrew `u32` indices.
-    pub fn finish(mut self) -> Option<Graph> {
-        if self.full {
-            return None;
-        }
-        self.succ.shrink_to_fit();
-        self.start.shrink_to_fit();
-        Some(Graph { start: self.start, succ: self.succ })
-    }
-}
-
 /// A step of the graph: the index of a step in [`Graph::succ`], or a stutter.
 pub(crate) const STUTTER: u32 = u32::MAX;
 
 impl Graph {
-    /// The graph of `states` states, numbered `0..states`, and `steps` between them, given
-    /// as pairs in any order, with repeats and stutters.
+    /// Each parent was expanded once. Only its targets need renumbering.
+    /// Sort and deduplicate each row in place, preserving the same step
+    /// numbers regardless of worker order. Stutters are implicit.
+    pub fn from_rows<T: Copy>(
+        rows: &[Range<u32>],
+        targets: &[T],
+        number: impl Fn(T) -> Option<u32>,
+    ) -> Option<Self> {
+        let mut start = Vec::with_capacity(rows.len() + 1);
+        let mut succ = Vec::with_capacity(targets.len());
+        start.push(0);
+        for (s, row) in rows.iter().enumerate() {
+            let first = succ.len();
+            for &target in &targets[row.start as usize..row.end as usize] {
+                let t = number(target)?;
+                if t != s as u32 {
+                    succ.push(t);
+                }
+            }
+            succ[first..].sort_unstable();
+            let mut at = first;
+            for k in first..succ.len() {
+                if at == first || succ[at - 1] != succ[k] {
+                    succ[at] = succ[k];
+                    at += 1;
+                }
+            }
+            succ.truncate(at);
+            start.push(at as u32);
+        }
+        Some(Graph { start, succ })
+    }
+
     #[cfg(test)]
     pub fn new(states: usize, steps: &[(u32, u32)]) -> Graph {
-        let mut graph = GraphBuilder::new();
-        graph.add(states, steps);
-        graph.finish().expect("fewer than 2^32 steps")
+        let mut buckets = vec![Vec::new(); states];
+        for &(s, t) in steps {
+            buckets[s as usize].push(t);
+        }
+        let mut targets = Vec::new();
+        let mut rows = vec![0..0; states];
+        // Store rows in reverse order to exercise out-of-order arrival.
+        for (s, bucket) in buckets.into_iter().enumerate().rev() {
+            let start = targets.len() as u32;
+            targets.extend(bucket);
+            rows[s] = start..targets.len() as u32;
+        }
+        Self::from_rows(&rows, &targets, Some).unwrap()
     }
 
     pub fn states(&self) -> usize {
@@ -1343,6 +1305,12 @@ pub(crate) struct Values<'e> {
 }
 
 impl Eval {
+    /// Resolve the workers' parameter slots in the same order as the bit columns.
+    /// An unused predicate, including undemanded fairness, need never be evaluated.
+    pub fn params<'c>(&self, compiled: &'c Compiled) -> Vec<Option<&'c Param>> {
+        self.states.iter().chain(&self.steps).map(|p| compiled.params.get(&p.f)).collect()
+    }
+
     pub fn new(plan: &Plan, graph: Arc<Graph>) -> Eval {
         Self::build(plan, graph, |_, _, _| None)
     }
@@ -1514,7 +1482,7 @@ impl Job {
         &self,
         i: usize,
         eval: &Eval,
-        params: &HashMap<FnId, Param>,
+        params: &[Option<&Param>],
         vm: &mut Vm<'_, 's>,
         heap: &mut Heap<'s>,
         words: &dyn Fn(u32) -> &'s [Word],
@@ -1553,7 +1521,7 @@ impl Job {
 /// A worker evaluating predicates. An error comes with what it is for.
 struct Run<'r, 'c, 's> {
     eval: &'r Eval,
-    params: &'r HashMap<FnId, Param>,
+    params: &'r [Option<&'r Param>],
     vm: &'r mut Vm<'c, 's>,
     heap: &'r mut Heap<'s>,
     words: &'r dyn Fn(u32) -> &'s [Word],
@@ -1561,8 +1529,8 @@ struct Run<'r, 'c, 's> {
 }
 
 impl Run<'_, '_, '_> {
-    fn value(&mut self, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
-        let param = self.params.get(&p.f).expect("every liveness function is compiled");
+    fn value(&mut self, k: usize, p: &Pred, cur: u32, next: Option<u32>) -> Result<bool, Error> {
+        let param = self.params[k].expect("every liveness function is compiled");
         let (cur, next) = ((self.words)(cur), next.map(|t| (self.words)(t)));
         let value = self.vm.value_with(self.heap, param, &p.args, cur, next)?;
         Ok(self.heap.as_bool(value))
@@ -1571,8 +1539,9 @@ impl Run<'_, '_, '_> {
     fn states(&mut self, s: u32, preds: &[u32]) -> Result<(), (usize, Error)> {
         for &k in preds {
             let eval = self.eval;
-            if self.value(&eval.states[k as usize], s, None).map_err(|e| (k as usize, e))? {
-                self.bits.set(eval, k as usize, s as usize);
+            let k = k as usize;
+            if self.value(k, &eval.states[k], s, None).map_err(|e| (k, e))? {
+                self.bits.set(eval, k, s as usize);
             }
         }
         Ok(())
@@ -1583,7 +1552,7 @@ impl Run<'_, '_, '_> {
         let t = eval.graph.succ[e as usize];
         for &k in preds {
             let what = eval.states.len() + k as usize;
-            if self.value(&eval.steps[k as usize], s, Some(t)).map_err(|e| (what, e))? {
+            if self.value(what, &eval.steps[k as usize], s, Some(t)).map_err(|e| (what, e))? {
                 self.bits.set(eval, what, e as usize);
             }
         }
@@ -2178,7 +2147,7 @@ impl<'v> Product<'v> {
         candidates
     }
 
-    /// Whether `component`, sorted, has a cycle, and a node in every acceptance set. A
+    /// Whether `component` has a cycle and a node in every acceptance set. A
     /// component of two or more nodes has a cycle; one node has one if it steps to itself.
     fn accepting(&self, component: &[u32]) -> bool {
         let cycle = match component {
@@ -2282,9 +2251,11 @@ impl<'v> Product<'v> {
                                 break;
                             }
                         }
-                        component.sort_unstable();
-                        if self.accepting(&component) && emit(self, component) {
-                            return true;
+                        if self.accepting(&component) {
+                            component.sort_unstable();
+                            if emit(self, component) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -2670,6 +2641,7 @@ pub struct LivePred {
     /// Only predicates exclusive to model fairness can wait for candidate cycles.
     pub formula: bool,
     pub f: FnId,
+    /// Positional arguments. Out-of-scope binder slots retain their false padding.
     pub args: Vec<crate::report::Value>,
     pub label: String,
 }
@@ -2727,10 +2699,17 @@ impl Plan {
                 let args = pred
                     .args
                     .iter()
-                    .enumerate()
-                    .map(|(i, &w)| {
-                        let ty = f.locals[state_params + i].ty;
-                        crate::report::decode(program, store, w, ty)
+                    // The optimized next-action predicate only takes the two states.
+                    .zip(&f.locals[state_params..f.params as usize])
+                    .map(|(&w, local)| {
+                        // Sibling quantifiers share local numbering. An unbound
+                        // slot contains FALSE, even when its declared type is
+                        // e.g. an integer. Keep its position for later binders.
+                        if w == Word::FALSE {
+                            crate::report::Value::Bool(false)
+                        } else {
+                            crate::report::decode(program, store, w, local.ty)
+                        }
                     })
                     .collect();
                 LivePred { formula, f: pred.f, args, label: label.clone() }

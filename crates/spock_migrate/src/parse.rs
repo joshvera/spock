@@ -29,6 +29,7 @@ pub const STDLIB_MODULES: &[&str] = &[
     "Folds",
     "Relation",
     "Graphs",
+    "UndirectedGraphs",
     "Bitwise",
     "Apalache",
 ];
@@ -134,7 +135,13 @@ fn check_arithmetic_imports(module: Node<'_>, src: &str) -> Result<(), String> {
             // Match by kind so that spellings like <= and \leq agree.
             "infix_op_symbol" | "prefix_op_symbol" => {
                 if let Some(op) = node.named_child(0) {
-                    declared.insert(op.kind());
+                    if node.parent().is_some_and(|parent| {
+                        matches!(parent.kind(), "operator_declaration" | "operator_definition")
+                    }) {
+                        declared.insert(op.kind());
+                    } else if ARITHMETIC.contains(&op.kind()) {
+                        used.entry(op.kind()).or_insert(op);
+                    }
                 }
             }
             "bound_infix_op" | "bound_prefix_op" => {
@@ -308,18 +315,29 @@ impl ModuleLoader {
                 continue;
             }
             let module = self.get(&name)?;
-            let imports: Vec<_> = module
+            let mut imports: Vec<(String, bool)> = module
                 .extends
                 .iter()
                 .chain(module.instances.iter().map(|i| &i.module))
-                .cloned()
+                .map(|dep| (dep.clone(), true))
                 .collect();
-            for dep in imports {
+            for d in &module.defs {
+                collect_let_instance_modules(&d.body, &mut imports);
+            }
+            for a in &module.assumes {
+                collect_let_instance_modules(&a.expr, &mut imports);
+            }
+            for (dep, required) in imports {
                 if is_stdlib_module(&dep) {
                     continue;
                 }
                 if !self.modules.contains_key(&dep) {
-                    let dir = dir.ok_or_else(|| format!("{name} imports missing module {dep}"))?;
+                    let Some(dir) = dir else {
+                        if required {
+                            return Err(format!("{name} imports missing module {dep}"));
+                        }
+                        continue;
+                    };
                     let external = dep.split_once('!').map_or(dep.as_str(), |(root, _)| root);
                     self.read(&dir.join(format!("{external}.tla")), Some(external))
                         .map_err(|e| format!("{name} imports {dep}: {e}"))?;
@@ -477,6 +495,420 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     merged
 }
 
+const LET_INSTANCE_PREFIX: &str = "!instance!";
+
+fn encode_let_instance(inst: InstanceDef) -> OpDef {
+    let alias = inst.alias.unwrap_or_default();
+    let sp = inst.span;
+    OpDef {
+        name: format!("{LET_INSTANCE_PREFIX}{alias}"),
+        params: inst.params,
+        body: Expr::new(
+            ExprKind::ModuleRef {
+                prefix: vec![inst.module],
+                op: Box::new(Expr::new(ExprKind::RecordLit(inst.substitutions), sp)),
+            },
+            sp,
+        ),
+        is_local: true,
+        is_recursive: false,
+        is_theorem: false,
+        span: sp,
+    }
+}
+
+fn decode_let_instance(def: &OpDef) -> Option<InstanceDef> {
+    let suffix = def.name.strip_prefix(LET_INSTANCE_PREFIX)?;
+    let ExprKind::ModuleRef { prefix, op } = &def.body.kind else {
+        return None;
+    };
+    let module = prefix.first()?.clone();
+    let ExprKind::RecordLit(substitutions) = &op.kind else {
+        return None;
+    };
+    Some(InstanceDef {
+        alias: (!suffix.is_empty()).then(|| suffix.to_string()),
+        params: def.params.clone(),
+        module,
+        substitutions: substitutions.clone(),
+        is_local: true,
+        span: def.span,
+    })
+}
+
+fn strip_unexpanded_let_instances_expr(expr: &Expr) -> Expr {
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let new_defs = defs
+            .iter()
+            .filter(|d| !d.name.starts_with(LET_INSTANCE_PREFIX))
+            .map(|d| {
+                let mut nd = d.clone();
+                nd.body = strip_unexpanded_let_instances_expr(&d.body);
+                nd
+            })
+            .collect();
+        return Expr::new(
+            ExprKind::Let {
+                defs: new_defs,
+                body: Box::new(strip_unexpanded_let_instances_expr(body)),
+            },
+            expr.span,
+        );
+    }
+    map_expr_children(expr, &strip_unexpanded_let_instances_expr)
+}
+
+fn strip_unexpanded_let_instances(module: &mut TlaModule) {
+    for d in &mut module.defs {
+        d.body = strip_unexpanded_let_instances_expr(&d.body);
+    }
+    for a in &mut module.assumes {
+        a.expr = strip_unexpanded_let_instances_expr(&a.expr);
+    }
+}
+
+fn collect_let_instance_modules(expr: &Expr, out: &mut Vec<(String, bool)>) {
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        for ld in defs {
+            if let Some(inst) = decode_let_instance(ld) {
+                out.push((inst.module, false));
+            } else {
+                collect_let_instance_modules(&ld.body, out);
+            }
+        }
+        collect_let_instance_modules(body, out);
+        return;
+    }
+    let _ = map_expr_children_mut(expr, &mut |c| {
+        collect_let_instance_modules(c, out);
+        Expr::new(ExprKind::Bool(false), c.span)
+    });
+}
+
+fn load_instance_module(
+    inst_module: &str,
+    loader: &ModuleLoader,
+    visited: &mut HashSet<String>,
+) -> Result<TlaModule, String> {
+    if !visited.insert(inst_module.to_string()) {
+        return Err(format!("cyclic INSTANCE of {inst_module}"));
+    }
+    let mut sub = merge_extended_modules(loader.graph(inst_module)?);
+    expand_aliased_instances_rec(&mut sub, loader, visited)?;
+    visited.remove(inst_module);
+    Ok(sub)
+}
+
+struct ExpandedInstance {
+    defs: Vec<OpDef>,
+    alias_renames: HashMap<(String, String), String>,
+    param_inst_renames: HashMap<(String, String), String>,
+    alias_expr_renames: HashMap<(String, String), Expr>,
+}
+
+fn expand_single_instance(
+    inst: &InstanceDef,
+    sub: &TlaModule,
+    parent_consts: &HashSet<String>,
+    parent_vars: &HashSet<String>,
+    parent_defs: &HashSet<String>,
+    is_let_local: bool,
+) -> Result<ExpandedInstance, String> {
+    let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
+    let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
+    let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
+    let mut added_defs: Vec<OpDef> = Vec::new();
+
+    // An unaliased INSTANCE imports the target's instance aliases.
+    // `I!Thm!2` must name the operator expansion already called `I_Thm`.
+    if inst.alias.is_none() {
+        for sub_inst in &sub.instances {
+            let Some(sub_alias) = &sub_inst.alias else { continue };
+            let prefix = format!("{sub_alias}_");
+            for def in &sub.defs {
+                let Some(rest) = def.name.strip_prefix(&prefix) else { continue };
+                if rest.is_empty() {
+                    continue;
+                }
+                alias_renames
+                    .entry((sub_alias.clone(), rest.to_string()))
+                    .or_insert_with(|| def.name.clone());
+            }
+        }
+    }
+
+    let mut sub_map: HashMap<String, Expr> = HashMap::new();
+    for (lhs, rhs) in &inst.substitutions {
+        sub_map.insert(lhs.clone(), rhs.clone());
+    }
+    // Also resolve aliased references to constants/variables of the instanced module
+    // (e.g. `N!NoBlock` in MCNano where `NoBlock` is a CONSTANT of `Nano.tla`)!
+    if let Some(alias) = &inst.alias {
+        for c in &sub.constants {
+            match sub_map.get(&c.name) {
+                Some(Expr { kind: ExprKind::Ident(n), .. }) => {
+                    alias_renames.insert((alias.clone(), c.name.clone()), n.clone());
+                }
+                Some(expr) if is_let_local => {
+                    alias_expr_renames.insert((alias.clone(), c.name.clone()), expr.clone());
+                }
+                _ => {
+                    alias_renames.insert((alias.clone(), c.name.clone()), c.name.clone());
+                }
+            }
+        }
+        for v in &sub.variables {
+            match sub_map.get(v) {
+                Some(Expr { kind: ExprKind::Ident(n), .. }) => {
+                    alias_renames.insert((alias.clone(), v.clone()), n.clone());
+                }
+                Some(expr) if is_let_local => {
+                    alias_expr_renames.insert((alias.clone(), v.clone()), expr.clone());
+                }
+                _ => {
+                    alias_renames.insert((alias.clone(), v.clone()), v.clone());
+                }
+            }
+        }
+    }
+
+    // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
+    // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
+    // or overridden by a same-named constant/var/type in parent.
+    let mut to_emit = Vec::new();
+    let mut internal_param_ops: HashMap<String, String> = HashMap::new();
+    for d in &sub.defs {
+        if let Some(rep) = sub_map.get(&d.name) {
+            if let Some(alias) = &inst.alias
+                && is_let_local
+            {
+                match &rep.kind {
+                    ExprKind::Ident(n) => {
+                        alias_renames.insert((alias.clone(), d.name.clone()), n.clone());
+                    }
+                    _ => {
+                        alias_expr_renames.insert((alias.clone(), d.name.clone()), rep.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if d.params.is_empty()
+            && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
+            && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
+        {
+            continue;
+        }
+        if (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
+            continue;
+        }
+        if let Some(alias) = &inst.alias {
+            let prefixed = format!("{alias}_{}", d.name);
+            if !inst.params.is_empty() {
+                internal_param_ops.insert(d.name.clone(), prefixed.clone());
+                param_inst_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                let mut nd = d.clone();
+                let mut new_params: Vec<OpParam> = inst.params.clone();
+                new_params.extend(nd.params);
+                nd.params = new_params;
+                to_emit.push((prefixed, nd));
+            } else {
+                sub_map
+                    .insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
+                alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                to_emit.push((prefixed, d.clone()));
+            }
+        } else if is_let_local || !parent_defs.contains(&d.name) {
+            to_emit.push((d.name.clone(), d.clone()));
+        }
+    }
+
+    // The current values of two formals may coincide without their
+    // existentially bound successors being the same variable.
+    let mut targets = HashSet::new();
+    let shared_target = sub.variables.iter().any(|v| {
+        let target = match sub_map.get(v).map(|e| &e.kind) {
+            Some(ExprKind::Ident(name)) => name,
+            None => v,
+            _ => return false,
+        };
+        !targets.insert(target)
+    });
+    for (prefixed, mut d) in to_emit {
+        let mut local_map = sub_map.clone();
+        for p in &d.params {
+            local_map.remove(&p.name);
+        }
+        d.name = prefixed;
+        if !inst.params.is_empty() && !internal_param_ops.is_empty() {
+            let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
+            d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
+        }
+        if shared_target {
+            d.body = separate_witnesses(&d.body, sub, false, &mut 4096, 0)?;
+        }
+        d.body = written_in(&d.body, &sub.variables);
+        d.body = crate::action::subst_expr(&d.body, &local_map);
+        added_defs.push(d);
+    }
+
+    Ok(ExpandedInstance { defs: added_defs, alias_renames, param_inst_renames, alias_expr_renames })
+}
+
+fn collect_all_idents(expr: &Expr, out: &mut HashSet<String>) {
+    if let ExprKind::Ident(n) = &expr.kind {
+        out.insert(n.clone());
+        return;
+    }
+    let _ = map_expr_children_mut(expr, &mut |c| {
+        collect_all_idents(c, out);
+        Expr::new(ExprKind::Bool(false), c.span)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_let_instances_in_expr(
+    expr: &Expr,
+    parent_consts: &HashSet<String>,
+    parent_vars: &HashSet<String>,
+    parent_defs: &HashSet<String>,
+    loader: &ModuleLoader,
+    visited: &mut HashSet<String>,
+) -> Result<Expr, String> {
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
+        let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
+        let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
+        let mut tagged_defs: Vec<(OpDef, bool)> = Vec::new();
+        let mut had_instance = false;
+
+        for ld in defs {
+            let mut rew_body = if !alias_renames.is_empty()
+                || !param_inst_renames.is_empty()
+                || !alias_expr_renames.is_empty()
+            {
+                rewrite_alias_refs(
+                    &ld.body,
+                    &alias_renames,
+                    &param_inst_renames,
+                    &alias_expr_renames,
+                )
+            } else {
+                ld.body.clone()
+            };
+            rew_body = expand_let_instances_in_expr(
+                &rew_body,
+                parent_consts,
+                parent_vars,
+                parent_defs,
+                loader,
+                visited,
+            )?;
+
+            let mut updated_ld = ld.clone();
+            updated_ld.body = rew_body;
+            if let Some(inst) = decode_let_instance(&updated_ld) {
+                had_instance = true;
+                if is_stdlib_module(&inst.module) || !loader.modules.contains_key(&inst.module) {
+                    continue;
+                }
+                let sub = load_instance_module(&inst.module, loader, visited)?;
+                let expanded = expand_single_instance(
+                    &inst,
+                    &sub,
+                    parent_consts,
+                    parent_vars,
+                    parent_defs,
+                    true,
+                )?;
+                alias_renames.extend(expanded.alias_renames);
+                param_inst_renames.extend(expanded.param_inst_renames);
+                alias_expr_renames.extend(expanded.alias_expr_renames);
+                for mut d in expanded.defs {
+                    d.is_local = true;
+                    tagged_defs.push((d, true));
+                }
+            } else {
+                tagged_defs.push((updated_ld, false));
+            }
+        }
+
+        let mut new_body = if !alias_renames.is_empty()
+            || !param_inst_renames.is_empty()
+            || !alias_expr_renames.is_empty()
+        {
+            rewrite_alias_refs(body, &alias_renames, &param_inst_renames, &alias_expr_renames)
+        } else {
+            (**body).clone()
+        };
+        new_body = expand_let_instances_in_expr(
+            &new_body,
+            parent_consts,
+            parent_vars,
+            parent_defs,
+            loader,
+            visited,
+        )?;
+
+        let final_defs = if had_instance {
+            // Keep only user-written LET bindings plus transitively referenced instance defs,
+            // preserving declaration order so unused actions/theorems are not evaluated eagerly.
+            let mut needed: HashSet<String> = HashSet::new();
+            collect_all_idents(&new_body, &mut needed);
+            for (d, from_inst) in &tagged_defs {
+                if !from_inst {
+                    collect_all_idents(&d.body, &mut needed);
+                }
+            }
+            loop {
+                let prev = needed.len();
+                for (d, from_inst) in &tagged_defs {
+                    if *from_inst && needed.contains(&d.name) {
+                        collect_all_idents(&d.body, &mut needed);
+                    }
+                }
+                if needed.len() == prev {
+                    break;
+                }
+            }
+            tagged_defs
+                .into_iter()
+                .filter(|(d, from_inst)| !from_inst || needed.contains(&d.name))
+                .map(|(d, _)| d)
+                .collect()
+        } else {
+            tagged_defs.into_iter().map(|(d, _)| d).collect()
+        };
+
+        return Ok(Expr::new(
+            ExprKind::Let { defs: final_defs, body: Box::new(new_body) },
+            expr.span,
+        ));
+    }
+
+    let mut err = None;
+    let mapped = map_expr_children_mut(expr, &mut |c| {
+        if err.is_some() {
+            return c.clone();
+        }
+        match expand_let_instances_in_expr(
+            c,
+            parent_consts,
+            parent_vars,
+            parent_defs,
+            loader,
+            visited,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                err = Some(e);
+                c.clone()
+            }
+        }
+    });
+    err.map_or(Ok(mapped), Err)
+}
+
 /// Expand aliased `INSTANCE` declarations (e.g., `V == INSTANCE Voting`,
 /// `InChan == INSTANCE Channel WITH Data <- Message, chan <- in`) by loading the target module
 /// from the entry module directory, substituting `WITH` bindings,
@@ -510,114 +942,32 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        if !visited.insert(inst.module.clone()) {
-            return Err(format!("cyclic INSTANCE of {}", inst.module));
-        }
-        let mut sub = merge_extended_modules(loader.graph(&inst.module)?);
-        expand_aliased_instances_rec(&mut sub, loader, visited)?;
-        visited.remove(&inst.module);
-
-        let mut sub_map: HashMap<String, Expr> = HashMap::new();
-        for (lhs, rhs) in &inst.substitutions {
-            sub_map.insert(lhs.clone(), rhs.clone());
-        }
-        // Also resolve aliased references to constants/variables of the instanced module
-        // (e.g. `N!NoBlock` in MCNano where `NoBlock` is a CONSTANT of `Nano.tla`)!
-        if let Some(alias) = &inst.alias {
-            for c in &sub.constants {
-                let target = match sub_map.get(&c.name) {
-                    Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
-                    _ => c.name.clone(),
-                };
-                alias_renames.insert((alias.clone(), c.name.clone()), target);
-            }
-            for v in &sub.variables {
-                let target = match sub_map.get(v) {
-                    Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
-                    _ => v.clone(),
-                };
-                alias_renames.insert((alias.clone(), v.clone()), target);
-            }
-        }
-
-        // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
-        // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
-        // or overridden by a same-named constant/var/type in parent.
-        let mut to_emit = Vec::new();
-        let mut internal_param_ops: HashMap<String, String> = HashMap::new();
-        for d in &sub.defs {
-            if sub_map.contains_key(&d.name) {
-                continue;
-            }
-            if d.params.is_empty()
-                && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
-                && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
-            {
-                continue;
-            }
-            if parent_vars.contains(&d.name) {
-                continue;
-            }
-            if let Some(alias) = &inst.alias {
-                let prefixed = format!("{alias}_{}", d.name);
-                if !inst.params.is_empty() {
-                    internal_param_ops.insert(d.name.clone(), prefixed.clone());
-                    param_inst_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
-                    let mut nd = d.clone();
-                    let mut new_params: Vec<OpParam> = inst.params.clone();
-                    new_params.extend(nd.params);
-                    nd.params = new_params;
-                    to_emit.push((prefixed, nd));
-                } else {
-                    sub_map.insert(
-                        d.name.clone(),
-                        Expr::new(ExprKind::Ident(prefixed.clone()), d.span),
-                    );
-                    alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
-                    to_emit.push((prefixed, d.clone()));
-                }
-            } else if !parent_defs.contains(&d.name) {
-                to_emit.push((d.name.clone(), d.clone()));
-            }
-        }
-
-        // The current values of two formals may coincide without their
-        // existentially bound successors being the same variable.
-        let mut targets = HashSet::new();
-        let shared_target = sub.variables.iter().any(|v| {
-            let target = match sub_map.get(v).map(|e| &e.kind) {
-                Some(ExprKind::Ident(name)) => name,
-                None => v,
-                _ => return false,
-            };
-            !targets.insert(target)
-        });
-        for (prefixed, mut d) in to_emit {
-            let mut local_map = sub_map.clone();
-            for p in &d.params {
-                local_map.remove(&p.name);
-            }
-            d.name = prefixed;
-            if !inst.params.is_empty() && !internal_param_ops.is_empty() {
-                let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
-                d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
-            }
-            if shared_target {
-                d.body = separate_witnesses(&d.body, &sub, false, &mut 4096, 0)?;
-            }
-            d.body = written_in(&d.body, &sub.variables);
-            d.body = crate::action::subst_expr(&d.body, &local_map);
-            added_defs.push(d);
-        }
+        let sub = load_instance_module(&inst.module, loader, visited)?;
+        let expanded =
+            expand_single_instance(inst, &sub, &parent_consts, &parent_vars, &parent_defs, false)?;
+        alias_renames.extend(expanded.alias_renames);
+        param_inst_renames.extend(expanded.param_inst_renames);
+        added_defs.extend(expanded.defs);
     }
 
+    let empty_expr_renames = HashMap::new();
     if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
         // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.
         for d in &mut merged.defs {
-            d.body = rewrite_alias_refs(&d.body, &alias_renames, &param_inst_renames);
+            d.body = rewrite_alias_refs(
+                &d.body,
+                &alias_renames,
+                &param_inst_renames,
+                &empty_expr_renames,
+            );
         }
         for a in &mut merged.assumes {
-            a.expr = rewrite_alias_refs(&a.expr, &alias_renames, &param_inst_renames);
+            a.expr = rewrite_alias_refs(
+                &a.expr,
+                &alias_renames,
+                &param_inst_renames,
+                &empty_expr_renames,
+            );
         }
     }
     if !added_defs.is_empty() {
@@ -625,6 +975,29 @@ fn expand_aliased_instances_rec(
         let mut existing = std::mem::take(&mut merged.defs);
         added_defs.append(&mut existing);
         merged.defs = added_defs;
+    }
+
+    // Expand `LET M == INSTANCE Mod [WITH ...] IN ...` bindings in defs and assumptions.
+    let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
+    for d in &mut merged.defs {
+        d.body = expand_let_instances_in_expr(
+            &d.body,
+            &parent_consts,
+            &parent_vars,
+            &all_parent_defs,
+            loader,
+            visited,
+        )?;
+    }
+    for a in &mut merged.assumes {
+        a.expr = expand_let_instances_in_expr(
+            &a.expr,
+            &parent_consts,
+            &parent_vars,
+            &all_parent_defs,
+            loader,
+            visited,
+        )?;
     }
 
     // Lower higher-order operator calls (e.g. `ChooseOne(S, LAMBDA x : ...)`) and hoist recursive
@@ -649,10 +1022,194 @@ fn written_in(expr: &Expr, variables: &[String]) -> Expr {
     expr
 }
 
+// Equality of two nonempty tuples made entirely from copies of the
+// same formal, before and after a step, is just equality of that formal.
+// Propagate this identity through simple forwarding operators before type
+// inference can build an exponentially large nested tuple type.
+fn simplify_unchanged_wrappers(module: &mut TlaModule, overrides: &HashMap<String, String>) {
+    let mut unchanged = HashSet::new();
+    for def in &mut module.defs {
+        let [param] = def.params.as_slice() else { continue };
+        if def.is_recursive || param.arity != 0 || overrides.contains_key(&def.name) {
+            continue;
+        }
+        let is_param = |e: &Expr| matches!(&e.kind, ExprKind::Ident(n) if n == &param.name);
+        match &def.body.kind {
+            ExprKind::Infix(InfixOp::Eq, lhs, rhs)
+                if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, inner) if is_param(inner))
+                    && is_param(rhs) => {}
+            ExprKind::Apply { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if unchanged.contains(n)) =>
+            {
+                let [arg] = args.as_slice() else { continue };
+                let ExprKind::TupleLit(items) = &arg.kind else { continue };
+                if items.is_empty() || !items.iter().all(is_param) {
+                    continue;
+                }
+                // Keep the left side non-assignable. A compound prime
+                // reads an existing successor and cannot bind a free x'.
+                let value = Expr::new(ExprKind::TupleLit(vec![items[0].clone()]), arg.span);
+                let prime = Expr::new(
+                    ExprKind::Postfix(PostfixOp::Prime, Box::new(value.clone())),
+                    value.span,
+                );
+                def.body = Expr::new(
+                    ExprKind::Infix(InfixOp::Eq, Box::new(prime), Box::new(value.clone())),
+                    def.body.span,
+                );
+            }
+            _ => continue,
+        }
+        unchanged.insert(def.name.clone());
+    }
+}
+
+/// TLC addresses a definition's operands with `!1`, `!<<`, `!>>` and `!:`.
+/// `!:` is the definition itself; the others are 1-based expression operands.
+/// An operator name after `!` is an INSTANCE reference and stays untouched.
+fn expand_subexpr_selectors(module: &mut TlaModule) {
+    fn selector(expr: &Expr) -> Option<SubexprStep> {
+        match &expr.kind {
+            ExprKind::Int(n) if *n >= 1 => Some(SubexprStep::Index(*n as usize)),
+            ExprKind::Ident(name) => selector_name(name),
+            _ => None,
+        }
+    }
+    fn selector_name(name: &str) -> Option<SubexprStep> {
+        if let Ok(n) = name.parse::<usize>() {
+            return (n >= 1).then_some(SubexprStep::Index(n));
+        }
+        match name {
+            "<<" | "\u{3008}" | "\u{27e8}" => Some(SubexprStep::First),
+            ">>" | "\u{3009}" | "\u{27e9}" => Some(SubexprStep::Second),
+            ":" => Some(SubexprStep::Identity),
+            _ => None,
+        }
+    }
+    fn steps_of(prefix: &[String], op: &Expr) -> Option<(String, Vec<SubexprStep>)> {
+        let (head, rest) = prefix.split_first()?;
+        let mut steps = Vec::with_capacity(rest.len() + 1);
+        for part in rest {
+            steps.push(selector_name(part)?);
+        }
+        steps.push(selector(op)?);
+        Some((head.clone(), steps))
+    }
+    fn operands(expr: &Expr) -> Vec<Expr> {
+        match &expr.kind {
+            ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _) => {
+                crate::infer::split_conjuncts(expr).into_iter().cloned().collect()
+            }
+            ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => {
+                crate::infer::split_disjuncts(expr).into_iter().cloned().collect()
+            }
+            ExprKind::Infix(_, left, right)
+            | ExprKind::Stutter { action: left, vars: right, .. }
+            | ExprKind::Fairness { action: left, vars: right, .. } => {
+                vec![(**left).clone(), (**right).clone()]
+            }
+            ExprKind::Prefix(_, arg) | ExprKind::Postfix(_, arg) => vec![(**arg).clone()],
+            ExprKind::If { cond, then_br, else_br } => {
+                vec![(**cond).clone(), (**then_br).clone(), (**else_br).clone()]
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn select(expr: &Expr, step: SubexprStep) -> Option<Expr> {
+        match step {
+            SubexprStep::Identity => Some(expr.clone()),
+            // `P => Q` numbers the operands, not the implication as one conjunct.
+            // A plain `!1` on any other formula keeps the emitter's conjunct numbering,
+            // where a non-conjunction's only conjunct is the formula itself.
+            SubexprStep::Index(n) => {
+                if let ExprKind::Infix(InfixOp::Implies, left, right) = &expr.kind {
+                    return match n {
+                        1 => Some((**left).clone()),
+                        2 => Some((**right).clone()),
+                        _ => None,
+                    };
+                }
+                let conjs = crate::infer::split_conjuncts(expr);
+                if conjs.len() > 1
+                    || matches!(
+                        expr.kind,
+                        ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _)
+                    )
+                {
+                    return conjs.get(n - 1).copied().cloned();
+                }
+                // `(a = b)!1` is `a`, not the whole formula. A name or number has no operand,
+                // so `!1` there is the formula the emitter already accepted.
+                if let Some(child) = operands(expr).get(n - 1) {
+                    return Some(child.clone());
+                }
+                (n == 1).then(|| expr.clone())
+            }
+            SubexprStep::First | SubexprStep::Second => {
+                let n = if matches!(step, SubexprStep::First) { 1 } else { 2 };
+                operands(expr).get(n - 1).cloned()
+            }
+        }
+    }
+    fn rewrite(expr: &Expr, defs: &HashMap<String, Expr>, depth: usize) -> Expr {
+        if depth > 32 {
+            return expr.clone();
+        }
+        let walked = map_expr_children(expr, &|child| rewrite(child, defs, depth + 1));
+        let ExprKind::ModuleRef { prefix, op } = &walked.kind else {
+            return walked;
+        };
+        let Some((head, steps)) = steps_of(prefix, op) else {
+            return walked;
+        };
+        let Some(mut body) = defs.get(&head).cloned() else {
+            return walked;
+        };
+        for step in steps {
+            let Some(next) = select(&body, step) else {
+                return walked;
+            };
+            body = next;
+        }
+        rewrite(&body, defs, depth + 1)
+    }
+
+    for _ in 0..module.defs.len().saturating_add(1) {
+        let defs: HashMap<String, Expr> = module
+            .defs
+            .iter()
+            .filter(|def| def.params.is_empty())
+            .map(|def| (def.name.clone(), def.body.clone()))
+            .collect();
+        let mut changed = false;
+        for def in &mut module.defs {
+            let body = rewrite(&def.body, &defs, 0);
+            changed |= format!("{body:?}") != format!("{:?}", def.body);
+            def.body = body;
+        }
+        for assume in &mut module.assumes {
+            assume.expr = rewrite(&assume.expr, &defs, 0);
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SubexprStep {
+    Index(usize),
+    First,
+    Second,
+    Identity,
+}
+
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
 /// `Send(p, req, memInt, memInt')` where `.cfg` overrides `Send <- MCSend` and
 /// `MCSend(p, d, oldMemInt, newMemInt) == newMemInt = <<p, d>>`).
 pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConfig) {
+    // `Spec1 == Thm!1` is the theorem's first operand, not a module import.
+    // Action recognition only follows names, so resolve the selector first.
+    expand_subexpr_selectors(module);
     let mut overrides: HashMap<String, String> = HashMap::new();
     for assign in &cfg.constants {
         if assign.module.is_none()
@@ -661,11 +1218,145 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
             overrides.insert(assign.name.clone(), target.clone());
         }
     }
-    let op_defs: HashMap<String, OpDef> =
-        module.defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
+    simplify_unchanged_wrappers(module, &overrides);
+    // A formal used under prime needs the caller's expression, not its
+    // current value. ENABLED binds a successor but still primes the formal.
+    let op_defs = module
+        .defs
+        .iter()
+        .map(|d| {
+            let mut refs = HashSet::new();
+            if !d.params.is_empty() && !d.is_recursive {
+                let body = match &d.body.kind {
+                    ExprKind::Prefix(PrefixOp::Enabled, inner) => inner,
+                    _ => &d.body,
+                };
+                crate::action::primed_refs(body, &mut refs);
+            }
+            let primes_formal = d.params.iter().any(|p| refs.contains(&p.name));
+            (d.name.clone(), (d.clone(), primes_formal))
+        })
+        .collect();
+    // An action passed as an operator argument must bind the same
+    // successor as its caller, including through a named helper.
+    let action_argument = crate::infer::action_argument(module);
     for d in &mut module.defs {
-        d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, 0);
+        d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, &action_argument, 0);
     }
+    specialize_recursive_witnesses(module);
+}
+
+// A recursive function takes values, but ENABLED rebinds primes in its
+// arguments to a different successor. A forwarded n' must refer to that
+// inner witness, even when the call is many recursive steps away. Make one
+// function per choice of captured state fields, preserving the recursive
+// calls and the ordinary argument values everywhere outside ENABLED.
+fn specialize_recursive_witnesses(module: &mut TlaModule) {
+    fn captures(e: &Expr, names: &mut HashSet<String>) {
+        if let ExprKind::Prefix(PrefixOp::Enabled, action) = &e.kind {
+            crate::action::free_idents(action, names);
+            return;
+        }
+        map_expr_children_mut(e, &mut |child| {
+            captures(child, names);
+            Expr::new(ExprKind::Bool(false), child.span)
+        });
+    }
+    fn bind(e: &Expr, def: &OpDef, name: &str, actuals: &HashMap<String, Expr>) -> Expr {
+        if let ExprKind::Prefix(PrefixOp::Enabled, _) = &e.kind {
+            return crate::action::subst_expr(e, actuals);
+        }
+        if let ExprKind::Apply { callee, args } = &e.kind
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == &def.name)
+        {
+            if def.params.iter().zip(args).any(|(p, a)| {
+                actuals.contains_key(&p.name)
+                    && !matches!(&a.kind, ExprKind::Ident(n) if n == &p.name)
+            }) {
+                return Expr::new(
+                    ExprKind::Unsupported(format!(
+                        "recursive call changes a primed ENABLED argument of {}",
+                        def.name
+                    )),
+                    e.span,
+                );
+            }
+            let callee = Box::new(Expr::new(ExprKind::Ident(name.to_owned()), callee.span));
+            let args = args.iter().map(|a| bind(a, def, name, actuals)).collect();
+            return Expr::new(ExprKind::Apply { callee, args }, e.span);
+        }
+        map_expr_children_mut(e, &mut |child| bind(child, def, name, actuals))
+    }
+    let mut candidates = HashMap::new();
+    for d in &module.defs {
+        if !d.is_recursive || d.params.is_empty() {
+            continue;
+        }
+        let mut names = HashSet::new();
+        captures(&d.body, &mut names);
+        names.retain(|name| d.params.iter().any(|p| name == &p.name));
+        if !names.is_empty() {
+            candidates.insert(d.name.clone(), (d.clone(), names));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let mut copies = BTreeMap::new();
+    let mut used: HashSet<_> = module
+        .defs
+        .iter()
+        .map(|d| d.name.clone())
+        .chain(module.variables.iter().cloned())
+        .chain(module.constants.iter().map(|c| c.name.clone()))
+        .collect();
+    let mut specialize = |mut e: Expr| -> Expr {
+        let ExprKind::Apply { callee, args } = &mut e.kind else { return e };
+        let ExprKind::Ident(n) = &callee.kind else { return e };
+        let Some((def, captures)) = candidates.get(n) else { return e };
+        let mut key = Vec::new();
+        let mut actuals = HashMap::new();
+        for (p, a) in def.params.iter().zip(args.iter()) {
+            if !captures.contains(&p.name) || !crate::action::expr_has_prime(a) {
+                continue;
+            }
+            if let ExprKind::Postfix(PostfixOp::Prime, arg) = &a.kind
+                && let ExprKind::Ident(var) = &arg.kind
+                && module.variables.contains(var)
+            {
+                key.push((p.name.clone(), var.clone()));
+                actuals.insert(p.name.clone(), a.clone());
+            } else {
+                return Expr::new(
+                    ExprKind::Unsupported(format!(
+                        "compound primed ENABLED argument of recursive operator {n}"
+                    )),
+                    e.span,
+                );
+            }
+        }
+        if key.is_empty() {
+            return e;
+        }
+        let index = copies.len();
+        let copy = copies.entry((n.clone(), key)).or_insert_with(|| {
+            let mut name = format!("{n}Witness{index}");
+            while !used.insert(name.clone()) {
+                name.push('_');
+            }
+            OpDef { body: bind(&def.body, def, &name, &actuals), name, ..def.clone() }
+        });
+        callee.kind = ExprKind::Ident(copy.name.clone());
+        e
+    };
+    fn rewrite(e: &Expr, specialize: &mut impl FnMut(Expr) -> Expr) -> Expr {
+        let expr = map_expr_children_mut(e, &mut |c| rewrite(c, specialize));
+        if matches!(expr.kind, ExprKind::Apply { .. }) { specialize(expr) } else { expr }
+    }
+    for d in &mut module.defs {
+        d.body = rewrite(&d.body, &mut specialize);
+    }
+    module.defs.extend(copies.into_values());
 }
 
 // '!' cannot occur inside a source identifier. These names are confined to
@@ -767,8 +1458,9 @@ fn separate_witnesses(
 
 fn expand_primed_arg_calls(
     expr: &Expr,
-    op_defs: &HashMap<String, OpDef>,
+    op_defs: &HashMap<String, (OpDef, bool)>,
     overrides: &HashMap<String, String>,
+    action_argument: &impl Fn(&Expr) -> bool,
     depth: usize,
 ) -> Expr {
     if depth > 8 {
@@ -778,13 +1470,17 @@ fn expand_primed_arg_calls(
     if let ExprKind::Let { defs, body } = &expr.kind
         && defs.is_empty()
     {
-        return expand_primed_arg_calls(body, op_defs, overrides, depth);
+        return expand_primed_arg_calls(body, op_defs, overrides, action_argument, depth);
     }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(fname) = &callee.kind
     {
         let resolved = overrides.get(fname).unwrap_or(fname);
-        if let Some(def) = op_defs.get(resolved)
+        if let Some((def, primes_formal)) = op_defs.get(resolved)
+            // Recursion must keep its call boundary. Substituting an actual
+            // containing a prime can duplicate the entire argument tree on
+            // every self-call. The emitter resolves primes at the call site.
+            && !def.is_recursive
             && def.params.len() == args.len()
             && def.params.iter().all(|p| p.arity == 0)
         {
@@ -796,26 +1492,33 @@ fn expand_primed_arg_calls(
                 && let Some((_, selected)) =
                     def.params.iter().zip(args).find(|(param, _)| param.name == *name)
             {
-                return expand_primed_arg_calls(selected, op_defs, overrides, depth + 1);
+                return expand_primed_arg_calls(
+                    selected,
+                    op_defs,
+                    overrides,
+                    action_argument,
+                    depth + 1,
+                );
             }
-            if !args.iter().any(crate::action::expr_has_prime) {
+            if !(*primes_formal || args.iter().any(action_argument)) {
                 return map_expr_children(expr, &|c| {
-                    expand_primed_arg_calls(c, op_defs, overrides, depth)
+                    expand_primed_arg_calls(c, op_defs, overrides, action_argument, depth)
                 });
             }
             let mut val_map: HashMap<String, Expr> = HashMap::new();
-            let fn_map: HashMap<String, Expr> = HashMap::new();
             for (p, a) in def.params.iter().zip(args.iter()) {
                 val_map.insert(
                     p.name.clone(),
-                    expand_primed_arg_calls(a, op_defs, overrides, depth + 1),
+                    expand_primed_arg_calls(a, op_defs, overrides, action_argument, depth + 1),
                 );
             }
-            let subst = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
-            return expand_primed_arg_calls(&subst, op_defs, overrides, depth + 1);
+            let subst = crate::action::subst_expr(&def.body, &val_map);
+            return expand_primed_arg_calls(&subst, op_defs, overrides, action_argument, depth + 1);
         }
     }
-    map_expr_children(expr, &|c| expand_primed_arg_calls(c, op_defs, overrides, depth))
+    map_expr_children(expr, &|c| {
+        expand_primed_arg_calls(c, op_defs, overrides, action_argument, depth)
+    })
 }
 
 /// Inline non-recursive parameterized `LET F(x, y) == body IN tail` operator definitions
@@ -905,6 +1608,9 @@ fn expand_local_op_calls(expr: &Expr, local_ops: &HashMap<String, OpDef>, depth:
 /// Inline calls to operators with higher-order parameters (`P(_)`, `Op(_, _)`) and beta-reduce
 /// `LAMBDA` / operator-reference arguments so Spock doesn't need higher-order function values.
 pub fn inline_higher_order_ops(module: &mut TlaModule) {
+    // Strip any unexpanded LET-bound instance sentinels (e.g. in `migrate_str`, which skips
+    // `expand_aliased_instances`) so unresolved `M!Op` references reach the emitter cleanly.
+    strip_unexpanded_let_instances(module);
     let mut ho_defs: HashMap<String, OpDef> = module
         .defs
         .iter()
@@ -919,19 +1625,49 @@ pub fn inline_higher_order_ops(module: &mut TlaModule) {
     for def in ho_defs.values_mut() {
         def.is_recursive |= expr_mentions_ident(&def.body, &def.name);
     }
+    // Rewrite higher-order definition bodies to a fixpoint so calls from one
+    // HO operator to another inline cleanly and mutual recursion is detected.
+    let max_passes = ho_defs.len().min(16);
+    for _ in 0..max_passes {
+        let snapshot = ho_defs.clone();
+        let mut changed = false;
+        for (name, def) in &mut ho_defs {
+            let mut expanding = vec![name.clone()];
+            let rewritten = rewrite_ho_calls(&def.body, &snapshot, 0, &mut expanding);
+            if format!("{rewritten:?}") != format!("{:?}", def.body) {
+                def.body = rewritten;
+                changed = true;
+            }
+            def.is_recursive |= expr_mentions_ident(&def.body, &def.name);
+        }
+        if !changed {
+            break;
+        }
+    }
     for d in &mut module.defs {
         if ho_defs.contains_key(&d.name) {
             continue;
         }
-        d.body = rewrite_ho_calls(&d.body, &ho_defs, 0);
+        let mut expanding = Vec::new();
+        d.body = rewrite_ho_calls(&d.body, &ho_defs, 0, &mut expanding);
     }
     for a in &mut module.assumes {
-        a.expr = rewrite_ho_calls(&a.expr, &ho_defs, 0);
+        let mut expanding = Vec::new();
+        a.expr = rewrite_ho_calls(&a.expr, &ho_defs, 0, &mut expanding);
     }
+    // Drop all higher-order definitions: Spock has no function-typed parameters,
+    // non-recursive HO operators are already inlined, and recursive ones (such as
+    // `FoldSet`, `ApaFoldSeqLeft`, `ApaFoldSet`) stay as `Apply` nodes for the
+    // emitter to lower by name (which checks `!self.defs.contains_key(...)`).
     module.defs.retain(|d| !ho_defs.contains_key(&d.name));
 }
 
-fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize) -> Expr {
+fn rewrite_ho_calls(
+    expr: &Expr,
+    ho_defs: &HashMap<String, OpDef>,
+    depth: usize,
+    expanding: &mut Vec<String>,
+) -> Expr {
     if depth > 8 {
         return expr.clone();
     }
@@ -940,17 +1676,19 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
         && let Some(def) = ho_defs.get(name)
         && def.params.len() == args.len()
     {
-        // Inlining cannot implement a recursive higher-order operator. Even
-        // a bounded unroll can duplicate arguments exponentially, and the
-        // residual call would refer to a definition we remove.
-        if def.is_recursive {
+        // Inlining cannot implement a recursive (or mutually recursive)
+        // higher-order operator. Even a bounded unroll can duplicate arguments
+        // exponentially. Keep the call with its arguments rewritten so emit can
+        // lower operators it knows by name, such as `FoldSet`; the definition
+        // is still dropped.
+        let rew_args: Vec<Expr> =
+            args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1, expanding)).collect();
+        if def.is_recursive || expanding.iter().any(|n| n == name) {
             return Expr::new(
-                ExprKind::Unsupported(format!("recursive higher-order operator `{name}`")),
+                ExprKind::Apply { callee: callee.clone(), args: rew_args },
                 expr.span,
             );
         }
-        let rew_args: Vec<Expr> =
-            args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
         let mut val_map: HashMap<String, Expr> = HashMap::new();
         let mut fn_map: HashMap<String, Expr> = HashMap::new();
         for (p, a) in def.params.iter().zip(rew_args) {
@@ -961,9 +1699,12 @@ fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize)
             }
         }
         let body = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
-        return rewrite_ho_calls(&body, ho_defs, depth + 1);
+        expanding.push(name.clone());
+        let result = rewrite_ho_calls(&body, ho_defs, depth + 1, expanding);
+        expanding.pop();
+        return result;
     }
-    map_expr_children(expr, &|c| rewrite_ho_calls(c, ho_defs, depth))
+    map_expr_children_mut(expr, &mut |c| rewrite_ho_calls(c, ho_defs, depth, expanding))
 }
 
 fn subst_ho_expr(
@@ -1181,6 +1922,21 @@ fn subst_ho_expr(
                 sp,
             )
         }
+        ExprKind::Lambda { params, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            for p in params {
+                inner_vals.remove(p);
+                inner_fns.remove(p);
+            }
+            Expr::new(
+                ExprKind::Lambda {
+                    params: params.clone(),
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
         _ => map_expr_children(expr, &|c| subst_ho_expr(c, val_map, fn_map, depth)),
     }
 }
@@ -1214,6 +1970,7 @@ pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
                 body: new_fbody,
                 is_local: d.is_local,
                 is_recursive: true,
+                is_theorem: false,
                 span: d.span,
             });
             d.body = Expr::new(
@@ -1309,6 +2066,7 @@ fn hoist_rec_let_in_expr(
                     body: new_fbody,
                     is_local: true,
                     is_recursive: true,
+                    is_theorem: false,
                     span: ld.span,
                 });
                 rewrites.push((ld.name.clone(), fn_name, captured));
@@ -1357,6 +2115,7 @@ fn hoist_rec_let_in_expr(
                     body: new_fbody,
                     is_local: true,
                     is_recursive: true,
+                    is_theorem: false,
                     span: ld.span,
                 });
                 op_rewrites.push((ld.name.clone(), fn_name, captured));
@@ -1788,12 +2547,83 @@ fn rewrite_param_inst_internal(
     }
 }
 
+/// `J!ThmC!1` is a selector into the aliased operator, not an operator named `1`.
+fn rewrite_aliased_selector(
+    prefix: &[String],
+    op: &Expr,
+    renames: &HashMap<(String, String), String>,
+    span: Span,
+) -> Option<Expr> {
+    fn selector_token(name: &str) -> bool {
+        name.parse::<usize>().ok().is_some_and(|n| n >= 1)
+            || matches!(name, "<<" | ">>" | ":" | "\u{3008}" | "\u{3009}" | "\u{27e8}" | "\u{27e9}")
+    }
+    fn selector_expr(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Int(n) if *n >= 1 => true,
+            ExprKind::Ident(name) => selector_token(name),
+            _ => false,
+        }
+    }
+    let (alias, rest) = prefix.split_first()?;
+    let mut name = Vec::new();
+    let mut selectors = Vec::new();
+    for part in rest {
+        if selector_token(part) {
+            if name.is_empty() {
+                return None;
+            }
+            selectors.push(part.clone());
+        } else if !selectors.is_empty() {
+            return None;
+        } else {
+            name.push(part.as_str());
+        }
+    }
+    if !selector_expr(op) {
+        return None;
+    }
+    let renamed = renames.get(&(alias.clone(), name.join("_")))?;
+    let mut new_prefix = vec![renamed.clone()];
+    new_prefix.extend(selectors);
+    Some(Expr::new(ExprKind::ModuleRef { prefix: new_prefix, op: Box::new(op.clone()) }, span))
+}
+
 fn rewrite_alias_refs(
     expr: &Expr,
     renames: &HashMap<(String, String), String>,
     param_renames: &HashMap<(String, String), String>,
+    expr_renames: &HashMap<(String, String), Expr>,
 ) -> Expr {
     let sp = expr.span;
+    if let ExprKind::Let { defs, body } = &expr.kind
+        && defs.iter().any(|d| d.name.starts_with(LET_INSTANCE_PREFIX))
+    {
+        let mut active_renames = renames.clone();
+        let mut active_param = param_renames.clone();
+        let mut active_expr = expr_renames.clone();
+        let mut new_defs = Vec::with_capacity(defs.len());
+        for ld in defs {
+            let mut nd = ld.clone();
+            nd.body = rewrite_alias_refs(&ld.body, &active_renames, &active_param, &active_expr);
+            if let Some(alias) = ld.name.strip_prefix(LET_INSTANCE_PREFIX)
+                && !alias.is_empty()
+            {
+                active_renames.retain(|(a, _), _| a != alias);
+                active_param.retain(|(a, _), _| a != alias);
+                active_expr.retain(|(a, _), _| a != alias);
+            }
+            new_defs.push(nd);
+        }
+        let new_body = rewrite_alias_refs(body, &active_renames, &active_param, &active_expr);
+        return Expr::new(ExprKind::Let { defs: new_defs, body: Box::new(new_body) }, sp);
+    }
+    if let ExprKind::ModuleRef { prefix, op } = &expr.kind
+        && prefix.len() >= 2
+        && let Some(rewritten) = rewrite_aliased_selector(prefix, op, renames, sp)
+    {
+        return rewrite_alias_refs(&rewritten, renames, param_renames, expr_renames);
+    }
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() >= 2
     {
@@ -1812,7 +2642,7 @@ fn rewrite_alias_refs(
                     if let Some(prefixed) = renames.get(&(alias.clone(), key)) {
                         let new_args = args
                             .iter()
-                            .map(|a| rewrite_alias_refs(a, renames, param_renames))
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames, expr_renames))
                             .collect();
                         return Expr::new(
                             ExprKind::Apply {
@@ -1842,7 +2672,20 @@ fn rewrite_alias_refs(
             let args_str = &raw_alias[lparen + 1..raw_alias.len() - 1];
             let inst_args: Vec<Expr> = args_str
                 .split(',')
-                .map(|s| Expr::new(ExprKind::Ident(s.trim().to_string()), sp))
+                .map(|s| {
+                    let t = s.trim();
+                    if let Ok(n) = t.parse::<i64>() {
+                        Expr::new(ExprKind::Int(n), sp)
+                    } else if t == "TRUE" {
+                        Expr::new(ExprKind::Bool(true), sp)
+                    } else if t == "FALSE" {
+                        Expr::new(ExprKind::Bool(false), sp)
+                    } else if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+                        Expr::new(ExprKind::Str(t[1..t.len() - 1].to_string()), sp)
+                    } else {
+                        Expr::new(ExprKind::Ident(t.to_string()), sp)
+                    }
+                })
                 .collect();
             match &op.kind {
                 ExprKind::Ident(name) => {
@@ -1863,7 +2706,12 @@ fn rewrite_alias_refs(
                     {
                         let mut new_args = inst_args;
                         for a in args {
-                            new_args.push(rewrite_alias_refs(a, renames, param_renames));
+                            new_args.push(rewrite_alias_refs(
+                                a,
+                                renames,
+                                param_renames,
+                                expr_renames,
+                            ));
                         }
                         return Expr::new(
                             ExprKind::Apply {
@@ -1886,58 +2734,44 @@ fn rewrite_alias_refs(
                 if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
                     return Expr::new(ExprKind::Ident(prefixed.clone()), sp);
                 }
+                if let Some(rep) = expr_renames.get(&(alias.clone(), name.clone())) {
+                    return rep.clone();
+                }
             }
             ExprKind::Apply { callee, args } => {
-                if let ExprKind::Ident(name) = &callee.kind
-                    && let Some(prefixed) = renames.get(&(alias.clone(), name.clone()))
-                {
-                    let new_args = args
-                        .iter()
-                        .map(|a| rewrite_alias_refs(a, renames, param_renames))
-                        .collect();
-                    return Expr::new(
-                        ExprKind::Apply {
-                            callee: Box::new(Expr::new(
-                                ExprKind::Ident(prefixed.clone()),
-                                callee.span,
-                            )),
-                            args: new_args,
-                        },
-                        sp,
-                    );
+                if let ExprKind::Ident(name) = &callee.kind {
+                    if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
+                        let new_args = args
+                            .iter()
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames, expr_renames))
+                            .collect();
+                        return Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(
+                                    ExprKind::Ident(prefixed.clone()),
+                                    callee.span,
+                                )),
+                                args: new_args,
+                            },
+                            sp,
+                        );
+                    }
+                    if let Some(rep) = expr_renames.get(&(alias.clone(), name.clone())) {
+                        let new_args = args
+                            .iter()
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames, expr_renames))
+                            .collect();
+                        return Expr::new(
+                            ExprKind::Apply { callee: Box::new(rep.clone()), args: new_args },
+                            sp,
+                        );
+                    }
                 }
             }
             _ => {}
         }
     }
-    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames, param_renames))
-}
-
-fn sanitize_custom_op_name(raw: &str) -> String {
-    if raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return raw.to_string();
-    }
-    let stripped = raw.trim_start_matches('\\');
-    if !stripped.is_empty() && stripped.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return format!("op_{stripped}");
-    }
-    match raw {
-        "<<" => "op_ll".into(),
-        ">>" => "op_gg".into(),
-        "++" => "op_plusplus".into(),
-        "--" => "op_minusminus".into(),
-        "**" => "op_starstar".into(),
-        "//" => "op_slashslash".into(),
-        "%%" => "op_modmod".into(),
-        "^^" => "op_powpow".into(),
-        "&&" => "op_ampamp".into(),
-        "||" => "op_barbar".into(),
-        "$$" => "op_doldol".into(),
-        "##" => "op_hashhash".into(),
-        "??" => "op_qq".into(),
-        "!!" => "op_bangbang".into(),
-        _ => "op_custom".into(),
-    }
+    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames, param_renames, expr_renames))
 }
 
 fn span_of(node: Node<'_>) -> Span {
@@ -1961,7 +2795,149 @@ fn is_comment_or_line(kind: &str) -> bool {
     )
 }
 
+/// TLA+ operator spellings such as (+) and \oplus share a symbol in the
+/// concrete grammar. Use that identity for declarations and uses in this scope,
+/// before selecting any built-in arithmetic or sequence semantics.
+#[derive(Clone)]
+struct Lowering<'a> {
+    source: &'a str,
+    symbols: HashMap<&'static str, String>,
+}
+
+impl std::ops::Deref for Lowering<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.source
+    }
+}
+
+impl Lowering<'_> {
+    fn declare(&mut self, node: Node<'_>) {
+        if node.kind() == "extends"
+            && node
+                .named_children(&mut node.walk())
+                .any(|m| m.kind() == "identifier_ref" && text_of(m, self) == "Bags")
+        {
+            // Use names outside the TLA+ identifier grammar. User definitions
+            // and formal parameters still take precedence in their own scope.
+            self.symbols.insert("oplus", "$bag_sum".into());
+            self.symbols.insert("ominus", "$bag_difference".into());
+            self.symbols.insert("sqsubseteq", "$subbag".into());
+        } else if matches!(node.kind(), "local_definition" | "constant_declaration") {
+            for child in node.named_children(&mut node.walk()) {
+                self.declare(child);
+            }
+        } else if node.kind() == "operator_declaration"
+            && let Some(name) = node.child_by_field_name("name")
+            && name.kind().ends_with("_op_symbol")
+            && let Some(symbol) = name.named_child(0)
+        {
+            // Keep the spelling used by a symbolic constant's .cfg override.
+            self.symbols.insert(symbol.kind(), text_of(name, self).to_owned());
+        } else if node.kind() == "operator_definition"
+            && let Some(name) = node.child_by_field_name("name")
+            && name.kind().ends_with("_op_symbol")
+            && let Some(symbol) = name.named_child(0)
+        {
+            let mut id = format!("op_{}", symbol.kind());
+            while self.source.contains(&id) {
+                id.push('_');
+            }
+            self.symbols.insert(symbol.kind(), id);
+        }
+    }
+
+    fn unary(&self, sym: &str, operand: Expr, node: Node<'_>) -> Expr {
+        let sp = span_of(node);
+        if let Some(name) = self.symbols.get(sym) {
+            return Lowering::call(name, vec![operand], sp);
+        }
+        if sym == "prime" {
+            return Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(operand)), sp);
+        }
+        let op = match sym {
+            "lnot" => PrefixOp::Not,
+            "negative" => PrefixOp::Neg,
+            "domain" => PrefixOp::Domain,
+            "powerset" => PrefixOp::Powerset,
+            "union" => PrefixOp::Union,
+            "unchanged" => PrefixOp::Unchanged,
+            "enabled" => PrefixOp::Enabled,
+            "always" => PrefixOp::Always,
+            "eventually" => PrefixOp::Eventually,
+            _ => {
+                return Expr::new(ExprKind::Unsupported(text_of(node, self).into()), sp);
+            }
+        };
+        // Fold negative integer literal `-1` directly into `Int(-1)`.
+        if op == PrefixOp::Neg
+            && let ExprKind::Int(n) = operand.kind
+        {
+            return Expr::new(ExprKind::Int(-n), sp);
+        }
+        Expr::new(ExprKind::Prefix(op, Box::new(operand)), sp)
+    }
+
+    fn infix(&self, sym: &str, lhs: Expr, rhs: Expr, sp: Span) -> Expr {
+        if let Some(name) = self.symbols.get(sym) {
+            return Lowering::call(name, vec![lhs, rhs], sp);
+        }
+        let op = match sym {
+            "land" => InfixOp::And,
+            "lor" => InfixOp::Or,
+            "implies" => InfixOp::Implies,
+            "iff" | "equiv" => InfixOp::Iff,
+            "eq" => InfixOp::Eq,
+            "neq" => InfixOp::Neq,
+            "lt" => InfixOp::Lt,
+            "leq" => InfixOp::Le,
+            "gt" => InfixOp::Gt,
+            "geq" => InfixOp::Ge,
+            "in" => InfixOp::In,
+            "notin" => InfixOp::NotIn,
+            "subseteq" => InfixOp::SubsetEq,
+            "cup" => InfixOp::Cup,
+            "cap" => InfixOp::Cap,
+            "setminus" => InfixOp::SetMinus,
+            "dots_2" => InfixOp::Range,
+            "plus" => InfixOp::Add,
+            "minus" => InfixOp::Sub,
+            "mul" => InfixOp::Mul,
+            "div" => InfixOp::Div,
+            "mod" => InfixOp::Mod,
+            "pow" => InfixOp::Pow,
+            "circ" => InfixOp::Concat,
+            "times" => InfixOp::CartProd,
+            "leads_to" => InfixOp::LeadsTo,
+            "plus_arrow" => InfixOp::Guarantees,
+            "map_to" => InfixOp::MapTo,
+            "compose" => InfixOp::FuncOverride,
+            "cdot" => InfixOp::Compose,
+            _ => {
+                // A symbolic operator can also arrive from EXTENDS.
+                return Lowering::call(&format!("op_{sym}"), vec![lhs, rhs], sp);
+            }
+        };
+        Expr::new(ExprKind::Infix(op, Box::new(lhs), Box::new(rhs)), sp)
+    }
+
+    fn call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
+        Expr::new(
+            ExprKind::Apply {
+                callee: Box::new(Expr::new(ExprKind::Ident(name.into()), span)),
+                args,
+            },
+            span,
+        )
+    }
+}
+
 fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
+    let mut scope = Lowering { source: src, symbols: HashMap::new() };
+    for child in node.named_children(&mut node.walk()) {
+        scope.declare(child);
+    }
+    let src = &scope;
     let name = node
         .child_by_field_name("name")
         .map(|n| text_of(n, src).to_string())
@@ -2034,6 +3010,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                             body: expr.clone(),
                             is_local: false,
                             is_recursive: false,
+                            is_theorem: false,
                             span,
                         });
                     }
@@ -2109,7 +3086,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                     if stmt_n.kind() == "operator_definition" {
                         let d = lower_op_def(stmt_n, src, false);
                         if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
-                            defs.push(d);
+                            defs.push(OpDef { is_theorem: true, ..d });
                         }
                     } else if let Some(name_n) = child.child_by_field_name("name") {
                         let tname = text_of(name_n, src).trim().to_string();
@@ -2121,6 +3098,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                                 body,
                                 is_local: false,
                                 is_recursive: false,
+                                is_theorem: true,
                                 span: span_of(child),
                             });
                         }
@@ -2128,12 +3106,12 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                 } else {
                     // Fallback: `THEOREM Name == body` where tree-sitter attaches `operator_definition`
                     // as the first named child before any proof.
-                    let mut cursor = node.walk();
-                    for child in node.named_children(&mut cursor) {
+                    let mut cursor = child.walk();
+                    for child in child.named_children(&mut cursor) {
                         if child.kind() == "operator_definition" {
                             let d = lower_op_def(child, src, false);
                             if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
-                                defs.push(d);
+                                defs.push(OpDef { is_theorem: true, ..d });
                             }
                             break;
                         }
@@ -2150,14 +3128,9 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
 }
 
 fn count_op_decl_params(node: Node<'_>) -> usize {
-    let mut count = 0;
-    let mut c = node.walk();
-    for ch in node.children_by_field_name("parameter", &mut c) {
-        if ch.is_named() {
-            count += 1;
-        }
-    }
-    count
+    // The grammar marks the underscores of Op(_, _) as parameters,
+    // but the same placeholders in _+_ have no field name.
+    node.named_children(&mut node.walk()).filter(|n| n.kind() == "placeholder").count()
 }
 
 fn lower_op_params(node: Node<'_>, src: &str) -> Vec<OpParam> {
@@ -2180,20 +3153,48 @@ fn lower_op_params(node: Node<'_>, src: &str) -> Vec<OpParam> {
     params
 }
 
-fn lower_op_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
-    let raw_name =
-        node.child_by_field_name("name").map(|n| text_of(n, src).to_string()).unwrap_or_default();
-    let name = sanitize_custom_op_name(&raw_name);
+fn lower_op_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| {
+            n.named_child(0)
+                .and_then(|symbol| src.symbols.get(symbol.kind()))
+                .cloned()
+                .unwrap_or_else(|| text_of(n, src).to_owned())
+        })
+        .unwrap_or_default();
     let params = lower_op_params(node, src);
+    // Symbolic formals belong to this body only. Resolve them before
+    // selecting built-in arithmetic or a module-level operator.
+    let mut local = None;
+    for ch in node.children_by_field_name("parameter", &mut node.walk()) {
+        if ch.kind() == "operator_declaration"
+            && let Some(name) = ch.child_by_field_name("name")
+            && name.kind().ends_with("_op_symbol")
+            && let Some(symbol) = name.named_child(0)
+        {
+            let scope = local.get_or_insert_with(|| src.clone());
+            scope.symbols.insert(symbol.kind(), text_of(name, src).to_owned());
+        }
+    }
+    let src = local.as_ref().unwrap_or(src);
     let body = node
         .child_by_field_name("definition")
         .map(|n| lower_expr(n, src))
         .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("empty def".into()), span_of(node)));
-    OpDef { name, params, body, is_local, is_recursive: false, span: span_of(node) }
+    OpDef {
+        name,
+        params,
+        body,
+        is_local,
+        is_recursive: false,
+        is_theorem: false,
+        span: span_of(node),
+    }
 }
 
 /// `f[x \in S] == body` is equivalent to `f == [x \in S |-> body]`.
-fn lower_func_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
+fn lower_func_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> OpDef {
     let name =
         node.child_by_field_name("name").map(|n| text_of(n, src).to_string()).unwrap_or_default();
     let mut bounds = Vec::new();
@@ -2208,10 +3209,18 @@ fn lower_func_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
             Expr::new(ExprKind::Unsupported("empty func def".into()), span_of(node))
         });
     let body = Expr::new(ExprKind::FuncLit { bounds, body: Box::new(body_expr) }, span_of(node));
-    OpDef { name, params: vec![], body, is_local, is_recursive: false, span: span_of(node) }
+    OpDef {
+        name,
+        params: vec![],
+        body,
+        is_local,
+        is_recursive: false,
+        is_theorem: false,
+        span: span_of(node),
+    }
 }
 
-fn lower_module_def(node: Node<'_>, src: &str, is_local: bool) -> Option<InstanceDef> {
+fn lower_module_def(node: Node<'_>, src: &Lowering<'_>, is_local: bool) -> Option<InstanceDef> {
     let alias = node.child_by_field_name("name").map(|n| text_of(n, src).to_string());
     let params = lower_op_params(node, src);
     let def = node.child_by_field_name("definition")?;
@@ -2223,7 +3232,7 @@ fn lower_instance(
     alias: Option<String>,
     params: Vec<OpParam>,
     is_local: bool,
-    src: &str,
+    src: &Lowering<'_>,
 ) -> InstanceDef {
     let mut module = String::new();
     let mut substitutions = Vec::new();
@@ -2262,7 +3271,7 @@ fn find_last_expr_child<'a>(node: Node<'a>) -> Option<Node<'a>> {
     last
 }
 
-fn lower_quant_bound(node: Node<'_>, src: &str) -> QuantBound {
+fn lower_quant_bound(node: Node<'_>, src: &Lowering<'_>) -> QuantBound {
     let mut pats = Vec::new();
     let mut c = node.walk();
     for ch in node.children_by_field_name("intro", &mut c) {
@@ -2310,7 +3319,7 @@ fn expr_children<'a>(node: Node<'a>) -> Vec<Node<'a>> {
         .collect()
 }
 
-fn lower_expr(node: Node<'_>, src: &str) -> Expr {
+fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
     let sp = span_of(node);
     match node.kind() {
         "parentheses" => {
@@ -2408,27 +3417,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("rhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
-            let op = match sym {
-                "lnot" => PrefixOp::Not,
-                "negative" => PrefixOp::Neg,
-                "domain" => PrefixOp::Domain,
-                "powerset" => PrefixOp::Powerset,
-                "union" => PrefixOp::Union,
-                "unchanged" => PrefixOp::Unchanged,
-                "enabled" => PrefixOp::Enabled,
-                "always" => PrefixOp::Always,
-                "eventually" => PrefixOp::Eventually,
-                _ => {
-                    return Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp);
-                }
-            };
-            // Fold negative integer literal `-1` directly into `Int(-1)`.
-            if op == PrefixOp::Neg
-                && let ExprKind::Int(n) = rhs.kind
-            {
-                return Expr::new(ExprKind::Int(-n), sp);
-            }
-            Expr::new(ExprKind::Prefix(op, Box::new(rhs)), sp)
+            src.unary(sym, rhs, node)
         }
 
         "bound_postfix_op" => {
@@ -2437,10 +3426,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("lhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing lhs".into()), sp));
-            match sym {
-                "prime" => Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(lhs)), sp),
-                _ => Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp),
-            }
+            src.unary(sym, lhs, node)
         }
 
         "bound_infix_op" => {
@@ -2454,50 +3440,53 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("rhs")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
-            let op = match sym {
-                "land" => InfixOp::And,
-                "lor" => InfixOp::Or,
-                "implies" => InfixOp::Implies,
-                "iff" | "equiv" => InfixOp::Iff,
-                "eq" => InfixOp::Eq,
-                "neq" => InfixOp::Neq,
-                "lt" => InfixOp::Lt,
-                "leq" => InfixOp::Le,
-                "gt" => InfixOp::Gt,
-                "geq" => InfixOp::Ge,
-                "in" => InfixOp::In,
-                "notin" => InfixOp::NotIn,
-                "subseteq" => InfixOp::SubsetEq,
-                "cup" => InfixOp::Cup,
-                "cap" => InfixOp::Cap,
-                "setminus" => InfixOp::SetMinus,
-                "dots_2" => InfixOp::Range,
-                "plus" => InfixOp::Add,
-                "minus" => InfixOp::Sub,
-                "mul" => InfixOp::Mul,
-                "div" => InfixOp::Div,
-                "mod" => InfixOp::Mod,
-                "pow" => InfixOp::Pow,
-                "circ" => InfixOp::Concat,
-                "times" => InfixOp::CartProd,
-                "leads_to" => InfixOp::LeadsTo,
-                "plus_arrow" => InfixOp::Guarantees,
-                "map_to" => InfixOp::MapTo,
-                "compose" => InfixOp::FuncOverride,
-                "cdot" => InfixOp::Compose,
-                _ => {
-                    let raw = sym_node.map(|n| text_of(n, src)).unwrap_or(sym);
-                    let fname = sanitize_custom_op_name(raw);
-                    return Expr::new(
-                        ExprKind::Apply {
-                            callee: Box::new(Expr::new(ExprKind::Ident(fname), sp)),
-                            args: vec![lhs, rhs],
-                        },
+            src.infix(sym, lhs, rhs, sp)
+        }
+
+        // TLA+ also permits binary symbols in prefix position, e.g. +(x, y).
+        "bound_nonfix_op" => {
+            if let Some(name) = node.child_by_field_name("symbol")
+                && let Some(symbol) = name.named_child(0)
+            {
+                let args: Vec<_> = expr_children(node).into_iter().filter(|&n| n != name).collect();
+                if name.kind() == "infix_op_symbol"
+                    && let [lhs, rhs] = args.as_slice()
+                {
+                    return src.infix(
+                        symbol.kind(),
+                        lower_expr(*lhs, src),
+                        lower_expr(*rhs, src),
                         sp,
                     );
                 }
+                if matches!(name.kind(), "prefix_op_symbol" | "postfix_op_symbol")
+                    && let [arg] = args.as_slice()
+                {
+                    return src.unary(symbol.kind(), lower_expr(*arg, src), node);
+                }
+            }
+            Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp)
+        }
+
+        // Higher-order operators may accept a symbol as an actual parameter.
+        // Wrap built-in operations in lambdas for the ordinary beta reducer.
+        "infix_op_symbol" | "prefix_op_symbol" | "postfix_op_symbol" => {
+            let Some(symbol) = node.named_child(0) else {
+                return Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp);
             };
-            Expr::new(ExprKind::Infix(op, Box::new(lhs), Box::new(rhs)), sp)
+            if let Some(name) = src.symbols.get(symbol.kind()) {
+                return Expr::new(ExprKind::Ident(name.clone()), sp);
+            }
+            let arg = |s: &str| Expr::new(ExprKind::Ident(s.to_owned()), sp);
+            let (params, body) = if node.kind() == "infix_op_symbol" {
+                (
+                    vec!["_lhs".into(), "_rhs".into()],
+                    src.infix(symbol.kind(), arg("_lhs"), arg("_rhs"), sp),
+                )
+            } else {
+                (vec!["_arg".into()], src.unary(symbol.kind(), arg("_arg"), node))
+            };
+            Expr::new(ExprKind::Lambda { params, body: Box::new(body) }, sp)
         }
 
         "bound_op" => {
@@ -2523,10 +3512,40 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     prefix.push(text_of(ch, src).trim_end_matches('!').to_string());
                 }
             }
-            let op =
-                node.child_by_field_name("op").map(|n| lower_expr(n, src)).unwrap_or_else(|| {
-                    Expr::new(ExprKind::Unsupported("missing prefixed op".into()), sp)
-                });
+            let op = match node.child_by_field_name("op") {
+                Some(n) if n.kind() == "bound_nonfix_op" => {
+                    if let Some(name) = n.child_by_field_name("symbol")
+                        && let Some(symbol) = name.named_child(0)
+                    {
+                        let args: Vec<Expr> = expr_children(n)
+                            .into_iter()
+                            .filter(|&c| c != name)
+                            .map(|c| lower_expr(c, src))
+                            .collect();
+                        Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(
+                                    ExprKind::Ident(format!("op_{}", symbol.kind())),
+                                    span_of(name),
+                                )),
+                                args,
+                            },
+                            span_of(n),
+                        )
+                    } else {
+                        lower_expr(n, src)
+                    }
+                }
+                Some(n) if n.kind().ends_with("_op_symbol") => {
+                    if let Some(symbol) = n.named_child(0) {
+                        Expr::new(ExprKind::Ident(format!("op_{}", symbol.kind())), span_of(n))
+                    } else {
+                        lower_expr(n, src)
+                    }
+                }
+                Some(n) => lower_expr(n, src),
+                None => Expr::new(ExprKind::Unsupported("missing prefixed op".into()), sp),
+            };
             Expr::new(ExprKind::ModuleRef { prefix, op: Box::new(op) }, sp)
         }
 
@@ -2675,12 +3694,30 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
 
         "let_in" => {
+            let mut scope = src.clone();
+            for child in node.children_by_field_name("definitions", &mut node.walk()) {
+                scope.declare(child);
+            }
+            let src = &scope;
             let mut defs = Vec::new();
             let mut c = node.walk();
             for ch in node.children_by_field_name("definitions", &mut c) {
                 match ch.kind() {
                     "operator_definition" => defs.push(lower_op_def(ch, src, true)),
                     "function_definition" => defs.push(lower_func_def(ch, src, true)),
+                    "module_definition" => {
+                        if let Some(inst) = lower_module_def(ch, src, true)
+                            && !is_stdlib_module(&inst.module)
+                        {
+                            defs.push(encode_let_instance(inst));
+                        }
+                    }
+                    "instance" => {
+                        let inst = lower_instance(ch, None, vec![], true, src);
+                        if !is_stdlib_module(&inst.module) {
+                            defs.push(encode_let_instance(inst));
+                        }
+                    }
                     _ => {}
                 }
             }

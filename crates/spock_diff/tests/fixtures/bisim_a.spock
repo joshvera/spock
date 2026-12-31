@@ -1,0 +1,18 @@
+struct State {
+    x: 0..=1,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        State { x: 1 - self.x }
+    }
+}
+
+model toggle {
+    init = State::init;
+    next = State::next;
+}

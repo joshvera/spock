@@ -498,6 +498,7 @@ mod tests {
                     args: Vec::new(),
                 }),
                 post: None,
+                decode_error: None,
             },
             smt: None,
         }
@@ -574,6 +575,7 @@ mod tests {
             depth_checked: 4,
             elapsed: Duration::ZERO,
             outcome: SymbolicOutcome::Ok,
+            trace_decode_error: None,
             smt: None,
         };
         assert_eq!(symbolic_verdict(&Expect::Ok, &report, &[]), Verdict::Matched);

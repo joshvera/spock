@@ -27,7 +27,7 @@ struct Job {
 }
 
 impl Supervisor {
-    pub(super) fn exchange(&self, request: &str) -> Result<String, String> {
+    pub(super) fn exchange(&self, request: String) -> Result<String, String> {
         if request.len() >= MAX_FRAME || request.is_empty() || request.contains(['\r', '\n']) {
             return Err("invalid CUDA request frame".into());
         }
@@ -40,7 +40,7 @@ impl Supervisor {
                 Some(Actor::start(cmd, IDLE).map_err(|e| format!("start CUDA supervisor: {e}"))?);
         }
         let actor = slot.as_ref().expect("started");
-        if actor.tx.send(Job { request: request.to_owned(), reply }).is_err() {
+        if actor.tx.send(Job { request, reply }).is_err() {
             *slot = None;
             return Err("CUDA supervisor stopped".into());
         }
@@ -73,6 +73,8 @@ impl Actor {
                     let result = exchange(&mut cmd, &mut worker, &job.request);
                     let failed = result.is_err();
                     let _ = job.reply.send(result);
+                    // Do not retain the last program throughout the idle timeout.
+                    drop(job);
                     // Never resubmit a request that might have reached the device.
                     if failed {
                         break;
@@ -149,11 +151,11 @@ mod tests {
         done"#,
         ]);
         let supervisor = Supervisor(Mutex::new(Some(Actor::start(cmd, IDLE).unwrap())));
-        let first = supervisor.exchange("one").unwrap();
-        assert_eq!(first, supervisor.exchange("two").unwrap());
-        assert!(supervisor.exchange("two\nthree").is_err());
-        assert!(supervisor.exchange("partial").is_err());
-        assert_ne!(first, supervisor.exchange("three").unwrap());
+        let first = supervisor.exchange("one".into()).unwrap();
+        assert_eq!(first, supervisor.exchange("two".into()).unwrap());
+        assert!(supervisor.exchange("two\nthree".into()).is_err());
+        assert!(supervisor.exchange("partial".into()).is_err());
+        assert_ne!(first, supervisor.exchange("three".into()).unwrap());
     }
 
     #[test]
@@ -161,7 +163,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", r#"read -r first && echo "$$" && read -r second && exit 1"#]);
         let supervisor = Supervisor(Mutex::new(Some(Actor::start(cmd, IDLE).unwrap())));
-        let first = supervisor.exchange("one").unwrap();
-        assert_ne!(first, supervisor.exchange("two").unwrap());
+        let first = supervisor.exchange("one".into()).unwrap();
+        assert_ne!(first, supervisor.exchange("two".into()).unwrap());
     }
 }

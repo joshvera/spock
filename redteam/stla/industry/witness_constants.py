@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+from typing import NamedTuple
 import re
 
 
@@ -64,7 +65,7 @@ def _literal(source, target):
         return None
     start = definitions[0].end()
     body, _, rest = source[start:].partition("\n")
-    if not re.match(r"^(?:----|====|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip("\n")):
+    if not re.match(r"^(?:----|====|VARIABLES?\s+[A-Za-z_]|[A-Za-z_]\w*(?:\([^()\n]*\))?\s*==)", rest.lstrip("\n")):
         return None
     return body.strip()
 
@@ -199,14 +200,28 @@ def conditional_fields(source):
     return fields
 
 
+def domain_only_member(source, atom):
+    """The sole use of this declared constant is the verified domain literal."""
+    src = _module_body(source)
+    if not src or len(re.findall(rf"\b{atom}\b", src)) != 2:
+        return False
+    declarations = re.findall(r"^CONSTANTS?[ \t]+([^\n]+)$", src, re.MULTILINE)
+    return any(
+        atom in [item.strip() for item in line.split(",")]
+        and re.fullmatch(r"[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*[ \t]*", line)
+        for line in declarations
+    )
+
+
 def named_literal(source, name):
     """Read a simple domain from the body of exactly one top-level module."""
     src = _module_body(source)
     if not src:
         return None
-    # A record set may start immediately below the definition line.
+    # Record sets and unions may start immediately below the definition line.
     src = re.sub(r"^[ \t]+$", "", src, flags=re.MULTILINE)
-    src = re.sub(rf"^({name}[ \t]*==)[ \t]*\n[ \t]+(?=\[)", r"\1 ", src, flags=re.MULTILINE)
+    start = r"\[|[A-Za-z_]\w*[ \t]+\\(?:union|cup)\b"
+    src = re.sub(rf"^({name}[ \t]*==)[ \t]*\n[ \t]+(?={start})", r"\1 ", src, flags=re.MULTILINE)
     return _literal(src, name)
 
 
@@ -230,6 +245,102 @@ def _wrapper_parent(body):
     return parent[1]
 
 
+def _finite_parent(body):
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if (len(lines) < 6 or not re.fullmatch(r"={4,}", lines[-1])
+            or not re.fullmatch(r"CONSTANTS?\s+\w+(?:\s*,\s*\w+)*", lines[1])):
+        return None
+    parent = re.fullmatch(r"EXTENDS\s+([A-Za-z]\w*)\s*,\s*TLC", lines[0])
+    if not parent or parent[1] in _BUILTINS:
+        return None
+    if not all(re.fullmatch(r"[A-Za-z]\w*\s*==\s*[\w{},:>@ ()]+", line) for line in lines[2:-1]):
+        return None
+    return parent[1]
+
+
+class FiniteBinding(NamedTuple):
+    domain: str
+    atoms: frozenset
+    integers: str
+
+
+def finite_binding(cfg, source, code, extension):
+    """A finite actor set, integer domain and an explicit total function.
+
+    Restrict this to literal definitions in the wrapper and three declared
+    constants in its directly pinned parent. Do not evaluate TLA+ operators.
+    """
+    body = _module_body(source)
+    parent = _finite_parent(body or "")
+    ext = _module_body(extension)
+    if not parent or not ext or not re.search(
+        rf"^-{{4,}}\s*MODULE\s+{parent}\s*-{{4,}}", _module_without_comments(extension), re.MULTILINE
+    ):
+        return None
+    imports = re.match(r"\s*EXTENDS[ \t]+([A-Za-z0-9_, \t]+)\s+CONSTANTS?\b", ext)
+    if (not imports or not {x.strip() for x in imports[1].split(",")} <= _BUILTINS
+            or len(re.findall(r"\bCONSTANTS?\b", ext)) != 3 or re.search(r"\bINSTANCE\b", ext)):
+        return None
+    names = re.findall(r"^CONSTANTS?\s+([A-Z_]\w*)\s*$", ext, re.MULTILINE)
+    # Every override must bind exactly one parent constant, with no aliases
+    # or additional configuration commands between assignments.
+    config = re.fullmatch(
+        r"\s*CONSTANTS?\s+((?:[A-Za-z]\w*\s*=\s*[A-Za-z]\w*\s+)+)"
+        r"((?:[A-Z_]\w*\s*<-\s*[A-Za-z]\w*\s+){3})"
+        r"SPECIFICATION\s+\w+\s+INVARIANTS?\s+\w+(?:\s+\w+)*\s*", cfg
+    )
+    models = re.findall(r"^model probe \{\n(.*?)^\}", code, re.MULTILINE | re.DOTALL)
+    if not config or len(models) != 1:
+        return None
+    bindings = re.findall(r"([A-Z_]\w*)\s*<-\s*([A-Za-z]\w*)", config[2])
+    if len(set(names)) != 3 or sorted(n for n, _ in bindings) != sorted(names):
+        return None
+    identities = re.findall(r"([A-Za-z]\w*)\s*=\s*([A-Za-z]\w*)", config[1])
+    if len(re.findall(r"^    (?:const|type)\b", models[0], re.MULTILINE)) != 3:
+        return None
+    actors = re.findall(r"^CONSTANTS?\s+([^\n]+)", body, re.MULTILINE)
+    if len(actors) != 1:
+        return None
+    atoms = [s.strip() for s in actors[0].split(",")]
+    if (len(atoms) != len(set(atoms)) or any(a in ("TRUE", "FALSE") for a in atoms)
+            or sorted(identities) != sorted((a, a) for a in atoms)):
+        return None
+    values = {}
+    for name, target in bindings:
+        literal = _literal(body, target)
+        if not literal or re.search(rf"\b{target}\b", ext):
+            return None
+        if re.fullmatch(r"\{[A-Za-z]\w*(?:,\s*[A-Za-z]\w*)*\}", literal):
+            items = [a.strip() for a in literal[1:-1].split(",")]
+            if sorted(items) != sorted(atoms):
+                return None
+            values["domain"] = name, "{" + ", ".join(items) + "}"
+        elif re.fullmatch(r"\{\d+(?:,\s*\d+)*\}", literal):
+            items = [a.strip() for a in literal[1:-1].split(",")]
+            if len(items) != len(set(items)):
+                return None
+            values["ints"] = name, "{" + ", ".join(items) + "}"
+        elif re.fullmatch(r"[A-Za-z]\w* :> \d+(?: @@ [A-Za-z]\w* :> \d+)*", literal):
+            pairs = re.findall(r"([A-Za-z]\w*) :> (\d+)", literal)
+            if sorted(a for a, _ in pairs) != sorted(atoms):
+                return None
+            values["mapping"] = name, "{" + ", ".join(f"{a} -> {v}" for a, v in pairs) + "}"
+    if len(values) != 3:
+        return None
+    domain = values["domain"][0]
+    for kind, (name, expected) in values.items():
+        if kind == "domain":
+            declaration, binding = f"type {name};", "type"
+        else:
+            ty = f"Map<{domain}, Int>" if kind == "mapping" else "Set<Int>"
+            declaration, binding = f"const {name}: {ty};", "const"
+        if re.findall(rf"^(?:type|const|struct) {name}\b[^\n]*", code, re.MULTILINE) != [declaration]:
+            return None
+        if re.findall(rf"^    {binding} {name} = ([^;\n]+);$", models[0], re.MULTILINE) != [expected]:
+            return None
+    return FiniteBinding(domain, frozenset(atoms), values["ints"][0])
+
+
 def constant_extension(case, root):
     """Read only a direct, unambiguous dependency from the pinned file group."""
     def read(name):
@@ -245,7 +356,8 @@ def constant_extension(case, root):
 
     if "<-" not in read(case["config"]):
         return ""
-    parent = _wrapper_parent(_module_body(read(case["module"])) or "")
+    body = _module_body(read(case["module"])) or ""
+    parent = _wrapper_parent(body) or _finite_parent(body)
     if not parent:
         return ""
     files = [f for f in case["files"] if f.endswith(".tla")]

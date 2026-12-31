@@ -1,0 +1,23 @@
+// Concrete deterministic implementation: always picks x = 1 from x = 0.
+struct State {
+    x: 0..=2,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0 }
+    }
+
+    action next(self) -> State {
+        if self.x == 0 {
+            State { x: 1 }
+        } else {
+            State { x: 0 }
+        }
+    }
+}
+
+model choice {
+    init = State::init;
+    next = State::next;
+}
