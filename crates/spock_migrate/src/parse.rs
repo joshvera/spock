@@ -431,12 +431,29 @@ impl ModuleLoader {
         }
         let mut merged = merge_extended_modules(self.graph(root)?);
         let origins = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
-        // Flattening A!Val must not make A_Val a valid config target.
+        // Flattening A!Val must not make A_Val a source-level config name.
+        for name in cfg
+            .init
+            .iter()
+            .chain(&cfg.next)
+            .chain(&cfg.specification)
+            .chain(&cfg.invariants)
+            .chain(&cfg.properties)
+            .chain(&cfg.constraints)
+            .chain(&cfg.action_constraints)
+            .chain(&cfg.view)
+            .chain(&cfg.symmetry)
+            .chain(&cfg.alias)
+            .chain(&cfg.postcondition)
+        {
+            check_source_name(name, &origins)?;
+        }
         for entry in &cfg.constants {
-            if let crate::cfg::AssignKind::Override(target) = &entry.kind
-                && let Some(origin) = origins.get(target)
-            {
-                return Err(format!("undefined override target {target} (generated for {origin})"));
+            if entry.module.is_none() {
+                check_source_name(&entry.name, &origins)?;
+            }
+            if let crate::cfg::AssignKind::Override(target) = &entry.kind {
+                check_source_name(target, &origins)?;
             }
         }
         crate::cfg_checks::apply_instance_overrides(&mut merged, cfg, &self.modules)?;
@@ -1060,6 +1077,36 @@ struct ExpandedInstance {
     alias_renames: HashMap<String, String>,
     param_inst_renames: HashMap<String, String>,
     alias_expr_renames: HashMap<String, Expr>,
+}
+
+fn check_source_name(name: &str, origins: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(origin) = origins.get(name) {
+        return Err(format!("undefined name {name} (generated for {origin})"));
+    }
+    Ok(())
+}
+
+// Run before rewriting qualified calls. Their arguments and LET INSTANCE
+// values are in caller scope, but their operator names are not.
+fn check_source_refs(expr: &Expr, origins: &HashMap<String, String>) -> Result<(), String> {
+    match &expr.kind {
+        ExprKind::Ident(name) => return check_source_name(name, origins),
+        ExprKind::ModuleRef { op, .. } => match &op.kind {
+            ExprKind::Apply { args, .. } => {
+                return args.iter().try_for_each(|arg| check_source_refs(arg, origins));
+            }
+            ExprKind::RecordLit(_) => return check_source_refs(op, origins),
+            _ => return Ok(()),
+        },
+        _ => {}
+    }
+    let mut result = Ok(());
+    crate::emit::visit_expr_children(expr, &mut |child| {
+        if result.is_ok() {
+            result = check_source_refs(child, origins);
+        }
+    });
+    result
 }
 
 /// Record a name introduced by `INSTANCE` expansion (such as `M_Val` from `M!Val`) and refuse the
@@ -1732,6 +1779,15 @@ fn expand_aliased_instances_rec(
         check_instance_alias_collisions(merged, &unaliased_def_names, &unaliased_aliases)?;
     }
 
+    if !expanded_origins.is_empty() {
+        for expr in
+            merged.defs.iter().map(|d| &d.body).chain(merged.assumes.iter().map(|a| &a.expr)).chain(
+                instances.iter().flat_map(|i| i.substitutions.iter().map(|(_, value)| value)),
+            )
+        {
+            check_source_refs(expr, &expanded_origins)?;
+        }
+    }
     let empty_expr_renames = HashMap::new();
     if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
         // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.

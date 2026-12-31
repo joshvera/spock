@@ -737,3 +737,65 @@ fn revision_public_recursive_declaration_exports_the_local_body() {
     files.write("Sub","---- MODULE Sub ----\nEXTENDS Integers\nRECURSIVE F(_)\nLOCAL F(n) == IF n = 0 THEN 0 ELSE n + F(n - 1)\nPub == F(3)\n====");
     check_revision_model(&files, true);
 }
+
+#[test]
+fn revision_config_assignments_cannot_replace_generated_names() {
+    // TLC 2.19 ignores the value (rc 12), and rejects each override (rc 151).
+    for name in ["A_Val", "A_Hidden", "A_B_Val"] {
+        for assignment in ["= 99", "<- OverrideOp"] {
+            let nested = name == "A_B_Val";
+            if nested && assignment == "= 99" {
+                continue;
+            }
+            let files = collection_model(
+                "cfg_lhs",
+                "",
+                "OverrideOp == 99\nA == INSTANCE Mid",
+                if nested { "A!B!Val = 99" } else { "A!Val = 99" },
+                &format!("CONSTANT {name} {assignment}"),
+            );
+            files.write("Leaf", "---- MODULE Leaf ----\nVal == 1\n====");
+            let body =
+                if nested { "B == INSTANCE Leaf" } else { "LOCAL Hidden == 1\nVal == Hidden" };
+            files.write("Mid", &format!("---- MODULE Mid ----\n{body}\n===="));
+            files.rejects(name);
+        }
+    }
+}
+
+#[test]
+fn revision_config_roots_cannot_use_generated_names() {
+    // TLC 2.19 exits 151 for every directive.
+    let files = Modules::new("cfg_roots");
+    files.write("Wrapper", "---- MODULE Wrapper ----\nEXTENDS Integers, TLC\nCONSTANT Nodes\nVARIABLE x\nA == INSTANCE Sub\nInit == x = 0\nNext == x' = x\n====");
+    for (directive, name, body, roots) in [
+        ("INVARIANT", "Good", "x = 0", "INIT Init NEXT Next"),
+        ("INIT", "Start", "x = 0", "NEXT Next"),
+        ("NEXT", "Step", "x' = x", "INIT Init"),
+        ("PROPERTY", "Prop", "<>(x = 0)", "INIT Init NEXT Next"),
+        ("CONSTRAINT", "C", "x = 0", "INIT Init NEXT Next"),
+        ("ACTION_CONSTRAINT", "AC", "x' = 0", "INIT Init NEXT Next"),
+        ("VIEW", "V", "x", "INIT Init NEXT Next"),
+        ("SYMMETRY", "Sym", "Permutations(Nodes)", "INIT Init NEXT Next"),
+        ("SPECIFICATION", "Spec", "x = 0 /\\ [][x' = x]_x", ""),
+    ] {
+        files.write("Sub", &format!("---- MODULE Sub ----\nEXTENDS Integers, TLC\nVARIABLE x\nCONSTANT Nodes\n{name} == {body}\n===="));
+        fs::write(
+            files.0.join("Wrapper.cfg"),
+            format!("CONSTANT Nodes = {{n1,n2}}\n{roots}\n{directive} A_{name}\n"),
+        )
+        .unwrap();
+        files.rejects(&format!("A_{name}"));
+    }
+}
+
+#[test]
+fn revision_generated_names_cannot_be_used_directly_in_source() {
+    // TLC 2.19 exits 150 in both cases.
+    for name in ["A_Hidden", "A_Pub"] {
+        let files =
+            collection_model("bare_alias", "", "A == INSTANCE Sub", &format!("{name} = 1"), "");
+        files.write("Sub", "---- MODULE Sub ----\nLOCAL Hidden == 1\nPub == Hidden\n====");
+        files.rejects(name);
+    }
+}
