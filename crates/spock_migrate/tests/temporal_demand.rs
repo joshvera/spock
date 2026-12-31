@@ -12,6 +12,7 @@ Next == x < 2 /\ x' = x + 1
 Spec == Init /\ [][Next]_x
 P == Head(<<>>) = x
 Q == x >= 0
+Disabled == FALSE
 Prop == PRED
 ====
 "#;
@@ -133,23 +134,26 @@ fn strong_fairness_checks_its_independent_step_projection() {
     // FuzzTLA tla-rs-008-v7. Weak fairness can short-circuit on
     // disabled actions. Strong fairness also checks the taken edges.
     for opt in [true, false] {
-        for (view, action) in [
-            ("Head(<<>>)", "FALSE"),
-            ("<<10, 20>>[x + 3]", "FALSE"),
-            ("Head(<<>>)", "x > 8"),
-            ("Head(<<>>)", "x > 8 /\\ x' = x"),
-            ("<<10, 20>>[x + 3]", "x > 8 /\\ x' = x"),
-            ("<<10, 20>>[x + 3]", "x > 8 /\\ UNCHANGED x"),
-            ("Head(<<>>)", "FALSE /\\ UNCHANGED x"),
-            (r"1 \div x", "x = 2 /\\ x' = 2"),
-        ] {
-            let property = format!("_({view})({action})");
-            assert_eq!(outcome(&format!("WF{property}"), opt), Outcome::Ok, "{property}");
-            assert!(
-                matches!(outcome(&format!("SF{property}"), opt), Outcome::Error { .. }),
-                "{property}"
-            );
+        for view in ["Head(<<>>)", "<<10, 20>>[x + 3]"] {
+            for action in [
+                "FALSE",
+                "Disabled",
+                "x > 8",
+                r"x > 8 /\ x' = x",
+                r"x > 8 /\ UNCHANGED x",
+                r"FALSE /\ UNCHANGED x",
+            ] {
+                let property = format!("_({view})({action})");
+                assert_eq!(outcome(&format!("WF{property}"), opt), Outcome::Ok, "{property}");
+                assert!(
+                    matches!(outcome(&format!("SF{property}"), opt), Outcome::Error { .. }),
+                    "{property}"
+                );
+            }
         }
+        let projected = r"_(1 \div x)(x = 2 /\ x' = 2)";
+        assert_eq!(outcome(&format!("WF{projected}"), opt), Outcome::Ok);
+        assert!(matches!(outcome(&format!("SF{projected}"), opt), Outcome::Error { .. }));
         // Named `A == FALSE` must also work rather than being treated as a `State` action.
         for (kind, expect_err) in [("WF", false), ("SF", true)] {
             let tla = format!(
@@ -177,28 +181,6 @@ fn strong_fairness_checks_its_independent_step_projection() {
                 assert_eq!(out, Outcome::Ok, "{kind} A==FALSE");
             }
         }
-        // `x > 8` leaves `x` unsaid while `<<10, 20>>[x + 3]` depends on `x`, so enabledness
-        // cannot be written out exactly and migration refuses it instead of dropping the view.
-        for kind in ["WF", "SF"] {
-            let pred = format!("{kind}_(<<10, 20>>[x + 3])(x > 8)");
-            let tla = format!(
-                "---- MODULE Demand ----\nEXTENDS Integers, Sequences\nVARIABLE x\n\
-                 Init == x = 0\nNext == x < 2 /\\ x' = x + 1\n\
-                 Spec == Init /\\ [][Next]_x\nProp == {pred}\n====\n"
-            );
-            let m = migrate_str(
-                &tla,
-                Some("SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n"),
-                &MigrateOptions { optimize: opt, ..Default::default() },
-            )
-            .unwrap();
-            assert!(
-                m.typecheck_errors.iter().any(|e| e.contains("leaves `x` unsaid")),
-                "{pred} (opt={opt}): expected refusal, got {:?}\n{}",
-                m.typecheck_errors,
-                m.code
-            );
-        }
         assert_eq!(outcome("SF_(x)(FALSE)", opt), Outcome::Ok);
     }
 }
@@ -223,5 +205,39 @@ fn constant_liveness_arms_and_state_dependent_arms_have_different_demand() {
         ] {
             assert_eq!(outcome(pred, opt), Outcome::Ok, "{pred}");
         }
+    }
+}
+
+#[test]
+fn local_values_inside_a_temporal_formula_are_substituted_lexically() {
+    for opt in [true, false] {
+        assert_eq!(outcome(r"~(LET n == 3 IN <>(x = n))", opt), Outcome::Ok);
+        assert!(matches!(
+            outcome(r"~(LET n == 1 m == n + 1 IN <>(x = m))", opt),
+            Outcome::TemporalViolated { .. }
+        ));
+    }
+}
+
+#[test]
+fn false_action_fairness_never_rules_out_a_behavior() {
+    for kind in ["WF", "SF"] {
+        let src = format!(
+            r"---- MODULE FalseAction ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = 1
+Spec == Init /\ [][Next]_x /\ {kind}_(x + 2)(FALSE)
+Bad == <>(x = 2)
+===="
+        );
+        let out =
+            migrate_str(&src, Some("SPECIFICATION Spec PROPERTY Bad"), &MigrateOptions::default())
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let p = spock_types::load("fair.spock", &out.code, None).unwrap();
+        assert!(matches!(check(&p, &Options::exact()).outcome, Outcome::TemporalViolated { .. }));
     }
 }

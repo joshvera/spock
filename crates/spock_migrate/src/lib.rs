@@ -30,12 +30,12 @@ pub fn migrate_str(
     cfg_src: Option<&str>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
-    let mut module = parse::resolve_source(tla_src)?;
-    let cfg = match cfg_src {
+    let mut cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
-    cfg_checks::apply_overrides(&mut module, &cfg)?;
+    let mut module = parse::resolve_source(tla_src, &mut cfg)?;
+    cfg_checks::apply_overrides(&mut module, &mut cfg)?;
     validate_cfg(&module, &cfg)?;
     parse::inline_primed_arg_calls(&mut module, &cfg);
     membership::expand_record_membership(&mut module, &cfg);
@@ -53,10 +53,8 @@ pub fn migrate_file(
     if tla_path.extension().and_then(|e| e.to_str()) == Some("qnt") {
         return quint::migrate_quint_file(tla_path, opts);
     }
-    let mut merged = parse::load_resolved_module(tla_path)?;
-
     let inferred_cfg = tla_path.with_extension("cfg");
-    let cfg = if let Some(cp) = cfg_path {
+    let mut cfg = if let Some(cp) = cfg_path {
         let s = std::fs::read_to_string(cp).map_err(|e| format!("{}: {e}", cp.display()))?;
         cfg::parse_cfg(&s)?
     } else if inferred_cfg.exists() {
@@ -67,7 +65,8 @@ pub fn migrate_file(
         TlcConfig::default()
     };
 
-    cfg_checks::apply_overrides(&mut merged, &cfg)?;
+    let mut merged = parse::load_resolved_module(tla_path, &mut cfg)?;
+    cfg_checks::apply_overrides(&mut merged, &mut cfg)?;
     validate_cfg(&merged, &cfg)?;
     parse::inline_primed_arg_calls(&mut merged, &cfg);
     membership::expand_record_membership(&mut merged, &cfg);
@@ -87,6 +86,18 @@ pub fn migrate_file(
 fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> {
     if let Some(post) = &cfg.postcondition {
         return Err(format!("unsupported TLC POSTCONDITION `{post}`"));
+    }
+    // Flattening preserved separate builtin and local meanings. A global
+    // configuration replacement here would incorrectly change both.
+    for def in &module.defs {
+        if let Some(name) = def.name.strip_prefix("Scoped-")
+            && cfg.constants.iter().any(|c| {
+                c.name == name
+                    || matches!(&c.kind, cfg::AssignKind::Override(target) if target == name)
+            })
+        {
+            return Err(format!("ambiguous configuration for scoped operator {name}"));
+        }
     }
     let defined = |name: &str| module.defs.iter().any(|d| d.name == name && d.params.is_empty());
     let mut configured = false;
@@ -133,6 +144,8 @@ fn validate_cfg(module: &ast::TlaModule, cfg: &TlcConfig) -> Result<(), String> 
             require(kind, name)?;
         }
     }
+    // The unreachable dummy state only models assumptions. Never let it
+    // discard a configured check or an implicit temporal specification.
     if module.variables.is_empty()
         && (configured || defined("Spec") || defined("Init") || defined("Next"))
     {

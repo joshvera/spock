@@ -112,3 +112,22 @@ Inv == x = 0 \/ ({expr})
         }
     }
 }
+
+#[test]
+fn subbag_enumerates_all_multiplicities_including_absence() {
+    check_invariants(
+        r"---- MODULE Subbags ----
+EXTENDS Bags, Naturals, FiniteSets
+VARIABLE b
+A == SetToBag({1, 2})
+Init == b = A
+Next == b' = A (+) SetToBag({2})
+Good == /\ Cardinality(SubBag(b)) = 2 * (1 + CopiesIn(2, b))
+        /\ \A x \in SubBag(b): IsABag(x) /\ x \sqsubseteq b
+        /\ EmptyBag \in SubBag(b)
+        /\ b \in SubBag(b)
+        /\ Cardinality(SubBag(b (-) b)) = 1
+Bad == Cardinality(SubBag(b)) = 4
+====",
+    );
+}

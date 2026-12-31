@@ -2636,3 +2636,116 @@ model log { type Lamp = {LAMPS}; const FIRST = l0; init = State::init; next = St
         }
     }
 }
+
+#[test]
+fn a_rejected_stutter_or_successor_leaves_the_session_unchanged() {
+    // From 0 the second event can stutter or reach 2. From 1 it can only stutter.
+    const LAST: &str = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { any x in 0..=1 { State { x } } }
+    action next(self) -> State { require self.x == 0; State { x: 2 } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#;
+
+    // Swap the enabled state to put either a stutter or an ordinary step over budget.
+    let options = Options { max_states: 2, ..Options::default() };
+    for source in [LAST.to_owned(), LAST.replace("== 0", "== 1")] {
+        let program = load(&source, "m");
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let mut session = Session::open_on(&program, &options, backend).unwrap();
+            assert_eq!(session.push(&open(1)), Ok(2));
+            let before = (session.frontier(), session.behavior().unwrap());
+            let refused = session.push(&open(2)).expect_err("three states exceed the cap of two");
+            assert!(
+                matches!(refused.outcome, Outcome::Error { at: Some(1), ref message, .. }
+                if message.contains("more than 2 states at line 2")),
+                "{refused:?}"
+            );
+            assert_eq!(session.matched(), 1);
+            assert_eq!((session.frontier(), session.behavior().unwrap()), before);
+            assert_eq!(session.push_stutter(&open(2)), Ok(2));
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_successor_and_stutter_share_a_single_slot() {
+    for backend in [Backend::Vm, Backend::MachineCode] {
+        let program = load(
+            r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action next(self) -> State { State { x: self.x } }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+            "m",
+        );
+        let opts = Options { max_states: 1, ..Options::default() };
+        let trace = Trace { events: vec![open(1), open(2)] };
+        let report = validate_on(&program, &trace, &opts, backend);
+        assert!(matches!(report.outcome, Outcome::Matches { .. }), "{report:?}");
+        assert_eq!((report.matched, report.most), (2, 1));
+        let mut session = Session::open_on(&program, &opts, backend).unwrap();
+        assert_eq!(session.push(&open(1)), Ok(1));
+        assert_eq!(session.push(&open(2)), Ok(1));
+    }
+}
+
+mod fallible_binds {
+    use super::*;
+
+    // The first tick is valid. On the second, an alternative which cannot match
+    // the observed action fails while enumerating next.
+    fn check_alternative(alternative: &str) {
+        let source = r#"
+struct State { x: Int }
+impl State {
+    action init() -> State { State { x: 1 } }
+    action tick(self) -> State { State { x: 0 } }
+    action put(self, n: Int) -> State { State { x: n } }
+    action reciprocal(self) -> State { State { x: 1 / self.x } }
+    action next(self) -> State { any { self.tick(), ALTERNATIVE } }
+}
+model m { init = State::init; next = State::next; }
+"#
+        .replace("ALTERNATIVE", alternative);
+        let p = load(&source, "m");
+        let tick = |line| Event { action: Some((action(&p, "State::tick"), vec![])), ..open(line) };
+        let trace = Trace { events: vec![open(1), tick(2), tick(3)] };
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let opts = Options::default();
+            let report = spock_engine::validate_on(&p, &trace, &opts, backend);
+            assert!(
+                matches!(&report.outcome, Outcome::Error { at: Some(2), message, .. }
+                    if message.contains("division by zero")),
+                "{backend:?}: {report:?}"
+            );
+            let mut session = Session::open_on(&p, &opts, backend).unwrap();
+            assert_eq!(session.push(&open(1)), Ok(1));
+            assert_eq!(session.push(&tick(2)), Ok(1));
+            let before = (session.frontier(), session.behavior().unwrap());
+            assert_eq!(session.push(&tick(3)).unwrap_err().outcome, report.outcome);
+            assert_eq!(session.matched(), 2);
+            assert_eq!((session.frontier(), session.behavior().unwrap()), before);
+        }
+    }
+
+    #[test]
+    fn argument_error_survives_action_filter() {
+        check_alternative("self.put(1 / self.x)");
+    }
+
+    #[test]
+    fn continuation_error_survives_action_filter() {
+        check_alternative("{ let s: State = self.put(self.x); State { x: 1 / s.x } }");
+    }
+
+    #[test]
+    fn body_error_survives_action_filter() {
+        check_alternative("self.reciprocal()");
+    }
+}

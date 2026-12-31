@@ -257,6 +257,7 @@ fn configured_models_only_diagnose_signatures_that_can_be_used() {
 VARIABLE x
 Empty == {}
 Same(a, b) == a = b
+Wrapper == Same(Empty, {})
 Init == x = 0
 Next == x' = 1
 Good == x = 0 \/ x = 1
@@ -268,9 +269,11 @@ Good == x = 0 \/ x = 1
         assert!(unused.diagnostics.is_empty(), "{:?}", unused.diagnostics);
         let unconfigured = migrate_str(src, None, &opts).unwrap();
         assert!(unconfigured.diagnostics.iter().any(|d| d.message.contains("Same")));
-        let used = src.replace("x = 0 \\/ x = 1", "Empty = {}");
-        let configured = migrate_str(&used, Some(cfg), &opts).unwrap();
-        assert!(configured.diagnostics.iter().any(|d| d.message.contains("Empty")));
+        for use_site in ["Empty = {}", "TRUE \\/ Wrapper"] {
+            let used = src.replace("x = 0 \\/ x = 1", use_site);
+            let configured = migrate_str(&used, Some(cfg), &opts).unwrap();
+            assert!(configured.diagnostics.iter().any(|d| d.message.contains("Empty")));
+        }
     }
     verify(src, 2);
 }

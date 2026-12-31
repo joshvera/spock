@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from compare import WARNING, _configured, _field_name, _unique, classify
+from compare import UNREDUCED, WARNING, _configured, _field_name, _unique, classify
 from runner import execute, relative
 from witness_constants import configuration_text
 from witness_values import enum_labels
@@ -123,3 +123,128 @@ def check_advisory(case, root, spock, seconds, original, reference, model, *,
               or result["trace_length"] != 1 or result["depth"] != 1):
             return None
     return target
+
+
+def _unreduced(config):
+    """Delete exactly one standalone directive. Reject ambiguous config text."""
+    cfg = configuration_text(config)
+    pattern = re.compile(r"^[ \t]*SYMMETRY[ \t]+[a-zA-Z_]\w*[ \t]*$", re.MULTILINE)
+    if (not cfg or re.search(r"\b(?:VIEW|ALIAS)\b|<-", cfg)
+            or len(re.findall(r"\bSYMMETRY\b", cfg)) != 1
+            or len(pattern.findall(config)) != 1 or len(pattern.findall(cfg)) != 1):
+        return None
+    result = pattern.sub("", config)
+    if re.search(r"\bSYMMETRY\b", configuration_text(result)):
+        return None
+    return result
+
+
+def symmetry_control(case, root, spock, seconds, reference, check, model, *,
+                     stla=None, dest=None, captured=None, expected=11):
+    """Require the same typed safety failure with and without state-space reduction.
+
+    The caller has already checked both original exit codes. Re-import the
+    unreduced configuration and demand byte-identical Spock code. An entire
+    second sTLA+ search must agree, including the unreduced graph summary.
+    """
+    config = _unreduced(model["config"])
+    if config is None or (stla is None) == (captured is None):
+        return False
+    if expected not in UNREDUCED:
+        return False
+    # Removing the directive may remove a single notice that explains why
+    # Spock already explored the full graph. Require every other byte of the
+    # migration log to agree, including all enum and variant metadata.
+    name = re.search(r"^[ \t]*SYMMETRY[ \t]+(\w+)", model["config"], re.M)[1]
+    notice = (f"diagnostics:\n  - SYMMETRY {name} disabled: shared model-value type "
+              "includes fixed atoms, exploring unreduced states\n")
+    notes = model["migration"].replace(notice, "", 1)
+    plain = dict(model, config=config, migration=notes)
+    if classify(expected, reference, expected, check, **plain)["status"] != "witness-match":
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tmp)
+        derived = _stage(case, root, staging, model["source"], config)
+        rc, _, migration, code = execute(
+            derived, staging, spock, "migrate", seconds, sandbox=stla is not None,
+        )
+        if rc != 0 or not code or code != model["code"] or migration != notes:
+            return False
+        if stla is not None:
+            status, _, log, _ = execute(derived, staging, stla, "reference", seconds)
+        else:
+            status, log = expected, captured
+    if dest is not None:
+        (dest / "unreduced.cfg").write_text(config)
+        (dest / "unreduced.log").write_text(log)
+    result = classify(status, log, expected, check, **plain)
+    return (status == expected and result["status"] == "witness-match"
+            and all(result[k] == result["ref_" + k] for k in ("distinct", "generated", "depth")))
+
+
+def _inert_algorithm(source):
+    """Disable the PlusCal marker inside one comment. Keep all TLA+ bytes in place."""
+    marker = b"(*--algorithm"
+    if source.count(marker) != 1:
+        return None
+    start = source.index(marker)
+    if start and source[start - 1:start] != b"\n":
+        return None
+    stop = source.find(b"*)", start)
+    if stop < 0 or b"(*" in source[start + len(marker):stop]:
+        return None
+    begin = b"\\* BEGIN TRANSLATION"
+    end = b"\\* END TRANSLATION"
+    if (source.count(begin) != 1 or source.count(end) != 1
+            or not source[stop + 2:].lstrip().startswith(begin) or source.index(end) < stop):
+        return None
+    return source.replace(marker, b"(*  algorithm")
+
+
+def pluscal_control(case, root, spock, seconds, original, reference, model, *,
+                    stla=None, dest=None, captured=None, workers=1, spock_gib=4):
+    """Check a completed search against the exact same translated TLA+ without PlusCal parsing."""
+    if ((stla is None) == (captured is None) or original["status"] != "warnings-review"
+            or "diagnostics:" in model["migration"] or "TODO" in model["code"]):
+        return False
+    warning = re.search(
+        r"^Parsing file /tmp/(\w+\.tla)\nWarning: symbols were renamed\.$", reference, re.M
+    )
+    if not warning or len(WARNING.findall(reference)) != 1:
+        return False
+    paths = [p for p in case["files"] if Path(p).name == warning[1]]
+    if len(paths) != 1:
+        return False
+    path = paths[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tmp)
+        derived = _stage(case, root, staging, model["source"], model["config"])
+        if derived["files"] != case["files"]:
+            return False
+        file = staging / case["project"] / path
+        variant = _inert_algorithm(file.read_bytes())
+        if variant is None:
+            return False
+        file.write_bytes(variant)
+        derived["files"][path] = sha256(variant).hexdigest()
+        if stla is not None:
+            rc, _, log, _ = execute(derived, staging, stla, "reference", seconds, workers=workers)
+        else:
+            rc, log = 0, captured
+        if rc or WARNING.search(log) or f"Parsing file /tmp/{warning[1]}\n" not in log:
+            return False
+        imp, _, migration, code = execute(
+            derived, staging, spock, "migrate", seconds, sandbox=stla is not None,
+        )
+        if imp or code != model["code"] or migration != model["migration"]:
+            return False
+        status, _, check, _ = execute(
+            derived, staging, spock, "check", seconds, code, workers=workers,
+            spock_gib=spock_gib, sandbox=stla is not None,
+        )
+    if dest is not None:
+        (dest / "pluscal.log").write_text(log)
+        (dest / "pluscal.check").write_text(check)
+    result = classify(rc, log, status, check, **model)
+    return (result["status"] == "clean-match"
+            and all(result[k] == original[k] for k in ("generated", "distinct", "depth")))

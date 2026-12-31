@@ -1,5 +1,25 @@
 # Real-World Corpus Validation of `spock diff`
 
+## Migration recheck on 31 December 2026
+
+At [a0950a6a7](https://github.com/leostera/spock/commit/a0950a6a77de94fe7851bd52c18ae8d52be0062d), **1,201 of 1,336 configurations migrated**. This recheck covers the migration step of [#121](https://github.com/leostera/spock/issues/121). The earlier end-to-end diff measurements below remain the baseline for comparison verdicts and timings.
+
+| Result | Original run | Migration recheck |
+| --- | ---: | ---: |
+| Migration succeeded | 1,135 | 1,201 |
+| Migration failed | 200 | 134 |
+| Root module missing | 1 | 1 |
+
+All 1,135 earlier successes still migrated. The 66 recoveries include 14 from duroxide, nine each from gh-aw and CCF, and eight from Apalache. Five successful migrations emitted diagnostics. The remaining 134 failures exceed the issue's target of fewer than 100. An import alone gives no evidence of equivalent behavior.
+
+The Linux recheck used two isolated workers, a 60-second migration limit, the same 1,336 repository, module and configuration keys, and all 60 recorded repository commits. Each case had the sibling TLA+ sources, the selected configuration and the staged CommunityModules. The SHA-256 of the tab-separated manifest was `af7e415e09ee62edac0f062ce74d3d345b1283368dc96ceb882a89818a1828d6`.
+
+### What happens when the importer can see the missing dependencies?
+
+For 41 failures a needed module existed elsewhere in the pinned repository. A separate control staged uniquely identified dependencies without changing the original configuration. This recovered 21 TlaLink cases, three HashiCorp Raft cases and one Cassandra case. Six EtcdBinding imports needed a higher output limit to expose the remaining migration diagnostics. Including those 25 recoveries would leave 109 migration failures. The headline numbers keep the original layout.
+
+## Original end-to-end run
+
 Validation run of `spock diff` (release build from `v022/diff-realworld` at `ef35f260`, copied to
 `~/.cache/spock/spock-diff-realworld`) across the **entire 1,336-row / 60-repository** industry
 TLA+ corpus (`~/stla-diff-corpus/corpus.tsv`) on Apple Silicon (macOS, 8 workers).

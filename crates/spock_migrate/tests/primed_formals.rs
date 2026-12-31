@@ -132,3 +132,64 @@ Allowed == Checks(a') /\ (a = 2 => Checks(b'))
         }
     }
 }
+
+#[test]
+fn nested_function_constructor_reads_the_shared_successor() {
+    let src = r"---- MODULE Handoff ----
+EXTENDS Naturals
+CONSTANT Threads
+VARIABLES granted, phase, count
+Marked(ph) == [c \in Threads |-> IF c \in granted' THEN 1 ELSE ph[c]]
+Mark(c) == phase' = Marked([phase EXCEPT ![c] = 2]) /\ UNCHANGED count
+Grant(c) == granted' = {c}
+Init == granted = {} /\ phase = [c \in Threads |-> 0] /\ count = 0
+Next == \E c \in Threads : Grant(c) /\ Mark(c)
+Good == \A c \in Threads : phase[c] \in {0,1} /\ (c \in granted => phase[c] = 1)
+====";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            src,
+            Some("CONSTANTS Threads = {t1,t2}\nINIT Init\nNEXT Next\nINVARIANT Good\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let program = spock_types::load("handoff.spock", &out.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
+        assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+        assert!(report.unchecked.is_empty());
+        assert_eq!((report.distinct, report.generated), (5, 11), "{}", out.code);
+    }
+}
+
+#[test]
+fn direct_alias_under_prime_assigns_the_referenced_field() {
+    let source = r"---- MODULE PrimedAlias ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 7
+Next == x < 2 /\ (LET a == x b == a IN b)' \in {x + 1} /\ UNCHANGED y
+Good == y = 7 /\ x <= 2
+Bad == x < 2
+====";
+    for optimize in [true, false] {
+        for inv in ["Good", "Bad"] {
+            let cfg = format!("INIT Init NEXT Next INVARIANT {inv} CHECK_DEADLOCK FALSE");
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            let p = spock_types::load("alias.spock", &out.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            match r.outcome {
+                Outcome::Ok if inv == "Good" => assert_eq!(r.distinct, 3),
+                Outcome::InvariantViolated { trace, .. } if inv == "Bad" => {
+                    assert_eq!(trace.len(), 3)
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+}

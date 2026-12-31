@@ -1,0 +1,2991 @@
+{
+  "tlc": "TLC2 Version 2026.12.11.005309 (rev: 6926ea7)",
+  "examples": "efba04f0a2b0bafea3959d7564c0a3d4019b1cea",
+  "answers": [
+    {
+      "spock": "specs/die_hard.spock",
+      "model": "die_hard",
+      "tla": "specifications/DieHard/DieHard.tla",
+      "cfg": "specifications/DieHard/DieHard.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NotSolved",
+        "message": null,
+        "distinct": 14,
+        "generated": 73,
+        "depth": 7,
+        "trace": 7,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/tcommit.spock",
+      "model": "three_rms",
+      "tla": "specifications/transaction_commit/TCommit.tla",
+      "cfg": "specifications/transaction_commit/TCommit.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 34,
+        "generated": 94,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/two_phase.spock",
+      "model": "three_rms",
+      "tla": "specifications/transaction_commit/TwoPhase.tla",
+      "cfg": "specifications/transaction_commit/TwoPhase.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 288,
+        "generated": 1146,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd840.spock",
+      "model": "ring_of_3",
+      "tla": "specifications/ewd840/EWD840.tla",
+      "cfg": "specifications/ewd840/EWD840.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 302,
+        "generated": 2001,
+        "depth": 9,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd840.spock",
+      "model": "json",
+      "tla": "specifications/ewd840/EWD840_json.tla",
+      "cfg": "specifications/ewd840/EWD840_json.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1566,
+        "generated": 15986,
+        "depth": 12,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/peterson.spock",
+      "model": "two_procs",
+      "tla": "specifications/locks_auxiliary_vars/Peterson.tla",
+      "cfg": "specifications/locks_auxiliary_vars/Peterson.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 42,
+        "generated": 77,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/simple_allocator.spock",
+      "model": "three_clients",
+      "tla": "specifications/allocator/SimpleAllocator.tla",
+      "cfg": "specifications/allocator/SimpleAllocator.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 400,
+        "generated": 1633,
+        "depth": 6,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/paxos_commit.spock",
+      "model": "two_rms",
+      "tla": "specifications/transaction_commit/PaxosCommit.tla",
+      "cfg": "specifications/transaction_commit/PaxosCommit.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1321761,
+        "generated": 16959159,
+        "depth": 28,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/lamport_mutex.spock",
+      "model": "three_procs",
+      "tla": "specifications/lamport_mutex/MCLamportMutex.tla",
+      "cfg": "specifications/lamport_mutex/MCLamportMutex.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 724274,
+        "generated": 2729079,
+        "depth": 61,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/bakery.spock",
+      "model": "two_procs",
+      "tla": "specifications/Bakery-Boulangerie/MCBakery.tla",
+      "cfg": "specifications/Bakery-Boulangerie/MCBakery.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 655200,
+        "generated": 3403584,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/dining_philosophers.spock",
+      "model": "five",
+      "tla": "specifications/DiningPhilosophers/DiningPhilosophers.tla",
+      "cfg": "specifications/DiningPhilosophers/DiningPhilosophers.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 58,
+        "generated": 174,
+        "depth": 6,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/chang_roberts.spock",
+      "model": "three",
+      "tla": "specifications/chang_roberts/MCChangRoberts.tla",
+      "cfg": "specifications/chang_roberts/MCChangRoberts.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 137,
+        "generated": 227,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/missionaries_and_cannibals.spock",
+      "model": "three_each",
+      "tla": "specifications/MissionariesAndCannibals/MissionariesAndCannibals.tla",
+      "cfg": "specifications/MissionariesAndCannibals/MissionariesAndCannibals.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "Solution",
+        "message": null,
+        "distinct": 61,
+        "generated": 225,
+        "depth": 12,
+        "trace": 12,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/hanoi.spock",
+      "model": "five_disks",
+      "tla": "specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.tla",
+      "cfg": "specifications/tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NotSolved",
+        "message": null,
+        "distinct": 233,
+        "generated": 768,
+        "depth": 32,
+        "trace": 32,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/queens.spock",
+      "model": "four",
+      "tla": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.tla",
+      "cfg": "specifications/N-Queens/Queens.toolbox/FourQueens/MC.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NoSolutions",
+        "message": null,
+        "distinct": 40,
+        "generated": 62,
+        "depth": 5,
+        "trace": 5,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/game_of_life.spock",
+      "model": "four_by_four",
+      "tla": "specifications/GameOfLife/GameOfLife.tla",
+      "cfg": "specifications/GameOfLife/GameOfLife.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 65536,
+        "generated": 131072,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/paxos.spock",
+      "model": "one_acceptor",
+      "tla": "specifications/Paxos/MCPaxos.tla",
+      "cfg": "specifications/Paxos/MCPaxos.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 25,
+        "generated": 82,
+        "depth": 9,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/multi_paxos.spock",
+      "model": "small",
+      "tla": "specifications/MultiPaxos-SMR/MultiPaxos_MC.tla",
+      "cfg": "specifications/MultiPaxos-SMR/MultiPaxos_MC_small.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 343796,
+        "generated": 736012,
+        "depth": 28,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/multi_paxos.spock",
+      "model": "mc",
+      "tla": "specifications/MultiPaxos-SMR/MultiPaxos_MC.tla",
+      "cfg": "specifications/MultiPaxos-SMR/MultiPaxos_MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 37078209,
+        "generated": 101413181,
+        "depth": 37,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/vote_proof.spock",
+      "model": "three_acceptors",
+      "tla": "specifications/byzpaxos/VoteProof.tla",
+      "cfg": "specifications/byzpaxos/VoteProof.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 6962,
+        "generated": 318877,
+        "depth": 14,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/sailfish.spock",
+      "model": "three_nodes",
+      "tla": "specifications/dag-consensus/TLCSailfish1.tla",
+      "cfg": "specifications/dag-consensus/TLCSailfish1.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 109604,
+        "generated": 314144,
+        "depth": 16,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/cf1s_folklore.spock",
+      "model": "four_procs",
+      "tla": "specifications/cf1s-folklore/cf1s_folklore.tla",
+      "cfg": "specifications/cf1s-folklore/cf1s_folklore.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 2057174,
+        "generated": 22438432,
+        "depth": 25,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/slush.spock",
+      "model": "medium",
+      "tla": "specifications/SlushProtocol/Slush.tla",
+      "cfg": "specifications/SlushProtocol/SlushMedium.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 9886336,
+        "generated": 65138523,
+        "depth": 90,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/slush.spock",
+      "model": "small",
+      "tla": "specifications/SlushProtocol/Slush.tla",
+      "cfg": "specifications/SlushProtocol/SlushSmall.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 274678,
+        "generated": 1621541,
+        "depth": 43,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/boulanger.spock",
+      "model": "three_procs",
+      "tla": "specifications/Bakery-Boulangerie/MCBoulanger.tla",
+      "cfg": "specifications/Bakery-Boulangerie/MCBoulanger.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 7866982,
+        "generated": 63482135,
+        "depth": 84,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/token_ring.spock",
+      "model": "six",
+      "tla": "specifications/ewd426/TokenRing.tla",
+      "cfg": "specifications/ewd426/TokenRing.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 46656,
+        "generated": 248832,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/readers_writers.spock",
+      "model": "three",
+      "tla": "specifications/ReadersWriters/MC.tla",
+      "cfg": "specifications/ReadersWriters/MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 21527,
+        "generated": 59674,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/chameneos.spock",
+      "model": "four",
+      "tla": "specifications/Chameneos/Chameneos.tla",
+      "cfg": "specifications/Chameneos/Chameneos.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 34534,
+        "generated": 104697,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/coffee_can.spock",
+      "model": "hundred_beans",
+      "tla": "specifications/CoffeeCan/CoffeeCan.tla",
+      "cfg": "specifications/CoffeeCan/CoffeeCan100Beans.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 5150,
+        "generated": 20002,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/coffee_can.spock",
+      "model": "thousand_beans",
+      "tla": "specifications/CoffeeCan/CoffeeCan.tla",
+      "cfg": "specifications/CoffeeCan/CoffeeCan1000Beans.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 501500,
+        "generated": 2000002,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voting.spock",
+      "model": "three_acceptors",
+      "tla": "specifications/Paxos/MCVoting.tla",
+      "cfg": "specifications/Paxos/MCVoting.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 77,
+        "generated": 451,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/hour_clock.spock",
+      "model": "hc",
+      "tla": "specifications/SpecifyingSystems/HourClock/HourClock.tla",
+      "cfg": "specifications/SpecifyingSystems/HourClock/HourClock.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 24,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/hour_clock.spock",
+      "model": "hc2",
+      "tla": "specifications/SpecifyingSystems/HourClock/HourClock2.tla",
+      "cfg": "specifications/SpecifyingSystems/HourClock/HourClock2.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 24,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/hour_clock.spock",
+      "model": "live",
+      "tla": "specifications/SpecifyingSystems/Liveness/LiveHourClock.tla",
+      "cfg": "specifications/SpecifyingSystems/Liveness/LiveHourClock.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 24,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/asynch_interface.spock",
+      "model": "three_data",
+      "tla": "specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla",
+      "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 30,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/channel.spock",
+      "model": "three_data",
+      "tla": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.tla",
+      "cfg": "specifications/SpecifyingSystems/AsynchronousInterface/Channel.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 30,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/fifo.spock",
+      "model": "three_messages",
+      "tla": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.tla",
+      "cfg": "specifications/SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3864,
+        "generated": 9660,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/alternating_bit.spock",
+      "model": "two_data",
+      "tla": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.tla",
+      "cfg": "specifications/SpecifyingSystems/TLC/MCAlternatingBit.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 240,
+        "generated": 1392,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ab_correctness.spock",
+      "model": "two_data",
+      "tla": "specifications/SpecifyingSystems/TLC/ABCorrectness.tla",
+      "cfg": "specifications/SpecifyingSystems/TLC/ABCorrectness.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 20,
+        "generated": 36,
+        "depth": 3,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/internal_memory.spock",
+      "model": "two_procs",
+      "tla": "specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.tla",
+      "cfg": "specifications/SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4408,
+        "generated": 21400,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/write_through_cache.spock",
+      "model": "two_procs",
+      "tla": "specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.tla",
+      "cfg": "specifications/SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 5196,
+        "generated": 28170,
+        "depth": 18,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/echo.spock",
+      "model": "three_nodes",
+      "tla": "specifications/echo/MCEcho.tla",
+      "cfg": "specifications/echo/MCEcho.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 75,
+        "generated": 116,
+        "depth": 16,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/german_control.spock",
+      "model": "two_nodes",
+      "tla": "specifications/GermanProtocol/MCGermanControl.tla",
+      "cfg": "specifications/GermanProtocol/MCGermanControl.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 735,
+        "generated": 1946,
+        "depth": 19,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb.spock",
+      "model": "two_participants",
+      "tla": "specifications/acp/ACP_NB_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_TLC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4284,
+        "generated": 23988,
+        "depth": 19,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb.spock",
+      "model": "all_commit",
+      "tla": "specifications/acp/ACP_NB_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_TLC.cfg",
+      "edits": ", with PROPERTIES AllCommit",
+      "answer": {
+        "kind": "temporal",
+        "name": "AllCommit",
+        "message": null,
+        "distinct": 4284,
+        "generated": 23988,
+        "depth": 19,
+        "trace": 8,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb.spock",
+      "model": "all_abort",
+      "tla": "specifications/acp/ACP_NB_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_TLC.cfg",
+      "edits": ", with PROPERTIES AllAbort",
+      "answer": {
+        "kind": "temporal",
+        "name": "AllAbort",
+        "message": null,
+        "distinct": 4284,
+        "generated": 23988,
+        "depth": 19,
+        "trace": 16,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb.spock",
+      "model": "decision_reached_no_fault",
+      "tla": "specifications/acp/ACP_NB_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_TLC.cfg",
+      "edits": ", with PROPERTIES DecisionReachedNoFault",
+      "answer": {
+        "kind": "temporal",
+        "name": "DecisionReachedNoFault",
+        "message": null,
+        "distinct": 4284,
+        "generated": 23988,
+        "depth": 19,
+        "trace": 8,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb.spock",
+      "model": "abort_implies_no_vote",
+      "tla": "specifications/acp/ACP_NB_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_TLC.cfg",
+      "edits": ", with PROPERTIES AbortImpliesNoVote",
+      "answer": {
+        "kind": "invariant",
+        "name": "AbortImpliesNoVote",
+        "message": null,
+        "distinct": 32,
+        "generated": 44,
+        "depth": 3,
+        "trace": 3,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb.spock",
+      "model": "stronger_ac3_1",
+      "tla": "specifications/acp/ACP_NB_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_TLC.cfg",
+      "edits": ", with PROPERTIES StrongerAC3_1",
+      "answer": {
+        "kind": "invariant",
+        "name": "StrongerAC3_1",
+        "message": null,
+        "distinct": 1808,
+        "generated": 7927,
+        "depth": 10,
+        "trace": 10,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_sb.spock",
+      "model": "three_participants",
+      "tla": "specifications/acp/ACP_SB_TLC.tla",
+      "cfg": "specifications/acp/ACP_SB_TLC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 54944,
+        "generated": 218352,
+        "depth": 21,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_sb.spock",
+      "model": "valid",
+      "tla": "specifications/acp/ACP_SB_TLC.tla",
+      "cfg": "specifications/acp/ACP_SB_TLC.cfg",
+      "edits": ", with PROPERTIES AC1 AC2 AC3_1 AC3_2 StrongerAC2 StrongerAC3_1 NoRecovery",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 54944,
+        "generated": 218352,
+        "depth": 21,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_sb.spock",
+      "model": "decision_reached_no_fault",
+      "tla": "specifications/acp/ACP_SB_TLC.tla",
+      "cfg": "specifications/acp/ACP_SB_TLC.cfg",
+      "edits": ", with PROPERTIES DecisionReachedNoFault",
+      "answer": {
+        "kind": "temporal",
+        "name": "DecisionReachedNoFault",
+        "message": null,
+        "distinct": 54944,
+        "generated": 218352,
+        "depth": 21,
+        "trace": 8,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_sb.spock",
+      "model": "abort_implies_no_vote",
+      "tla": "specifications/acp/ACP_SB_TLC.tla",
+      "cfg": "specifications/acp/ACP_SB_TLC.cfg",
+      "edits": ", with PROPERTIES AbortImpliesNoVote",
+      "answer": {
+        "kind": "invariant",
+        "name": "AbortImpliesNoVote",
+        "message": null,
+        "distinct": 80,
+        "generated": 84,
+        "depth": 3,
+        "trace": 3,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_sb.spock",
+      "model": "ac5",
+      "tla": "specifications/acp/ACP_SB_TLC.tla",
+      "cfg": "specifications/acp/ACP_SB_TLC.cfg",
+      "edits": ", with PROPERTIES AC5",
+      "answer": {
+        "kind": "temporal",
+        "name": "AC5",
+        "message": null,
+        "distinct": 54944,
+        "generated": 218352,
+        "depth": 21,
+        "trace": 8,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/acp_nb_wrong.spock",
+      "model": "two_participants",
+      "tla": "specifications/acp/ACP_NB_WRONG_TLC.tla",
+      "cfg": "specifications/acp/ACP_NB_WRONG_TLC.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "AC1",
+        "message": null,
+        "distinct": 11852,
+        "generated": 59286,
+        "depth": 13,
+        "trace": 13,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/tcp.spock",
+      "model": "two_peers",
+      "tla": "specifications/tcp/MCtcp.tla",
+      "cfg": "specifications/tcp/MCtcp.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1182,
+        "generated": 6322,
+        "depth": 14,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/span_tree.spock",
+      "model": "five_nodes",
+      "tla": "specifications/SpanningTree/SpanTree.tla",
+      "cfg": "specifications/SpanningTree/SpanTree.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1236,
+        "generated": 10278,
+        "depth": 5,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/two_phase_btm.spock",
+      "model": "three_rms",
+      "tla": "specifications/transaction_commit/2PCwithBTM.tla",
+      "cfg": "specifications/transaction_commit/2PCwithBTM.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1245,
+        "generated": 5841,
+        "depth": 15,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/cigarette_smokers.spock",
+      "model": "three_ingredients",
+      "tla": "specifications/CigaretteSmokers/CigaretteSmokers.tla",
+      "cfg": "specifications/CigaretteSmokers/CigaretteSmokers.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 6,
+        "generated": 15,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/lock.spock",
+      "model": "two_procs",
+      "tla": "specifications/locks_auxiliary_vars/Lock.tla",
+      "cfg": "specifications/locks_auxiliary_vars/Lock.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 21,
+        "depth": 5,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/majority.spock",
+      "model": "three_values",
+      "tla": "specifications/Majority/MCMajority.tla",
+      "cfg": "specifications/Majority/MCMajority.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 2733,
+        "generated": 3459,
+        "depth": 6,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/single_lane_bridge.spock",
+      "model": "two_each_way",
+      "tla": "specifications/SingleLaneBridge/MC.tla",
+      "cfg": "specifications/SingleLaneBridge/MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3605,
+        "generated": 20181,
+        "depth": 29,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/binary_search.spock",
+      "model": "five_values",
+      "tla": "specifications/LoopInvariance/MCBinarySearch.tla",
+      "cfg": "specifications/LoopInvariance/MCBinarySearch.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 27953,
+        "generated": 34383,
+        "depth": 6,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/quicksort.spock",
+      "model": "three_values",
+      "tla": "specifications/LoopInvariance/MCQuicksort.tla",
+      "cfg": "specifications/LoopInvariance/MCQuicksort.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4548,
+        "generated": 11223,
+        "depth": 9,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/simple.spock",
+      "model": "five",
+      "tla": "specifications/TeachingConcurrency/Simple.tla",
+      "cfg": "specifications/TeachingConcurrency/Simple.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 723,
+        "generated": 1842,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/simple_regular.spock",
+      "model": "eight",
+      "tla": "specifications/TeachingConcurrency/SimpleRegular.tla",
+      "cfg": "specifications/TeachingConcurrency/SimpleRegular.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 277726,
+        "generated": 1454776,
+        "depth": 25,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/prisoners.spock",
+      "model": "four",
+      "tla": "specifications/Prisoners/Prisoners.tla",
+      "cfg": "specifications/Prisoners/Prisoners.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 214,
+        "generated": 860,
+        "depth": 14,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/prisoner.spock",
+      "model": "three",
+      "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla",
+      "cfg": "specifications/Prisoners_Single_Switch/Prisoner.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 16,
+        "generated": 49,
+        "depth": 5,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/prisoner.spock",
+      "model": "three_light_unknown",
+      "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla",
+      "cfg": "specifications/Prisoners_Single_Switch/PrisonerLightUnknown.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 62,
+        "generated": 188,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/prisoner.spock",
+      "model": "solo",
+      "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla",
+      "cfg": "specifications/Prisoners_Single_Switch/PrisonerSolo.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 2,
+        "generated": 3,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/prisoner.spock",
+      "model": "solo_light_unknown",
+      "tla": "specifications/Prisoners_Single_Switch/Prisoner.tla",
+      "cfg": "specifications/Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4,
+        "generated": 6,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/die_harder.spock",
+      "model": "three_and_five",
+      "tla": "specifications/DieHard/MCDieHarder.tla",
+      "cfg": "specifications/DieHard/MCDieHarder.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NotSolved",
+        "message": null,
+        "distinct": 14,
+        "generated": 73,
+        "depth": 7,
+        "trace": 7,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/die_hardest.spock",
+      "model": "five_three_three",
+      "tla": "specifications/DieHard/MCDieHardest.tla",
+      "cfg": "specifications/DieHard/MCDieHardest.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NotSolved",
+        "message": null,
+        "distinct": 11566,
+        "generated": 140897,
+        "depth": 12,
+        "trace": 12,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/cat.spock",
+      "model": "odd_boxes",
+      "tla": "specifications/Moving_Cat_Puzzle/Cat.tla",
+      "cfg": "specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 30,
+        "generated": 78,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/cat.spock",
+      "model": "even_boxes",
+      "tla": "specifications/Moving_Cat_Puzzle/Cat.tla",
+      "cfg": "specifications/Moving_Cat_Puzzle/CatEvenBoxes.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 48,
+        "generated": 128,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/barrier.spock",
+      "model": "six",
+      "tla": "specifications/barriers/Barrier.tla",
+      "cfg": "specifications/barriers/Barrier.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 64,
+        "generated": 194,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/barriers.spock",
+      "model": "six",
+      "tla": "specifications/barriers/Barriers.tla",
+      "cfg": "specifications/barriers/Barriers.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 29279,
+        "generated": 104515,
+        "depth": 93,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/pcr_clean.spock",
+      "model": "five",
+      "tla": "specifications/glowingRaccoon/clean.tla",
+      "cfg": "specifications/glowingRaccoon/clean.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 63,
+        "generated": 99,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/pcr_stages.spock",
+      "model": "five",
+      "tla": "specifications/glowingRaccoon/stages.tla",
+      "cfg": "specifications/glowingRaccoon/stages.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 83,
+        "generated": 93,
+        "depth": 23,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/pcr_product.spock",
+      "model": "five",
+      "tla": "specifications/glowingRaccoon/product.tla",
+      "cfg": "specifications/glowingRaccoon/product.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 305,
+        "generated": 376,
+        "depth": 23,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/yo_yo.spock",
+      "model": "five_nodes",
+      "tla": "specifications/YoYo/MCYoYoNoPruning.tla",
+      "cfg": "specifications/YoYo/MCYoYoNoPruning.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 60,
+        "generated": 110,
+        "depth": 19,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/sync_termination_detection.spock",
+      "model": "seven",
+      "tla": "specifications/ewd840/SyncTerminationDetection.tla",
+      "cfg": "specifications/ewd840/SyncTerminationDetection.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 129,
+        "generated": 3722,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/yo_yo_pruning.spock",
+      "model": "five_nodes",
+      "tla": "specifications/YoYo/MCYoYoPruning.tla",
+      "cfg": "specifications/YoYo/MCYoYoPruning.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 102,
+        "generated": 157,
+        "depth": 31,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/yo_yo_pruning.spock",
+      "model": "all_graphs",
+      "tla": "specifications/YoYo/YoYoAllGraphs.tla",
+      "cfg": "specifications/YoYo/YoYoAllGraphs.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 26731,
+        "generated": 48535,
+        "depth": 39,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/german_data.spock",
+      "model": "two_nodes",
+      "tla": "specifications/GermanProtocol/MCGermanData.tla",
+      "cfg": "specifications/GermanProtocol/MCGermanData.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 852,
+        "generated": 2493,
+        "depth": 19,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/german_cmp_with_mutex.spock",
+      "model": "two_nodes",
+      "tla": "specifications/GermanProtocol/MCGermanCMPWithMutex.tla",
+      "cfg": "specifications/GermanProtocol/MCGermanCMPWithMutex.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1107,
+        "generated": 3281,
+        "depth": 19,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/simplified_paxos.spock",
+      "model": "four_replicas",
+      "tla": "specifications/SimplifiedFastPaxos/Paxos.tla",
+      "cfg": "specifications/SimplifiedFastPaxos/Paxos.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1207,
+        "generated": 13290,
+        "depth": 22,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/fast_paxos.spock",
+      "model": "four_replicas",
+      "tla": "specifications/SimplifiedFastPaxos/FastPaxos.tla",
+      "cfg": "specifications/SimplifiedFastPaxos/FastPaxos.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 25617,
+        "generated": 320053,
+        "depth": 22,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/consensus.spock",
+      "model": "inductive",
+      "tla": "specifications/Paxos/MCConsensus.tla",
+      "cfg": "specifications/Paxos/MCConsensus.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4,
+        "generated": 7,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/consensus.spock",
+      "model": "three_values",
+      "tla": "specifications/PaxosHowToWinATuringAward/MCConsensus.tla",
+      "cfg": "specifications/PaxosHowToWinATuringAward/MCConsensus.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4,
+        "generated": 4,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/consensus.spock",
+      "model": "live",
+      "tla": "specifications/byzpaxos/Consensus.tla",
+      "cfg": "specifications/byzpaxos/Consensus.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4,
+        "generated": 4,
+        "depth": 2,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/two_phase_handshake.spock",
+      "model": "mc",
+      "tla": "specifications/TwoPhase/MCTwoPhase.tla",
+      "cfg": "specifications/TwoPhase/MCTwoPhase.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4,
+        "generated": 5,
+        "depth": 4,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/increment_abstract.spock",
+      "model": "two_threads",
+      "tla": "specifications/SpecificationRefinement/abstract.tla",
+      "cfg": "specifications/SpecificationRefinement/abstract.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4,
+        "generated": 5,
+        "depth": 3,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/increment_locked.spock",
+      "model": "two_threads",
+      "tla": "specifications/SpecificationRefinement/good.tla",
+      "cfg": "specifications/SpecificationRefinement/good.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 9,
+        "generated": 9,
+        "depth": 5,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/increment_racy.spock",
+      "model": "two_threads",
+      "tla": "specifications/SpecificationRefinement/bad.tla",
+      "cfg": "specifications/SpecificationRefinement/bad.cfg",
+      "answer": {
+        "kind": "step_property",
+        "name": null,
+        "message": null,
+        "distinct": 12,
+        "generated": 13,
+        "depth": 5,
+        "trace": 5,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/scheduling_allocator.spock",
+      "model": "three_clients",
+      "tla": "specifications/allocator/SchedulingAllocator.tla",
+      "cfg": "specifications/allocator/SchedulingAllocator.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1690,
+        "generated": 5854,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/allocator_implementation.spock",
+      "model": "three_clients",
+      "tla": "specifications/allocator/AllocatorImplementation.tla",
+      "cfg": "specifications/allocator/AllocatorImplementation.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 17701,
+        "generated": 64414,
+        "depth": 16,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/inner_sequential.spock",
+      "model": "mc",
+      "tla": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.tla",
+      "cfg": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3528,
+        "generated": 24368,
+        "depth": 9,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/internal_memory.spock",
+      "model": "live",
+      "tla": "specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.tla",
+      "cfg": "specifications/SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4408,
+        "generated": 21400,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/async_termination_detection.spock",
+      "model": "four",
+      "tla": "specifications/ewd998/AsyncTerminationDetection.tla",
+      "cfg": "specifications/ewd998/AsyncTerminationDetection.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4097,
+        "generated": 53271,
+        "depth": 14,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voting.spock",
+      "model": "three_ballots",
+      "tla": "specifications/PaxosHowToWinATuringAward/MCVoting.tla",
+      "cfg": "specifications/PaxosHowToWinATuringAward/MCVoting.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 6752,
+        "generated": 41017,
+        "depth": 16,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/paxos.spock",
+      "model": "three_acceptors",
+      "tla": "specifications/PaxosHowToWinATuringAward/MCPaxos.tla",
+      "cfg": "specifications/PaxosHowToWinATuringAward/MCPaxosTiny.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3921,
+        "generated": 23563,
+        "depth": 17,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/paxos.spock",
+      "model": "three_ballots",
+      "tla": "specifications/PaxosHowToWinATuringAward/MCPaxos.tla",
+      "cfg": "specifications/PaxosHowToWinATuringAward/MCPaxosSmall.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 185369,
+        "generated": 1361380,
+        "depth": 25,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voucher_life_cycle.spock",
+      "model": "three_vouchers",
+      "tla": "specifications/byihive/VoucherLifeCycle.tla",
+      "cfg": "specifications/byihive/VoucherLifeCycle.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 64,
+        "generated": 193,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voucher_transaction.spock",
+      "model": "issue",
+      "tla": "specifications/byihive/VoucherIssue.tla",
+      "cfg": "specifications/byihive/VoucherIssue.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4199,
+        "generated": 26848,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voucher_transaction.spock",
+      "model": "transfer",
+      "tla": "specifications/byihive/VoucherTransfer.tla",
+      "cfg": "specifications/byihive/VoucherTransfer.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4197,
+        "generated": 26848,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voucher_transaction.spock",
+      "model": "redeem",
+      "tla": "specifications/byihive/VoucherRedeem.tla",
+      "cfg": "specifications/byihive/VoucherRedeem.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4199,
+        "generated": 26848,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/voucher_transaction.spock",
+      "model": "cancel",
+      "tla": "specifications/byihive/VoucherCancel.tla",
+      "cfg": "specifications/byihive/VoucherCancel.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4199,
+        "generated": 26848,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/write_through_cache.spock",
+      "model": "live",
+      "tla": "specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.tla",
+      "cfg": "specifications/SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 5196,
+        "generated": 28170,
+        "depth": 18,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/scheduling_allocator.spock",
+      "model": "refinement",
+      "tla": "specifications/allocator/AllocatorRefinement.tla",
+      "cfg": "specifications/allocator/AllocatorRefinement.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1690,
+        "generated": 5854,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/find_highest.spock",
+      "model": "mc",
+      "tla": "specifications/LearnProofs/MCFindHighest.tla",
+      "cfg": "specifications/LearnProofs/MCFindHighest.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 742,
+        "generated": 1523,
+        "depth": 5,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/bcast_byz.spock",
+      "model": "four",
+      "tla": "specifications/bcastByz/bcastByz.tla",
+      "cfg": "specifications/bcastByz/bcastByz.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 14424,
+        "generated": 227344,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/bcast_byz.spock",
+      "model": "no_bcast",
+      "tla": "specifications/bcastByz/bcastByz.tla",
+      "cfg": "specifications/bcastByz/bcastByzNoBcast.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 45,
+        "generated": 90,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/nbacc_ray97.spock",
+      "model": "two",
+      "tla": "specifications/nbacc_ray97/nbacc_ray97.tla",
+      "cfg": "specifications/nbacc_ray97/nbacc_ray97.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3016,
+        "generated": 49592,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/nbacg_guer01.spock",
+      "model": "three",
+      "tla": "specifications/nbacg_guer01/nbacg_guer01.tla",
+      "cfg": "specifications/nbacg_guer01/nbacg_guer01.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 24922,
+        "generated": 159538,
+        "depth": 16,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/elevator.spock",
+      "model": "safety_small",
+      "tla": "specifications/MultiCarElevator/Elevator.tla",
+      "cfg": "specifications/MultiCarElevator/ElevatorSafetySmall.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4122,
+        "generated": 14296,
+        "depth": 36,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/elevator.spock",
+      "model": "liveness_medium",
+      "tla": "specifications/MultiCarElevator/Elevator.tla",
+      "cfg": "specifications/MultiCarElevator/ElevatorLivenessMedium.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4122,
+        "generated": 14296,
+        "depth": 36,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/elevator.spock",
+      "model": "liveness_large",
+      "tla": "specifications/MultiCarElevator/Elevator.tla",
+      "cfg": "specifications/MultiCarElevator/ElevatorLivenessLarge.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 50653,
+        "generated": 230899,
+        "depth": 39,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/disruptor_spmc.spock",
+      "model": "spmc",
+      "tla": "specifications/Disruptor/MCDisruptor_SPMC.tla",
+      "cfg": "specifications/Disruptor/MCDisruptor_SPMC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 8496,
+        "generated": 28049,
+        "depth": 82,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/disruptor_mpmc.spock",
+      "model": "mpmc",
+      "tla": "specifications/Disruptor/MCDisruptor_MPMC.tla",
+      "cfg": "specifications/Disruptor/MCDisruptor_MPMC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 112929,
+        "generated": 422781,
+        "depth": 81,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/disruptor_mpmc.spock",
+      "model": "mpmc_liveliness",
+      "tla": "specifications/Disruptor/MCDisruptor_MPMC.tla",
+      "cfg": "specifications/Disruptor/MCDisruptor_MPMC_liveliness.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 14365,
+        "generated": 44581,
+        "depth": 61,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/least_circular_substring.spock",
+      "model": "small",
+      "tla": "specifications/LeastCircularSubstring/MCLeastCircularSubstring.tla",
+      "cfg": "specifications/LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 8554,
+        "generated": 8681,
+        "depth": 95,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/least_circular_substring.spock",
+      "model": "medium",
+      "tla": "specifications/LeastCircularSubstring/MCLeastCircularSubstring.tla",
+      "cfg": "specifications/LeastCircularSubstring/MCLeastCircularSubstringMedium.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1007232,
+        "generated": 1017073,
+        "depth": 131,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/stale_shrink.spock",
+      "model": "patient",
+      "tla": "specifications/StaleViewShrink/StaleShrink.tla",
+      "cfg": "specifications/StaleViewShrink/StaleShrink.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 16848,
+        "generated": 48663,
+        "depth": 52,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/stale_shrink.spock",
+      "model": "tie_break_cascade",
+      "tla": "specifications/StaleViewShrink/StaleShrink.tla",
+      "cfg": "specifications/StaleViewShrink/StaleShrinkV3Cascade.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "Safety",
+        "message": null,
+        "distinct": 32551,
+        "generated": 72107,
+        "depth": 16,
+        "trace": 16,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/stale_shrink.spock",
+      "model": "patient_too_short",
+      "tla": "specifications/StaleViewShrink/StaleShrink.tla",
+      "cfg": "specifications/StaleViewShrink/StaleShrinkV6TooShort.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "Safety",
+        "message": null,
+        "distinct": 2132,
+        "generated": 5850,
+        "depth": 10,
+        "trace": 10,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/stale_shrink.spock",
+      "model": "patient_waits_twice",
+      "tla": "specifications/StaleViewShrink/StaleShrink.tla",
+      "cfg": "specifications/StaleViewShrink/StaleShrinkV6Wait2x.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 43348,
+        "generated": 111445,
+        "depth": 64,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/span_tree_test.spock",
+      "model": "four_nodes",
+      "tla": "specifications/SpanningTree/SpanTreeTest.tla",
+      "cfg": "specifications/SpanningTree/SpanTreeTest4Nodes.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3984,
+        "generated": 21784,
+        "depth": 4,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/dining_philosophers_pcal.spock",
+      "model": "five",
+      "tla": "specifications/DiningPhilosophers/DiningPhilosophersPCal.tla",
+      "cfg": "specifications/DiningPhilosophers/DiningPhilosophersPCal.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 67,
+        "generated": 336,
+        "depth": 29,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd998_pcal.spock",
+      "model": "three",
+      "tla": "specifications/ewd998/EWD998PCal.tla",
+      "cfg": "specifications/ewd998/EWD998PCal.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 321370,
+        "generated": 2808396,
+        "depth": 47,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/sliding_puzzles.spock",
+      "model": "klotski",
+      "tla": "specifications/SlidingPuzzles/SlidingPuzzles.tla",
+      "cfg": "specifications/SlidingPuzzles/SlidingPuzzles.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "KlotskiGoal",
+        "message": null,
+        "distinct": 24005,
+        "generated": 81561,
+        "depth": 117,
+        "trace": 117,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/queens_pluscal.spock",
+      "model": "four",
+      "tla": "specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.tla",
+      "cfg": "specifications/N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NoSolutions",
+        "message": null,
+        "distinct": 40,
+        "generated": 62,
+        "depth": 5,
+        "trace": 5,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/spanning.spock",
+      "model": "mc",
+      "tla": "specifications/spanning/MC_spanning.tla",
+      "cfg": "specifications/spanning/MC_spanning.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "TypeOK",
+        "message": null,
+        "distinct": 5,
+        "generated": 19,
+        "depth": 3,
+        "trace": 3,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/kvstore.spock",
+      "model": "three_keys",
+      "tla": "specifications/btree/kvstore.tla",
+      "cfg": "specifications/btree/kvstore.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 2641,
+        "generated": 28585,
+        "depth": 9,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/huang.spock",
+      "model": "five",
+      "tla": "specifications/Huang/Huang.tla",
+      "cfg": "specifications/Huang/Huang.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 81256,
+        "generated": 1165101,
+        "depth": 21,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/dijkstra_mutex.spock",
+      "model": "three",
+      "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.tla",
+      "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 90882,
+        "generated": 282810,
+        "depth": 54,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/dijkstra_mutex.spock",
+      "model": "four",
+      "tla": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.tla",
+      "cfg": "specifications/dijkstra-mutex/DijkstraMutex.toolbox/Safety-4-processors/MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 33288512,
+        "generated": 146157716,
+        "depth": 89,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd687a.spock",
+      "model": "mc",
+      "tla": "specifications/ewd687a/MCEWD687a.tla",
+      "cfg": "specifications/ewd687a/MCEWD687a.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 18028,
+        "generated": 137161,
+        "depth": 27,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/key_value_store.spock",
+      "model": "small",
+      "tla": "specifications/KeyValueStore/MCKVS.tla",
+      "cfg": "specifications/KeyValueStore/MCKVSSafetySmall.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3409605,
+        "generated": 56349379,
+        "depth": 23,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/key_value_store.spock",
+      "model": "medium",
+      "tla": "specifications/KeyValueStore/MCKVS.tla",
+      "cfg": "specifications/KeyValueStore/MCKVSSafetyMedium.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 17220672,
+        "generated": 365609473,
+        "depth": 22,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/checkpoint_coordination.spock",
+      "model": "three",
+      "tla": "specifications/CheckpointCoordination/MCCheckpointCoordination.tla",
+      "cfg": "specifications/CheckpointCoordination/MCCheckpointCoordination.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 901692,
+        "generated": 23112567,
+        "depth": 29,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/checkpoint_coordination.spock",
+      "model": "failure",
+      "tla": "specifications/CheckpointCoordination/MCCheckpointCoordination.tla",
+      "cfg": "specifications/CheckpointCoordination/MCCheckpointCoordinationFailure.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "SafetyInvariant",
+        "message": null,
+        "distinct": 88152,
+        "generated": 1302999,
+        "depth": 12,
+        "trace": 12,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd998.spock",
+      "model": "small",
+      "tla": "specifications/ewd998/EWD998.tla",
+      "cfg": "specifications/ewd998/EWD998Small.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1520618,
+        "generated": 11238019,
+        "depth": 59,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/btree.spock",
+      "model": "mc",
+      "tla": "specifications/btree/MCbtree.tla",
+      "cfg": "specifications/btree/MCbtree.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 374727,
+        "generated": 2820091,
+        "depth": 38,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/par_reach.spock",
+      "model": "mc",
+      "tla": "specifications/MisraReachability/MCParReach.tla",
+      "cfg": "specifications/MisraReachability/MCParReach.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 393,
+        "generated": 747,
+        "depth": 18,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd998_chan.spock",
+      "model": "three",
+      "tla": "specifications/ewd998/EWD998Chan.tla",
+      "cfg": "specifications/ewd998/EWD998Chan.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1524022,
+        "generated": 12882257,
+        "depth": 58,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/crdt.spock",
+      "model": "mc",
+      "tla": "specifications/FiniteMonotonic/MCCRDT.tla",
+      "cfg": "specifications/FiniteMonotonic/MCCRDT.cfg",
+      "action_composition": true,
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 25000,
+        "generated": 1350001,
+        "depth": 16,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "mc",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "action_composition": true,
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "exec_fair",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION ExecFairSpec",
+      "action_composition": true,
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "stuttering",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION Spec",
+      "action_composition": true,
+      "answer": {
+        "kind": "temporal",
+        "name": "Convergence",
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": 3,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "insufficiently_fair_a",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION InsufficientlyFairSpecA",
+      "action_composition": true,
+      "answer": {
+        "kind": "temporal",
+        "name": "Convergence",
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": 4,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "insufficiently_fair_b",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION InsufficientlyFairSpecB",
+      "action_composition": true,
+      "answer": {
+        "kind": "temporal",
+        "name": "Convergence",
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": 7,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "insufficiently_fair_c",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION InsufficientlyFairSpecC",
+      "action_composition": true,
+      "answer": {
+        "kind": "temporal",
+        "name": "Convergence",
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": 7,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "effectively_false_a",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION EffectivelyFalseSpecA",
+      "action_composition": true,
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/replicated_log.spock",
+      "model": "effectively_false_b",
+      "tla": "specifications/FiniteMonotonic/MCReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCReplicatedLog.cfg",
+      "edits": ", with SPECIFICATION EffectivelyFalseSpecB",
+      "action_composition": true,
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1363,
+        "generated": 17425,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/bosco.spock",
+      "model": "four",
+      "tla": "specifications/bosco/bosco.tla",
+      "cfg": "specifications/bosco/bosco.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1072452,
+        "generated": 29223200,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/aba_asyn_byz.spock",
+      "model": "four",
+      "tla": "specifications/aba-asyn-byz/aba_asyn_byz.tla",
+      "cfg": "specifications/aba-asyn-byz/aba_asyn_byz.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 5843977,
+        "generated": 85612896,
+        "depth": 45,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/coffee_can.spock",
+      "model": "three_thousand_beans",
+      "tla": "specifications/CoffeeCan/CoffeeCan.tla",
+      "cfg": "specifications/CoffeeCan/CoffeeCan3000Beans.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 4504500,
+        "generated": 18000002,
+        "depth": 1,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/dining_philosophers.spock",
+      "model": "anim",
+      "tla": "specifications/DiningPhilosophers/DiningPhilosophers_anim.tla",
+      "cfg": "specifications/DiningPhilosophers/DiningPhilosophers_anim.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 58,
+        "generated": 174,
+        "depth": 6,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/reachable.spock",
+      "model": "mc",
+      "tla": "specifications/MisraReachability/MCReachable.tla",
+      "cfg": "specifications/MisraReachability/MCReachable.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 8,
+        "generated": 11,
+        "depth": 6,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/inner_serial.spock",
+      "model": "mc",
+      "tla": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.tla",
+      "cfg": "specifications/SpecifyingSystems/AdvancedExamples/MCInnerSerial.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 195,
+        "generated": 6181,
+        "depth": 5,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/flash_with_mutex.spock",
+      "model": "mc",
+      "tla": "specifications/FlashProtocol/MCFlashWithMutex.tla",
+      "cfg": "specifications/FlashProtocol/MCFlashWithMutex.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 2024,
+        "generated": 7552,
+        "depth": 21,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/flash_with_mutex.spock",
+      "model": "live",
+      "tla": "specifications/FlashProtocol/MCFlashWithMutexLive.tla",
+      "cfg": "specifications/FlashProtocol/MCFlashWithMutexLive.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 8096,
+        "generated": 30196,
+        "depth": 21,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/sliding_puzzles.spock",
+      "model": "klotski",
+      "tla": "specifications/SlidingPuzzles/SlidingPuzzles_anim.tla",
+      "cfg": "specifications/SlidingPuzzles/SlidingPuzzles_anim.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "KlotskiGoal",
+        "message": null,
+        "distinct": 24005,
+        "generated": 81561,
+        "depth": 117,
+        "trace": 117,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/hanoi.spock",
+      "model": "three_disks",
+      "tla": "specifications/tower_of_hanoi/Hanoi_anim.tla",
+      "cfg": "specifications/tower_of_hanoi/Hanoi_anim.cfg",
+      "answer": {
+        "kind": "invariant",
+        "name": "NotSolved",
+        "message": null,
+        "distinct": 25,
+        "generated": 80,
+        "depth": 8,
+        "trace": 8,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/pcon_proof.spock",
+      "model": "mc",
+      "tla": "specifications/byzpaxos/PConProof.tla",
+      "cfg": "specifications/byzpaxos/PConProof.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 1009133,
+        "generated": 115774725,
+        "depth": 28,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/elevator.spock",
+      "model": "safety_medium",
+      "tla": "specifications/MultiCarElevator/Elevator.tla",
+      "cfg": "specifications/MultiCarElevator/ElevatorSafetyMedium.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 17997111,
+        "generated": 120792180,
+        "depth": 54,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/elevator.spock",
+      "model": "safety_large",
+      "tla": "specifications/MultiCarElevator/Elevator.tla",
+      "cfg": "specifications/MultiCarElevator/ElevatorSafetyLarge.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 59007145,
+        "generated": 545537067,
+        "depth": 44,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/real_time_hour_clock.spock",
+      "model": "mc",
+      "tla": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.tla",
+      "cfg": "specifications/SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg",
+      "answer": {
+        "kind": "temporal",
+        "name": "ErrorTemporal",
+        "message": null,
+        "distinct": 216,
+        "generated": 696,
+        "depth": 2,
+        "trace": 4,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/braf.spock",
+      "model": "braf",
+      "tla": "specifications/braf/BufferedRandomAccessFile.tla",
+      "cfg": "specifications/braf/BufferedRandomAccessFile.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3316,
+        "generated": 128581,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/tlcmc.spock",
+      "model": "graph_7",
+      "tla": "specifications/TLC/TestGraphs.tla",
+      "cfg": "specifications/TLC/TestGraphs.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 2590,
+        "generated": 2790,
+        "depth": 51,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/bcast_folklore.spock",
+      "model": "four",
+      "tla": "specifications/bcastFolklore/bcastFolklore.tla",
+      "cfg": "specifications/bcastFolklore/bcastFolklore.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 501552,
+        "generated": 9718336,
+        "depth": 9,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/lock_hs.spock",
+      "model": "two_procs",
+      "tla": "specifications/locks_auxiliary_vars/LockHS.tla",
+      "cfg": "specifications/locks_auxiliary_vars/LockHS.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 28,
+        "generated": 41,
+        "depth": 10,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/sums_even.spock",
+      "model": "mc",
+      "tla": "specifications/sums_even/MC_sums_even.tla",
+      "cfg": "specifications/sums_even/MC_sums_even.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/simple_math.spock",
+      "model": "seven_values",
+      "tla": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.tla",
+      "cfg": "specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/transitive_closure.spock",
+      "model": "up_to_three",
+      "tla": "specifications/TransitiveClosure/TransitiveClosure.tla",
+      "cfg": "specifications/TransitiveClosure/TransitiveClosure.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/stones.spock",
+      "model": "forty_pounds",
+      "tla": "specifications/Stones/Stones.tla",
+      "cfg": "specifications/Stones/Stones.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/reachability_test.spock",
+      "model": "all_graphs",
+      "tla": "specifications/MisraReachability/MCReachabilityTest.tla",
+      "cfg": "specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/car_talk_puzzle.spock",
+      "model": "model_1",
+      "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.tla",
+      "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/car_talk_puzzle.spock",
+      "model": "model_2",
+      "tla": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.tla",
+      "cfg": "specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 0,
+        "generated": 0,
+        "depth": 0,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/nano_blockchain.spock",
+      "model": "small",
+      "tla": "specifications/NanoBlockchain/MCNano.tla",
+      "cfg": "specifications/NanoBlockchain/MCNanoSmall.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 3003,
+        "generated": 6083,
+        "depth": 7,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/nano_blockchain.spock",
+      "model": "medium",
+      "tla": "specifications/NanoBlockchain/MCNano.tla",
+      "cfg": "specifications/NanoBlockchain/MCNanoMedium.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 530587,
+        "generated": 1120079,
+        "depth": 11,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/distributed_replicated_log.spock",
+      "model": "mc",
+      "tla": "specifications/FiniteMonotonic/MCDistributedReplicatedLog.tla",
+      "cfg": "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg",
+      "answer": {
+        "kind": "temporal",
+        "name": "InSync",
+        "message": null,
+        "distinct": 37,
+        "generated": 271,
+        "depth": 4,
+        "trace": 7,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/ewd998_chan_id.spock",
+      "model": "five",
+      "tla": "specifications/ewd998/EWD998ChanID.tla",
+      "cfg": "specifications/ewd998/EWD998ChanID.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 14,
+        "generated": 15,
+        "depth": 14,
+        "trace": null,
+        "unchecked": []
+      }
+    },
+    {
+      "spock": "specs/kv_snapshot.spock",
+      "model": "three",
+      "tla": "specifications/KeyValueStore/MCKVsnap.tla",
+      "cfg": "specifications/KeyValueStore/MCKVsnap.cfg",
+      "answer": {
+        "kind": "ok",
+        "name": null,
+        "message": null,
+        "distinct": 32293,
+        "generated": 63082,
+        "depth": 13,
+        "trace": null,
+        "unchecked": []
+      }
+    }
+  ]
+}

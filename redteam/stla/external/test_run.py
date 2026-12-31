@@ -86,6 +86,19 @@ class ExternalRunnerTests(unittest.TestCase):
             self.assertNotIn(run.CDOT, cmd)
             self.assertIn("--as=2147483648", cmd)
 
+    def test_current_import_diagnostics_retry_only_matching_module_files(self):
+        log = "error: Consensus imports Sets: Sets.tla: No such file or directory (os error 2)"
+        self.assertEqual(run.missing_module(log), "Sets.tla")
+        self.assertEqual(run.missing_module(log.replace("Consensus", "Spec!Consensus")), "Sets.tla")
+        for other in (
+            log.replace("Sets.tla", "Other.tla"),
+            log.replace("Sets", "../Sets"),
+            log.replace("No such file or directory", "Permission denied"),
+            log.replace("error:", "warning:"),
+        ):
+            with self.subTest(other=other):
+                self.assertIsNone(run.missing_module(other))
+
     def test_supply_only_missing_pinned_sources(self):
         log = "error: Consensus: EXTENDS Sets: Sets.tla: No such file or directory (os error 2)"
         self.assertEqual(run.missing_module(log), "Sets.tla")

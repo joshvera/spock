@@ -66,6 +66,27 @@ struct Rec1 { crc: ConditionalVal, key: ProductVal, }
         self.check(ty, value + [["x", []]], printed, declarations=decl, expected=False)
         self.check(ty, value, printed, declarations=decl + decl, expected=False)
 
+    def test_override_preserves_integer_and_string_payloads(self):
+        declaration = "type OverrideValueVal =\n    | VInt { val: Int }\n    | VStr { val: String }\n\n"
+        ty = "Map<Int, OverrideValueVal>"
+        value = [[0, {"VInt": {"val": 42}}], [1, {"VStr": {"val": "42"}}]]
+        printed = '(0 :> 42 @@ 1 :> "42")'
+        self.check(ty, value, printed, declarations=declaration)
+        for bad in (printed.replace('"42"', '42'), printed.replace("1 :>", "0 :>"),
+                    printed.replace("42 @", '"42" @')):
+            self.check(ty, value, bad, declarations=declaration, expected=False)
+        self.check(ty, value, printed, declarations=declaration.replace("VInt", "VBool"), expected=False)
+
+    def test_empty_function_has_no_keys_to_constrain(self):
+        for key in ("String", "(String, Int)", "Bool", "Int"):
+            ty = f"Map<{key}, Int>"
+            self.check(ty, [], "<< >>")
+            for wrong in ("<<1>>", "{}", "<<>> suffix", "<<"):
+                self.check(ty, [], wrong, expected=False)
+        self.check("Map<String, Int>", [["1", 1]], "<<1>>", expected=False)
+        self.check("Map<String, Int>", [["1", 1]], "<<>>", expected=False)
+        self.check("Map<Undefined, Int>", [], "<<>>", expected=False)
+
     def test_integer_map_keys_are_one_based_when_printed_as_tuples(self):
         decl = "type Pages = 1..=N;\n"
         ty = "Map<Pages, Seq<(Bool, Int)>>"
@@ -128,6 +149,18 @@ class EnumWitnessTests(unittest.TestCase):
         self.check(code=self.code + "type Phase = | Another\n")
         self.check(code=self.code.replace("    | Busy", "    | Busy { n: Int }"))
 
+    def test_collision_suffixes_reserve_literal_names_and_preserve_case(self):
+        entries = [["Busy", "Busy"], ["Busy2", "Busy2"], ["busy", "Busy3"],
+                   ["done", "Done"], ["idle", "Idle"]]
+        code = ("type Phase = | Busy | Busy2 | Busy3 | Done | Idle\n\n"
+                + SOURCE.replace("phase: String", "phase: Phase"))
+        self.check(labels={"Phase": entries}, code=code, value="Busy3", expected=True)
+        self.check(labels={"Phase": entries}, code=code, value="Busy")
+        for updates in ({0: ["busy", "Busy"]}, {2: ["busy", "Busy4"]},
+                        {0: ["busy", "Busy"], 2: ["Busy", "Busy3"]}):
+            bad = [updates.get(i, pair) for i, pair in enumerate(entries)]
+            self.check(labels={"Phase": bad}, code=code, value="Busy3")
+
     def test_incomplete_or_ambiguous_label_maps_cannot_certify_a_trace(self):
         entries = self.labels["Phase"]
         for labels in (
@@ -159,6 +192,79 @@ class EnumWitnessTests(unittest.TestCase):
 
 
 class ModelValueTests(unittest.TestCase):
+    def test_single_scalar_carrier_requires_exact_self_binding(self):
+        code = "type ModelVal1;\nconst C: ModelVal1;\n\n" + SOURCE.replace(
+            "phase: String", "phase: ModelVal1"
+        ).replace("model probe { ", "model probe {\n    type ModelVal1 = {c};\n    const C = c;\n    ")
+        code = code.replace("; }", ";\n}")
+        cfg = CONFIG + "CONSTANT c = c\n"
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["phase"] = "c"
+        ref = TRACE.replace('"idle"', "c").replace('"busy"', "c").replace('"done"', "c")
+
+        def verdict(program=code, config=cfg, log=ref):
+            return classify(12, log, 12, failure(trace=frames), code=program,
+                            config=config)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        self.assertNotEqual(verdict(config=CONFIG), "witness-match")
+        self.assertNotEqual(verdict(config=cfg.replace("c = c", "c = x")), "witness-match")
+        self.assertNotEqual(verdict(code.replace("{c}", "{c, d}")), "witness-match")
+        self.assertNotEqual(verdict(log=ref.replace("= c", '= "c"')), "witness-match")
+
+        # An escaped spelling belongs to the generated program only.
+        upper = code.replace("{c}", "{c_atom}").replace("C = c;", "C = c_atom;")
+        config = cfg.replace("c = c", "C = C")
+        printed = ref.replace("phase = c", "phase = C")
+        for frame in frames:
+            frame["state"]["phase"] = "c_atom"
+        self.assertEqual(verdict(upper, config, printed), "witness-match")
+        self.assertNotEqual(verdict(upper, cfg, printed), "witness-match")
+        self.assertNotEqual(verdict(upper, config, ref), "witness-match")
+        self.assertNotEqual(verdict(upper.replace("c_atom", "c_atom_"), config, printed), "witness-match")
+
+    def test_tagged_sets_keep_source_labels_and_payload_domains(self):
+        source = r"""---- MODULE Events ----
+Messages ==
+    [kind: {"state"}, refs: SUBSET Refs]
+    \cup [kind: {"diff"}, joins: SUBSET Refs, leaves: SUBSET Refs]
+====
+"""
+        code = """type Refs;
+
+type Messages =
+    | State { refs: Set<Refs> }
+    | Diff { joins: Set<Refs>, leaves: Set<Refs> }
+
+""" + SOURCE.replace("phase: String", "phase: Messages")
+        code = code.replace("model probe { ", "model probe {\n    type Refs = {a, b};\n    ")
+        code = code.replace("; }", ";\n}")
+        config = CONFIG + "CONSTANT Refs = {a, b}\n"
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["phase"] = {"Diff": {"joins": ["b"], "leaves": ["a"]}}
+        text = '[leaves |-> {a}, kind |-> "diff", joins |-> {b}]'
+        ref = TRACE.replace('"idle"', text).replace('"busy"', text).replace('"done"', text)
+
+        def verdict(original=source, program=code, log=ref, cfg=config):
+            return classify(12, log, 12, failure(trace=frames), code=program, config=cfg,
+                            source=original)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for edit in (
+            dict(original=source.replace('"diff"', '"other"')),
+            dict(original=source.replace("SUBSET Refs", "SUBSET Other")),
+            dict(original=source.replace("kind:", "type:")),
+            dict(program=code.replace("| State", "| Other")),
+            dict(cfg=config.replace("CONSTANT Refs", "Refs")),
+            dict(log=ref.replace("kind |->", "type |->")),
+            dict(log=ref.replace('"diff"', '"state"')),
+            dict(log=ref.replace("{a}", "{b}")),
+            dict(cfg=config.replace("a, b", "a, c")),
+        ):
+            self.assertEqual(verdict(**edit), "same-failure-class-review", edit)
+
     def test_atom_union_with_zero_is_typed_and_closed(self):
         source = """---- MODULE Sample ----
 AbsentOrNode ==
@@ -202,6 +308,48 @@ fn absent_or_node() -> Set<AbsentOrNodeVal> {
             dict(initial={"VInt": {"val": False}}),
             dict(initial={"VInt": {"val": 1}}),
             dict(initial={"VInt": {"val": 0, "extra": True}}),
+        ):
+            self.assertEqual(verdict(**change), "same-failure-class-review", change)
+
+    def test_escaped_scalar_in_shared_carrier_must_be_a_fresh_identity(self):
+        definitions = """type Atom;
+const NO_W: Atom;
+const WORKERS: Set<Atom>;
+"""
+        model = """model probe {
+    type Atom = {now_atom, w1, w2};
+    const NO_W = now_atom;
+    const WORKERS = {w1, w2};
+    invariants = [State::no_late_cas];
+}
+"""
+        code = definitions + SOURCE.split("model probe")[0].replace(
+            "phase: String", "phase: Atom"
+        ) + model
+        cfg = CONFIG + "CONSTANTS\n    NoW = NoW\n    Workers = {w1, w2}\n"
+        frames = json.loads(failure())["trace"]
+        ref = TRACE
+        for frame, atom in zip(frames, ("NoW", "w1", "w2")):
+            ref = ref.replace('"' + frame["state"]["phase"] + '"', atom)
+            frame["state"]["phase"] = "now_atom" if atom == "NoW" else atom
+        check = failure(trace=frames)
+
+        def verdict(text=code, config=cfg, trace=ref, report=check):
+            return classify(12, trace, 12, report, code=text, config=config)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for change in (
+            dict(text=code.replace("NO_W = now_atom", "NO_W = w1")),
+            dict(text=code.replace("now_atom", "now_atom_"), report=check.replace("now_atom", "now_atom_")),
+            dict(text=code.replace("{now_atom,", "{NoW,")),
+            dict(config=cfg.replace("NoW = NoW", "NoW = w1")),
+            dict(config=cfg + "    Other = now_atom\n"),
+            dict(config=cfg + "    Other = NoW\n"),
+            dict(config=cfg + "    Now = Now\n"),
+            dict(trace=ref.replace("phase = NoW", 'phase = "NoW"')),
+            dict(trace=ref.replace("phase = NoW", "phase = now_atom")),
+            dict(report=check.replace("now_atom", "NoW")),
+            dict(report=check.replace("now_atom", "w1")),
         ):
             self.assertEqual(verdict(**change), "same-failure-class-review", change)
 
@@ -405,15 +553,27 @@ Statuses == {Idle, Busy}
         ).replace("; }", ";\n}")
     )
 
-    def check(self, first="None", *, config=None, code=None, module=None, log=None, valid=False):
+    def check(self, first="None", *, config=None, code=None, module=None, log=None,
+              values=("Idle", "Busy"), valid=False):
         trace = json.loads(failure())["trace"]
-        for frame, value in zip(trace, (first, {"Some": "Idle"}, {"Some": "Busy"})):
+        for frame, value in zip(trace, (first, {"Some": values[0]}, {"Some": values[1]})):
             frame["state"]["phase"] = value
         ref = TRACE.replace('"idle"', "Nil").replace('"busy"', "Idle").replace('"done"', "Busy")
         row = classify(12, ref, 12, failure(trace=trace), config=config or self.config,
                        code=code or self.code, source=self.module if module is None else module,
                        migration=self.log if log is None else log)
         self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_named_domain_verifies_each_generated_identity_and_complete_carrier(self):
+        code = self.code.replace("Idle", "idle_atom").replace("Busy", "busy_atom")
+        values = ("idle_atom", "busy_atom")
+        self.check(code=code, values=values, valid=True)
+        self.check(code=code)
+        self.check(code=code, values=values[::-1])
+        self.check(code=code, values=values, config=self.config.replace("Idle = Idle", "Idle = Busy"))
+        self.check(code=code, values=values, module=self.module.replace("Idle, Busy", "Idle"))
+        self.check(code=code.replace("BUSY = busy_atom", "BUSY = idle_atom"), values=values)
+        self.check(code=code.replace("{idle_atom, busy_atom}", "{idle_atom, Busy}"), values=values)
 
     def test_omitted_scalars_must_be_declared_and_used_only_in_the_domain(self):
         code = self.code.replace("const IDLE: Statuses;\n", "").replace("    const IDLE = Idle;\n", "")
@@ -606,6 +766,27 @@ const NONE: Atom;
         row = classify(12, ref, 12, failure(trace=frames), config=config or self.config,
                        code=code or self.code, source=self.source if source is None else source)
         self.assertEqual(row["status"], "witness-match" if valid else "same-failure-class-review", row)
+
+    def test_bound_map_initializer_requires_the_same_sentinel_and_field(self):
+        bindings = """        let phase: Map<Keys, Atom> = {k -> NONE for k: Keys};
+        let reports: Map<Keys, Atom> = {k -> NONE for k: Keys};
+        State {
+            phase,
+            reports,
+        }"""
+        inline = self.code[self.code.index("        State {"):self.code.index("\n    }")]
+        code = self.code.replace(inline, bindings)
+        self.check(code=code, valid=True)
+        self.check(code=code, first="none_atom")
+        for old, new in (
+            ("-> NONE", "-> a"), ("k: Keys", "k: Other"),
+            ("let phase: Map<Keys", "let phase: Map<Other"),
+            ("phase,", "phase: reports,"), ("phase,", "reports,"),
+            ("let phase:", "let phase: Atom = a;\n        let phase:"),
+            ("action init()", "action other()"),
+        ):
+            with self.subTest(new=new):
+                self.check(code=code.replace(old, new, 1))
 
     def test_quoted_sentinel_cannot_be_confused_with_bare_model_values(self):
         self.check(valid=True)

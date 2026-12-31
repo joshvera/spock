@@ -47,7 +47,7 @@ fn safety(kind: Kind) -> bool {
 
 /// The evidence RFD0003 requires for this verdict. A pair of missing
 /// measurements must never count as an equal depth or an equal trace.
-fn missing_evidence(answer: &Answer) -> Option<&'static str> {
+pub(crate) fn missing_evidence(answer: &Answer) -> Option<&'static str> {
     match answer.kind {
         Kind::Ok if answer.distinct.is_none() || answer.depth.is_none() => {
             Some("missing distinct state count or depth")

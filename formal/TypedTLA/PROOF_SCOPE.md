@@ -26,6 +26,13 @@ sections with RFD0001 and the [compiled engine](../../docs/rfds/RFD0004-compiled
   Under `wdAction`, enumeration reports no error and candidate membership agrees with
   `semAction`. The type theorem widens candidate types. The engine still has to check the
   declared state bounds when admitting candidates.
+* [TypeCheck](TypedTLA/TypeCheck.lean) turns a successful structural check into
+  a derivation of `HasType` or `HasActionType`. `infer_hint_witness` accepts an
+  integer insertion with a matching empty-set hint and rejects a Boolean hint.
+  `checkAction_error_witness` rejects a mistyped second branch and accepts an
+  integer action that yields both a successor and a division error. Definedness
+  remains a separate obligation. The checker skips subtyping and covers only
+  this Lean syntax. There is no proof of equivalence to Rust type inference.
 * [Structs](TypedTLA/Structs.lean) covers positional record operations and nested binary sums.
   `matchArmsExpr_hasType` checks both branches, including the final unused alternative.
   Arm evaluation assumes freshness for internal bindings such as `__sum`. A source-level name
@@ -125,6 +132,15 @@ and [temporal quantification and guarantees](../../docs/rfds/RFD0027-temporal-ex
 * [Bounded](TypedTLA/Bounded.lean) counts state changes. The trace `u,u,u,v` reaches `v`
   within one change. The reachability and dynamic programming theorems apply after bounds
   are assigned. Resolving named formulas and shadowed bounds is separate.
+* [DeadlineSplit](TypedTLA/DeadlineSplit.lean) characterizes failure of the
+  [bounded response check](../../docs/rfds/RFD0012-branching-and-bounded-properties.md)
+  on a progressing behavior. The first change beyond the budget can already
+  satisfy the goal. At a terminal state within budget, the goal must still
+  be absent for a failure. `boundary_witness` tests both cut positions.
+  `progress_required` shows why stuttering forever with an enabled exit
+  breaks this characterization. The proof uses total state predicates and
+  weak fairness of Next. It leaves diagnostic extraction and any additional
+  model fairness conditions to the implementation.
 * [Past](TypedTLA/Past.lean) distinguishes prefix locality (`PastOnly`) from invariance
   (`StutterSafe`). Raw previous and weak previous can observe inserted ticks. The Boolean
   monitor covers once, historically and since. Packed storage, partial predicates and the

@@ -54,3 +54,45 @@ Inv == set /= Values
     assert_eq!(report.distinct, 8);
     assert!(matches!(report.outcome,Outcome::InvariantViolated { trace,.. } if trace.len()==4));
 }
+
+#[test]
+fn constant_operators_do_not_evaluate_their_arguments() {
+    let src = r#"---- MODULE Demand ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Skip(a) == TRUE
+Init == x = 0
+Next == x' = x
+Inv == Skip(<<1>>[x + 2])
+===="#;
+    for optimize in [true, false] {
+        for (body, valid) in [("TRUE", true), ("a = 0", false)] {
+            let module = src.replace("== TRUE", &format!("== {body}"));
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+            let out =
+                migrate_str(&module, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let program = spock_types::load("skip.spock", &out.code, None).unwrap();
+            match check(&program, &Options::exact()).outcome {
+                Outcome::Ok if valid => (),
+                Outcome::Error { .. } if !valid => (),
+                other => panic!("unexpected result for {body}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn names_in_unused_arguments_must_still_be_declared() {
+    let src = r#"---- MODULE Unknown ----
+Skip(a) == TRUE
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Skip(Missing)
+===="#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let result = migrate_str(src, Some(cfg), &MigrateOptions::default());
+    assert!(result.is_err() || !result.unwrap().typecheck_errors.is_empty());
+}

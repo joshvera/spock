@@ -1,3 +1,4 @@
+use spock_engine::{Options, Outcome, check};
 use spock_migrate::{MigrateOptions, migrate_str};
 
 #[test]
@@ -120,5 +121,37 @@ TypeOK == v \in Vals \cup {Nil}
             .map(String::as_str)
             .collect();
         assert_eq!(labels, expected, "{:?} {}", out.optimizations_applied, out.code);
+    }
+}
+
+#[test]
+fn normalized_enum_names_do_not_merge_distinct_tla_strings() {
+    let source = r#"---- MODULE TokensTest ----
+EXTENDS FiniteSets
+VARIABLE token
+Tokens == {"(", ")", "[", "]", "Empty2", "a-b", "aB"}
+Init == token \in Tokens
+Next == UNCHANGED token
+Good == Cardinality(Tokens) = 7
+Bad == token # ")"
+===="#;
+    for optimize in [true, false] {
+        for invariant in ["Good", "Bad"] {
+            let out = migrate_str(
+                source,
+                Some(&format!("INIT Init NEXT Next INVARIANT {invariant}")),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            let p = spock_types::load("tokens.spock", &out.code, None).unwrap();
+            let verdict = check(&p, &Options::exact()).outcome;
+            if invariant == "Good" {
+                assert_eq!(verdict, Outcome::Ok);
+            } else {
+                assert!(matches!(verdict, Outcome::InvariantViolated { .. }), "{verdict:?}");
+            }
+        }
     }
 }

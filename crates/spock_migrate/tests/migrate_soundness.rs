@@ -2770,3 +2770,216 @@ Inv == F[x] = IF x = c1 THEN 1 ELSE 2
         assert_eq!(report.distinct, 2);
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Tlc {
+    Ok(u64),
+    Invariant,
+    Liveness,
+}
+
+/// Migrates with and without optimizations, and checks that each model ends as Java TLC ends on
+/// the source.
+fn assert_ends_as_tlc(name: &str, tla: &str, cfg: &str, tlc: Tlc) -> String {
+    let mut code = String::new();
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let result = migrate_str(tla, Some(cfg), &opts).unwrap();
+        assert!(
+            result.typecheck_errors.is_empty(),
+            "{name}, optimize={optimize}: {:?}\n{}",
+            result.typecheck_errors,
+            result.code
+        );
+        let program = spock_types::load("migrated.spock", &result.code, None).unwrap();
+        let report = check(&program, &Options { workers: 1, ..Options::exact() });
+        assert!(report.unchecked.is_empty(), "{name}: {:?}", report.unchecked);
+        let agrees = match tlc {
+            Tlc::Ok(distinct) => report.outcome == Outcome::Ok && report.distinct == distinct,
+            Tlc::Invariant => matches!(report.outcome, Outcome::InvariantViolated { .. }),
+            Tlc::Liveness => matches!(report.outcome, Outcome::TemporalViolated { .. }),
+        };
+        assert!(
+            agrees,
+            "{name}, optimize={optimize}: TLC gives {tlc:?}, got {:?} ({} states)\n{}",
+            report.outcome, report.distinct, result.code
+        );
+        code = result.code;
+    }
+    code
+}
+
+#[test]
+fn a_record_set_with_several_tags_keeps_its_members_in_a_union() {
+    // Each of these makes the message type hold more than `Msg`, so `Msg` is written as a set,
+    // and only a set with a single tag can be written as one variant's set.
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers, FiniteSets
+Workers == {"w1", "w2"}
+Kinds == {"lock", "steal"}
+Msg == {msg}
+VARIABLES owner, held
+vars == <<owner, held>>
+TypeOK == owner \in {owners} /\ held \in 0..2
+Init == owner = {init} /\ held = 0
+Handle(m) == \/ m.type = "lock" /\ held < 2 /\ owner' = m.o /\ held' = held + 1
+             \/ m.type = "tick" /\ UNCHANGED vars
+Next == \E m \in Msg : Handle(m)
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let sets = [
+        r#"[type : {"lock", "steal"}, o : Workers] \cup [type : {"tick"}, n : {ns}]"#,
+        r#"[type : Kinds, o : Workers] \cup [type : {"tick"}, n : {ns}]"#,
+        r#"[type : {"tick"}, n : {ns}] \cup [type : {"lock", "steal"}, o : Workers]"#,
+    ];
+    let sentinel = (r#"{"none"} \cup Workers"#, r#""none""#, "{0, 1}");
+    let gap = (r#"Workers \cup {"w1"}"#, r#""w1""#, "{0, 2}");
+    for (at, msg) in sets.iter().enumerate() {
+        for (wider, (owners, init, ns)) in [("sentinel", sentinel), ("gap", gap)] {
+            let tla = model
+                .replace("{msg}", &msg.replace("{ns}", ns))
+                .replace("{owners}", owners)
+                .replace("{init}", init);
+            let check = |part: &str, inv: &str, tlc: Tlc| {
+                let name = format!("set {at}, {wider}, {part}");
+                assert_ends_as_tlc(&name, &tla.replace("{inv}", inv), cfg, tlc);
+            };
+            check("mutex", "held < 2", Tlc::Invariant);
+            check("graph", "TRUE", Tlc::Ok(5));
+            check("size", "Cardinality(Msg) = 6", Tlc::Ok(5));
+        }
+    }
+    // Written inline, the set's elements are a struct, which holds every tag at once.
+    let inline = r#"
+---- MODULE T ----
+Msg == [type : {"a", "c"}, o : {"w1"}] \cup [type : {"b"}, n : {0, 1}]
+VARIABLES msgs
+Init == msgs = {}
+Next == \E m \in [type : {"a", "c"}, o : {"w1"}] : msgs' = msgs \cup {m}
+Inv == TRUE
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_ends_as_tlc("inline", inline, cfg, Tlc::Ok(4));
+}
+
+const LIVE_CFG: &str = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+
+fn instanced_model(a: &str, sub: &str, with: &str, next: &str, live: &str) -> String {
+    format!(
+        "---- MODULE T ----\nEXTENDS Integers\n\
+         ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES c, d\nA == {a}\n\
+         Fair == WF_{sub}(A)\n====\n\
+         VARIABLE x\nL == INSTANCE Low WITH {with}\nInit == x = 0\nNext == {next}\n\
+         Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nLive == {live}\n====\n"
+    )
+}
+
+#[test]
+fn an_instance_takes_its_variables_for_independent_in_its_own_fairness() {
+    let flip = r"d' = 1 - d /\ UNCHANGED c";
+    let check = |sub: &str, next: &str, live: &str, tlc: Tlc| {
+        let tla = instanced_model(flip, sub, "c <- x + 0, d <- x", next, live);
+        assert_ends_as_tlc(&format!("WF_{sub}, {next}: {live}"), &tla, LIVE_CFG, tlc);
+    };
+    // `A` flips `d` and keeps `c`, which no step of `T` can do to `x` and `x + 0`: it is enabled
+    // all the same, and no step is one.
+    check("<<c, d>>", "x' = 1 - x", "L!Fair", Tlc::Liveness);
+    // No step of `A` changes `c`, so `WF_c(A)` says nothing, though `x` does change.
+    check("c", "x' = x", "L!Fair", Tlc::Ok(1));
+    check("c", "x' = x", "~L!Fair", Tlc::Liveness);
+    // The same holds for coincident plain-variable substitutions, with
+    // either weak or strong fairness. A step in the outer model can never
+    // both flip x and keep x unchanged.
+    for mapping in ["c <- x, d <- x", "c <- x + 0, d <- x"] {
+        let one = instanced_model(flip, "<<c, d>>", mapping, "UNCHANGED x", "L!Fair");
+        for clause in ["WF_", "SF_"] {
+            let model = one.replace("Fair == WF_", &format!("Fair == {clause}"));
+            assert_ends_as_tlc(mapping, &model, LIVE_CFG, Tlc::Liveness);
+        }
+    }
+    // If both variables flip, an actual step can satisfy the obligation.
+    let both = instanced_model(
+        r"d' = 1 - d /\ c' = 1 - c",
+        "<<c, d>>",
+        "c <- x, d <- x",
+        "x' = 1 - x",
+        "L!Fair",
+    );
+    assert_ends_as_tlc("both flip", &both, LIVE_CFG, Tlc::Ok(2));
+}
+
+#[test]
+fn record_built_in_place_is_tested_field_by_field() {
+    let model = r#"
+---- MODULE T ----
+EXTENDS Integers
+Workers == {"w1", "w2"}
+Mk(w) == [type |-> "a", o |-> w]
+Locks == [type : {"a"}, o : Workers]
+Msg == Locks \cup [type : {"b"}, n : {0, 1}]
+VARIABLE owner
+Init == owner = {init}
+Next == owner' = owner
+Inv == {inv}
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let values = [
+        r#"[type |-> "a", o |-> owner]"#,
+        r#"[[type |-> "a", o |-> "w1"] EXCEPT !.o = owner]"#,
+        r#"Mk(owner)"#,
+        r#"(IF owner = "zz" THEN [type |-> "b", n |-> 0] ELSE [type |-> "a", o |-> owner])"#,
+        r#"(CASE owner = "zz" -> [type |-> "b", n |-> 0] [] OTHER -> Mk(owner))"#,
+        r#"(LET m == Mk(owner) IN m)"#,
+        // A definition may use the ones before it.
+        r#"(LET a == owner b == Mk(a) IN b)"#,
+    ];
+    let sets = ["Msg", "Locks", r#"UNION {Locks, [type : {"b"}, n : {0, 1}]}"#];
+    for value in values {
+        for set in sets {
+            for (init, member) in [(r#""w1""#, true), (r#""none""#, false)] {
+                for (op, holds) in [(r"\in", member), (r"\notin", !member)] {
+                    let inv = format!("{value} {op} {set}");
+                    let tla = model.replace("{init}", init).replace("{inv}", &inv);
+                    let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
+                    assert_ends_as_tlc(&format!("{inv} with {init}"), &tla, cfg, tlc);
+                }
+            }
+        }
+    }
+    // Field names must be the set's, and a set-valued field is a subset.
+    for (inv, holds) in [
+        (r#"[o |-> owner, n |-> 0] \in Locks"#, false),
+        (r#"[held |-> {owner}] \in [held : SUBSET Workers]"#, false),
+        (r#"[by |-> [o |-> owner]] \in [by : [o : Workers]]"#, false),
+        (r#"[o |-> owner] \in {m \in [o : {"none", "w1"}] : m.o \in Workers}"#, false),
+    ] {
+        let tla = model.replace("{init}", r#""none""#).replace("{inv}", inv);
+        let tlc = if holds { Tlc::Ok(1) } else { Tlc::Invariant };
+        assert_ends_as_tlc(inv, &tla, cfg, tlc);
+    }
+}
+
+#[test]
+fn record_domains_keep_multi_tag_arms_with_exact_nested_fields() {
+    let model = r#"---- MODULE BoundDomain ----
+EXTENDS Integers
+CONSTANT Pool
+VARIABLE owner
+Init == owner = "w1"
+Next == owner' = "w2"
+Inner == [o : Pool]
+AliasInner == Inner
+Arm == [type : {"a", "c"}, x : AliasInner]
+Msg == Arm \cup [type : {"b"}, n : {0, 1}]
+Inv == LET M == Msg IN [type |-> "c", x |-> [o |-> owner]] \in M
+===="#;
+    let cfg = "CONSTANT Pool = {\"w1\", \"w2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_ends_as_tlc("nested field", model, cfg, Tlc::Ok(2));
+    let bad = model.replace(r#"owner' = "w2""#, r#"owner' = "none""#);
+    assert_ends_as_tlc("nested field outside Pool", &bad, cfg, Tlc::Invariant);
+}

@@ -10,17 +10,18 @@ import re
 import tempfile
 
 if __package__:
-    from .deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
+    from .deadlock_replay import CONFIG, DeadlockPath, parse_spec, restrict_initial, wrapper
     from .compare import _field_name, _snake, _unique, classify, load_check
     from .witness_values import Schema, enum_labels, from_json
     from .runner import invoke, populate
 else:
-    from deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
+    from deadlock_replay import CONFIG, DeadlockPath, parse_spec, restrict_initial, wrapper
     from compare import _field_name, _snake, _unique, classify, load_check
     from witness_values import Schema, enum_labels, from_json
     from runner import invoke, populate
 
 MODULE = "SpockWitnessReplay"
+INITIAL_MODULE = "SpockInitialReplay"
 PREDICATE = "SpockWitnessFilter"
 IDENT = r"[A-Za-z][A-Za-z0-9_]*"
 
@@ -203,14 +204,19 @@ def replay(case, root, stla, seconds, predicate, dest, *, filter_steps=False):
         config = (work / Path(case["config"]).name).read_text()
         if re.search(r"\b(?:CONSTRAINTS?|ACTION_CONSTRAINTS?|VIEW|SYMMETRY|ALIAS)\b", config):
             return None
-        if any(re.search(r"\b(?:SpockWitnessReplay|SpockWitnessFilter|TLCGet|TLCSet|RandomElement)\b",
+        if any(re.search(r"\b(?:SpockWitness\w*|SpockInitialReplay|TLCGet|TLCSet|RandomElement|RandomSubset)\b",
                          f.read_text(errors="replace")) for f in work.iterdir()):
             return None
-        module = f"---- MODULE {MODULE} ----\nEXTENDS {name}\n"
+        replay_name = MODULE
+        module = f"---- MODULE {replay_name} ----\nEXTENDS {name}\n"
         if isinstance(predicate, DeadlockPath) or filter_steps:
             source = (work / Path(case["module"]).name).read_text()
             wrap = invariant_wrapper if filter_steps else wrapper
             wrapped = wrap(source, config, predicate)
+            if wrapped is None and isinstance(predicate, DeadlockPath) and not filter_steps:
+                wrapped = restrict_initial(config, predicate)
+                replay_name = INITIAL_MODULE
+                module = f"---- MODULE {replay_name} ----\nEXTENDS {name}\n"
             if wrapped is None:
                 return None
             body, cfg = wrapped
@@ -219,13 +225,13 @@ def replay(case, root, stla, seconds, predicate, dest, *, filter_steps=False):
             module += f"{PREDICATE} ==\n  \\/ {predicate}\n====\n"
             cfg = f"{config}\nCONSTRAINT {PREDICATE}\n"
         for ext, text in [("tla", module), ("cfg", cfg)]:
-            path = work / f"{MODULE}.{ext}"
+            path = work / f"{replay_name}.{ext}"
             if path.exists():
                 return None
             path.write_text(text)
             (dest / path.name).write_text(text)
         args = ["-Xmx4096m", "-Xss16m", "tlc", "-workers", "1", "-seed", "1",
-                "-fp", "1", "-noTE", "-config", f"{MODULE}.cfg", f"{MODULE}.tla"]
+                "-fp", "1", "-noTE", "-config", f"{replay_name}.cfg", f"{replay_name}.tla"]
         rc, _, log = invoke(stla, args, work, seconds, spock=False)
         (dest / "replay.log").write_text(log)
         return rc, log
@@ -238,12 +244,20 @@ def confirmed(original, replay_exit, replay_log, check_exit, check, **model):
     if status in ("replayed-witness", "replayed-early-invariant"):
         if replay_exit != 12 or check_exit != 12:
             return False
-    elif (
-        replay_exit != 11 or check_exit != 11
-        or replay_log.splitlines().count(f"Semantic processing of module {MODULE}") != 1
-        or parse_spec(model.get("source", ""), model.get("config", "")) is None
-    ):
-        return False
+    else:
+        if replay_exit != 11 or check_exit != 11:
+            return False
+        lines = replay_log.splitlines()
+        normal = lines.count(f"Semantic processing of module {MODULE}")
+        initial = lines.count(f"Semantic processing of module {INITIAL_MODULE}")
+        if normal + initial != 1:
+            return False
+        config = model.get("config", "")
+        if initial:
+            if restrict_initial(config, DeadlockPath("TRUE", "TRUE")) is None:
+                return False
+        elif parse_spec(model.get("source", ""), config) is None:
+            return False
     second = classify(replay_exit, replay_log, check_exit, check, **model)
     expected = "early-witness" if original.get("unchecked") else "witness-match"
     return (second["status"] == expected

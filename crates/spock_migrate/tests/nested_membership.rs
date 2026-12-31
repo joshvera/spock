@@ -86,3 +86,16 @@ Wrong == msg \in [src: 1..2, dst: 1..2]
         verify(src, invariant, false);
     }
 }
+
+#[test]
+fn a_disjoint_record_arm_keeps_the_following_union_alternative() {
+    let src = r"---- MODULE Shapes ----
+EXTENDS Naturals
+VARIABLE m
+Init == m = [a |-> 1]
+Next == m' = [b |-> 2, c |-> 3]
+Safe == m \in [a: {1}] \cup [b: {2}, c: {3}]
+====";
+    verify(src, "Safe", true);
+    verify(&src.replace("c |-> 3", "c |-> 4"), "Safe", false);
+}

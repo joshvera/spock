@@ -150,3 +150,31 @@ Done == <>(x = 2)
         assert!(m.typecheck_errors.iter().any(|s| s.contains("explicit successor bindings")));
     }
 }
+
+#[test]
+fn fairness_on_a_tuple_allows_other_fields_to_change() {
+    let source = r"---- MODULE Process ----
+VARIABLE x, y, z
+View == <<x, y>>
+Init == x = FALSE /\ y = FALSE /\ z = FALSE
+Step == \/ ~x /\ x' = TRUE /\ UNCHANGED y
+        \/ x /\ y' = ~y /\ UNCHANGED x
+Next == (Step /\ z' = ~z) \/ UNCHANGED <<x,y,z>>
+Spec == Init /\ [][Next]_<<x,y,z>> /\ WF_View(Step)
+Progress == <>x /\ []<>y
+Never == []~x
+====";
+    for opt in [false, true] {
+        for strength in ["WF", "SF"] {
+            for view in ["View", "(<<x,y>>)"] {
+                let src = source.replace("WF_View", &format!("{strength}_{view}"));
+                assert_eq!(run(&src, "Progress", opt), Outcome::Ok);
+                // Every Step also flips z in Next. Requiring the fairness
+                // witness to preserve z would make all fair runs disappear.
+                assert!(matches!(run(&src, "Never", opt), Outcome::TemporalViolated { .. }));
+                let stutter = src.replace("y' = ~y", "y' = y");
+                assert!(matches!(run(&stutter, "Progress", opt), Outcome::TemporalViolated { .. }));
+            }
+        }
+    }
+}

@@ -881,3 +881,124 @@ fn float_to_int_nonconstant_input_agrees_with_z3() {
         assert_eq!(result, ["unsat"], "{solver:?}");
     }
 }
+
+#[test]
+fn baseline_maxim_scroll_left_after_anchored_zoom_binary64_matches_vm_and_smt() {
+    // Ports robertpenner/penner apps/phrase-editor/src/model/timelineViewKernels.ts:55
+    // on (anchorViewportX=1.0, scrollLeft=1.0, fromPxPerSec=30.0, toPxPerSec=30.0, gutterPx=0.0).
+    // In exact real arithmetic the round-trip equals scrollLeft (1.0); in IEEE 754 binary64,
+    // ((2.0 * 1000.0) / 30.0) * 30.0 / 1000.0 - 1.0 = 1.0000000000000004 (0x3ff0000000000002).
+    let exact_bits_src = r#"
+fn content_x_to_time(content_x: f64, px_per_sec: f64, gutter_px: f64) -> f64 {
+    if !(px_per_sec > 0.0) { 0.0 } else { ((content_x - gutter_px) * 1000.0) / px_per_sec }
+}
+fn time_to_content_x(time_ms: f64, px_per_sec: f64, gutter_px: f64) -> f64 {
+    gutter_px + (time_ms * px_per_sec) / 1000.0
+}
+fn scroll_left_after_anchored_zoom(
+    anchor_viewport_x: f64,
+    scroll_left: f64,
+    from_px_per_sec: f64,
+    to_px_per_sec: f64,
+    gutter_px: f64,
+) -> f64 {
+    let anchor_ms = content_x_to_time(scroll_left + anchor_viewport_x, from_px_per_sec, gutter_px);
+    time_to_content_x(anchor_ms, to_px_per_sec, gutter_px) - anchor_viewport_x
+}
+struct State { scroll_left: f64, result: f64 }
+impl State {
+    action init() -> State {
+        let s = 1.0;
+        let r = scroll_left_after_anchored_zoom(1.0, s, 30.0, 30.0, 0.0);
+        State { scroll_left: s, result: r }
+    }
+    action next(self) -> State { self }
+    fn matches_binary64(self) -> Bool {
+        self.result.total_eq(1.0000000000000004)
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::matches_binary64]; }
+"#;
+    assert_eq!(1.0000000000000004f64.to_bits(), 0x3ff0_0000_0000_0002);
+    assert_eq!(0x3ff0_0000_0000_0002u64, 4_607_182_418_800_017_410);
+    let p_ok = load(exact_bits_src);
+    assert!(matches!(check(&p_ok, &Options::default()).outcome, Outcome::Ok));
+    for s in solvers() {
+        assert_eq!(prove_with(&p_ok, s), ProveOutcome::Proved, "solver={s:?}");
+        assert_eq!(symbolic_with(&p_ok, s), SymbolicOutcome::Ok, "solver={s:?}");
+    }
+
+    // Confirm VM also verifies exact IEEE 754 bit pattern via to_bits() (0x3ff0000000000002).
+    let vm_bits_src = exact_bits_src.replace(
+        "self.result.total_eq(1.0000000000000004)",
+        "self.result.to_bits() == 4607182418800017410u64",
+    );
+    let p_bits = load(&vm_bits_src);
+    assert!(matches!(check(&p_bits, &Options::default()).outcome, Outcome::Ok));
+
+    // False exact-real identity `result == scroll_left` must be refuted by both VM and SMT.
+    let false_real_identity_src = exact_bits_src
+        .replace("self.result.total_eq(1.0000000000000004)", "self.result == self.scroll_left");
+    let p_false = load(&false_real_identity_src);
+    assert!(matches!(
+        check(&p_false, &Options::default()).outcome,
+        Outcome::InvariantViolated { .. }
+    ));
+    for s in solvers() {
+        assert!(matches!(prove_with(&p_false, s), ProveOutcome::Failed { .. }), "solver={s:?}");
+        assert!(
+            matches!(symbolic_with(&p_false, s), SymbolicOutcome::InvariantViolated { .. }),
+            "solver={s:?}"
+        );
+    }
+}
+
+#[test]
+fn baseline_maxim_clamp_zoom_overflow_recovery_matches_vm_and_smt() {
+    // Ports robertpenner/penner packages/statechart-viz/src/canvas/canvasCamera.logic.ts:28,86
+    // (MIN_ZOOM = 0.1, MAX_ZOOM = 2.0): multiplying MAX_FINITE * 2.0 overflows to +Infinity,
+    // and finite(zoom, 1.0) recovers to 1.0 before clamping.
+    let ok_src = r#"
+fn finite(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+fn clamp_zoom(zoom: f64) -> f64 {
+    let f = finite(zoom, 1.0);
+    let lo = if f < 0.1 { 0.1 } else { f };
+    if lo > 2.0 { 2.0 } else { lo }
+}
+struct State { zoom: f64 }
+impl State {
+    action init() -> State {
+        let overflowed = 1.7976931348623157e308 * 2.0;
+        State { zoom: clamp_zoom(overflowed) }
+    }
+    action next(self) -> State { self }
+    fn recovered_to_one(self) -> Bool {
+        self.zoom.is_finite() && self.zoom == 1.0
+    }
+}
+model m { init = State::init; next = State::next; invariants = [State::recovered_to_one]; }
+"#;
+    let p_ok = load(ok_src);
+    assert!(matches!(check(&p_ok, &Options::default()).outcome, Outcome::Ok));
+    for s in solvers() {
+        assert_eq!(prove_with(&p_ok, s), ProveOutcome::Proved, "solver={s:?}");
+        assert_eq!(symbolic_with(&p_ok, s), SymbolicOutcome::Ok, "solver={s:?}");
+    }
+
+    // Broken mutant that omits finite() recovery clamps +Infinity to MAX_ZOOM (2.0) instead of 1.0.
+    let mutant_src = ok_src.replace("let f = finite(zoom, 1.0);", "let f = zoom;");
+    let p_mutant = load(&mutant_src);
+    assert!(matches!(
+        check(&p_mutant, &Options::default()).outcome,
+        Outcome::InvariantViolated { .. }
+    ));
+    for s in solvers() {
+        assert!(matches!(prove_with(&p_mutant, s), ProveOutcome::Failed { .. }), "solver={s:?}");
+        assert!(
+            matches!(symbolic_with(&p_mutant, s), SymbolicOutcome::InvariantViolated { .. }),
+            "solver={s:?}"
+        );
+    }
+}

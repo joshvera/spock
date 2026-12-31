@@ -1,60 +1,121 @@
-//! Membership of a record built in place in a set of records.
-//!
-//! The importer types a record set by what flows into its records, and takes a value of that type
-//! for a member wherever the set says no more than the type does. That holds for a value a variable
-//! keeps. A record written out inside the test goes nowhere else, so nothing checks what its fields
-//! hold: `[o |-> owner] \in [o : Workers]` was `true` for any string. Such a test is rewritten field
-//! by field, as TLA+ defines it, before types are inferred.
+//! Expand constructed-record membership before inference.
+//! Constructing an enum first would require a string payload to already inhabit the
+//! very domain being tested. Check exact field names and each field's value instead.
 
 use std::collections::{BTreeSet, HashMap};
 
 use crate::action::subst_expr;
 use crate::ast::*;
-use crate::cfg::{AssignKind, TlcConfig};
+use crate::cfg::{AssignKind, CfgVal, TlcConfig};
+use crate::infer::extract_string_set;
 use crate::parse::map_expr_children_mut;
 
 /// How many definitions a set or a value may be followed through.
 const MAX_DEPTH: usize = 16;
 
-/// Rewrites each membership of a constructed record in a set of records.
-pub fn expand_record_membership(module: &mut TlaModule, cfg: &TlcConfig) {
-    let overrides = cfg
-        .constants
-        .iter()
-        .filter_map(|c| match &c.kind {
-            AssignKind::Override(target) if c.module.is_none() => {
-                Some((c.name.clone(), target.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    let defs = module.defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
-    let mut expander = Expander { defs, overrides, bound: Vec::new() };
+fn configured_string(value: &CfgVal) -> Option<Expr> {
+    let CfgVal::Str(s) = value else { return None };
+    Some(Expr::new(ExprKind::Str(s.clone()), Span::default()))
+}
+
+/// Rewrite membership against declared finite domains before inference can
+/// mistake the payload storage type for the set of admissible values.
+pub(crate) fn expand_record_membership(module: &mut TlaModule, cfg: &TlcConfig) {
+    let mut original = module.defs.clone();
+    // Value assignments replace module definitions before this pass. Give
+    // extraction their exact values without adding operators to the module.
+    for assignment in cfg.constants.iter().filter(|a| a.module.is_none()) {
+        let AssignKind::Value(value) = &assignment.kind else { continue };
+        let body = match value {
+            CfgVal::Set(items) => items
+                .iter()
+                .map(configured_string)
+                .collect::<Option<Vec<_>>>()
+                .map(|xs| Expr::new(ExprKind::SetLit(xs), Span::default())),
+            _ => configured_string(value),
+        };
+        if let Some(body) = body {
+            original.push(OpDef {
+                name: assignment.name.clone(),
+                params: vec![],
+                body,
+                is_local: false,
+                is_theorem: false,
+                is_recursive: false,
+                span: Span::default(),
+            });
+        }
+    }
+    let mut defs: HashMap<_, _> = original.iter().map(|d| (d.name.clone(), d)).collect();
+    // Configuration processing already replaced operators. A constant may
+    // also stand for a record constructor or domain supplied by the config.
+    for assignment in &cfg.constants {
+        if assignment.module.is_none()
+            && let AssignKind::Override(target) = &assignment.kind
+            && !defs.contains_key(&assignment.name)
+            && let Some(def) = defs.get(target).copied()
+        {
+            defs.insert(assignment.name.clone(), def);
+        }
+    }
+    let mut expander = Expander { defs, bound: Vec::new(), variables: &module.variables };
     for def in &mut module.defs {
         expander.bound = def.params.iter().map(|p| p.name.clone()).collect();
-        def.body = expander.walk(&def.body);
+        def.body = expander.walk(&def.body, 0);
     }
+    expander.bound.clear();
     for assume in &mut module.assumes {
-        expander.bound.clear();
-        assume.expr = expander.walk(&assume.expr);
+        assume.expr = expander.walk(&assume.expr, 0);
     }
 }
 
-struct Expander {
-    defs: HashMap<String, OpDef>,
-    overrides: HashMap<String, String>,
-    /// Names bound around the expression at hand, which hide a definition of the same name.
+struct Expander<'a> {
+    defs: HashMap<String, &'a OpDef>,
     bound: Vec<String>,
+    variables: &'a [String],
 }
 
-impl Expander {
-    fn walk(&mut self, expr: &Expr) -> Expr {
-        let outer = self.bound.len();
+impl Expander<'_> {
+    fn walk(&mut self, expr: &Expr, depth: usize) -> Expr {
+        let n = self.bound.len();
         self.bound.extend(bound_names(expr));
-        let expr = map_expr_children_mut(expr, &mut |child| self.walk(child));
+        let result = self.rewrite(expr, depth);
+        self.bound.truncate(n);
+        result
+    }
+
+    fn rewrite(&mut self, expr: &Expr, depth: usize) -> Expr {
+        let expr = map_expr_children_mut(expr, &mut |child| self.walk(child, depth));
+        // Literal domains let plain string fields stay strings. Computed
+        // domains use the same exact named sets as ordinary membership.
+        if depth > 0
+            && let ExprKind::Infix(op @ (InfixOp::In | InfixOp::NotIn), value, set) = &expr.kind
+            && let Some(strings) = extract_string_set(set, &self.defs)
+        {
+            let items =
+                strings.into_iter().map(|s| Expr::new(ExprKind::Str(s), set.span)).collect();
+            return infix(op.clone(), value, &Expr::new(ExprKind::SetLit(items), set.span));
+        }
+        // A LET alias of a static set is used at its declared domain. Only
+        // discharge a sole alias when membership is its only use.
+        if let ExprKind::Let { defs, body } = &expr.kind
+            && let [alias] = defs.as_slice()
+            && alias.params.is_empty()
+            && !alias.is_recursive
+            && let ExprKind::Ident(domain) = &alias.body.kind
+            && !self.bound.contains(domain)
+            && self.holds_records(&alias.body, 0)
+            && let ExprKind::Infix(op @ (InfixOp::In | InfixOp::NotIn), value, set) = &body.kind
+            && matches!(&set.kind, ExprKind::Ident(name) if name == &alias.name)
+            && self.simple_value(value)
+        {
+            return self.walk(&infix(op.clone(), value, &alias.body), depth);
+        }
         let result = match &expr.kind {
             ExprKind::Infix(op @ (InfixOp::In | InfixOp::NotIn), value, set)
-                if self.holds_records(set, 0) =>
+                if !self.bound.iter().any(|name| self.defs.contains_key(name))
+                    && self.holds_records(set, 0)
+                    && !self.scalar_literal_set(set, 0) =>
             {
                 self.member(value, set, 0).map(|test| match op {
                     InfixOp::NotIn => {
@@ -66,37 +127,87 @@ impl Expander {
             _ => None,
         };
         // A definition brought in by the rewrite may test a record of its own.
-        let result = result.map(|test| self.walk(&test));
-        self.bound.truncate(outer);
-        result.unwrap_or(expr)
-    }
-
-    /// The definition `name` stands for, with the `.cfg`'s override of it.
-    fn def(&self, name: &str) -> Option<&OpDef> {
-        if self.bound.iter().any(|b| b == name) {
-            return None;
+        match result {
+            Some(test) if depth < MAX_DEPTH => self.walk(&test, depth + 1),
+            Some(_) => {
+                Expr::new(ExprKind::Unsupported("recursive record membership".into()), expr.span)
+            }
+            None => expr,
         }
-        self.defs.get(self.overrides.get(name).map_or(name, String::as_str))
     }
 
-    /// Whether `set` is a record set, or has one among the sets it is made of.
+    // Avoid replacing eager record construction by short-circuiting field
+    // tests if a later field could fault or choose a different value.
+    fn simple_value(&self, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) => true,
+            ExprKind::Ident(n) => self.variables.contains(n) && !self.bound.contains(n),
+            ExprKind::RecordLit(fs) => fs.iter().all(|(_, v)| self.simple_value(v)),
+            ExprKind::SetLit(vs) => vs.iter().all(|v| self.simple_value(v)),
+            _ => false,
+        }
+    }
+
+    fn literal_domain(&self, e: &Expr, depth: usize) -> bool {
+        match &e.kind {
+            ExprKind::SetLit(vs) => vs.iter().all(|v| self.simple_value(v)),
+            ExprKind::Prefix(PrefixOp::Powerset, sub) => {
+                extract_string_set(sub, &self.defs).is_some()
+            }
+            ExprKind::RecordSet(_) => self.holds_records(e, depth + 1),
+            ExprKind::Ident(_) => {
+                extract_string_set(e, &self.defs).is_some() || self.holds_records(e, depth + 1)
+            }
+            _ => extract_string_set(e, &self.defs).is_some(),
+        }
+    }
+
+    // The scalar emitter evaluates literal fields and domains eagerly and
+    // reports incomparable field types at the point of use.
+    fn scalar_literal_set(&self, set: &Expr, depth: usize) -> bool {
+        match &set.kind {
+            ExprKind::RecordSet(fields) => {
+                fields.iter().all(|(_, e)| matches!(e.kind, ExprKind::SetLit(_)))
+            }
+            ExprKind::Ident(name) if depth < MAX_DEPTH => self.defs.get(name).is_some_and(|d| {
+                d.params.is_empty() && self.scalar_literal_set(&d.body, depth + 1)
+            }),
+            _ => false,
+        }
+    }
+
     fn holds_records(&self, set: &Expr, depth: usize) -> bool {
         if depth > MAX_DEPTH {
             return false;
         }
         match &set.kind {
-            ExprKind::RecordSet(_) => true,
+            ExprKind::RecordSet(fields) => {
+                fields.iter().all(|(_, e)| self.literal_domain(e, depth))
+            }
             ExprKind::Ident(name) => self
-                .def(name)
+                .defs
+                .get(name)
                 .is_some_and(|d| d.params.is_empty() && self.holds_records(&d.body, depth + 1)),
             ExprKind::Infix(InfixOp::Cup, a, b) => {
-                self.holds_records(a, depth + 1) || self.holds_records(b, depth + 1)
+                self.holds_records(a, depth + 1) && self.holds_records(b, depth + 1)
             }
             ExprKind::Prefix(PrefixOp::Union, sets) => match &sets.kind {
-                ExprKind::SetLit(sets) => sets.iter().any(|s| self.holds_records(s, depth + 1)),
+                ExprKind::SetLit(sets) => {
+                    !sets.is_empty() && sets.iter().all(|s| self.holds_records(s, depth + 1))
+                }
                 _ => false,
             },
-            ExprKind::SetFilter { bound, .. } => self.holds_records(&bound.domain, depth + 1),
+            ExprKind::SetFilter { bound, filter }
+                if let ExprKind::Infix(InfixOp::In, lhs, rhs) = &filter.kind
+                    && let ExprKind::FieldAccess(base, field) = &lhs.kind
+                    && let [BoundPat::Ident(n)] = bound.pats.as_slice()
+                    && matches!(&base.kind, ExprKind::Ident(name) if name == n)
+                    && let ExprKind::RecordSet(fields) = &bound.domain.kind
+                    && fields.iter().any(|(k, _)| k == field)
+                    && extract_string_set(rhs, &self.defs).is_some() =>
+            {
+                self.holds_records(&bound.domain, depth + 1)
+            }
             _ => false,
         }
     }
@@ -115,10 +226,7 @@ impl Expander {
             return refuse();
         }
         match &value.kind {
-            ExprKind::RecordLit(fields) => {
-                if self.has_scalar_record_mismatch(fields, set, 0) {
-                    return None;
-                }
+            ExprKind::RecordLit(fields) if self.simple_value(value) => {
                 Some(self.record_member(value, fields, set, depth))
             }
             ExprKind::If { cond, then_br, else_br } => {
@@ -146,11 +254,11 @@ impl Expander {
             }
             ExprKind::Except { base, updates } => match self.except(base, updates, depth) {
                 Some(record) => self.member(&record, set, depth + 1),
-                None => refuse(),
+                None => None,
             },
             ExprKind::Apply { callee, args } => {
                 let ExprKind::Ident(name) = &callee.kind else { return None };
-                let def = self.def(name)?;
+                let def = self.defs.get(name)?;
                 if def.is_recursive || def.params.len() != args.len() {
                     return refuse();
                 }
@@ -158,7 +266,7 @@ impl Expander {
                 self.member(&subst_expr(&def.body, &args.collect()), set, depth + 1)
             }
             ExprKind::Ident(name) => {
-                let def = self.def(name).filter(|d| d.params.is_empty())?;
+                let def = self.defs.get(name).filter(|d| d.params.is_empty())?;
                 self.member(&def.body, set, depth + 1)
             }
             ExprKind::Let { defs, body } => {
@@ -180,9 +288,9 @@ impl Expander {
             return None;
         }
         let mut fields = match &base.kind {
-            ExprKind::RecordLit(fields) => fields.clone(),
+            ExprKind::RecordLit(fields) if self.simple_value(base) => fields.clone(),
             ExprKind::Ident(name) => {
-                let def = self.def(name).filter(|d| d.params.is_empty())?;
+                let def = self.defs.get(name).filter(|d| d.params.is_empty())?;
                 return self.except(&def.body, updates, depth + 1);
             }
             _ => return None,
@@ -198,65 +306,11 @@ impl Expander {
             };
             let (_, value) = fields.iter_mut().find(|(k, _)| k == field)?;
             *value = replace_at(&update.value, value);
+            if !self.simple_value(value) {
+                return None;
+            }
         }
         Some(Expr::new(ExprKind::RecordLit(fields), base.span))
-    }
-
-    /// True when `fields \in set` resolves to a single `RecordSet` whose matching fields have a
-    /// direct scalar type mismatch (e.g. `[a |-> "q"] \in [a: Nat]`). Leaving these unexpanded
-    /// lets the emitter's `literal_record_membership` emit on-demand runtime checks.
-    fn has_scalar_record_mismatch(
-        &self,
-        fields: &[(String, Expr)],
-        set: &Expr,
-        depth: usize,
-    ) -> bool {
-        if depth > MAX_DEPTH {
-            return false;
-        }
-        match &set.kind {
-            ExprKind::Ident(name) => self
-                .def(name)
-                .filter(|d| d.params.is_empty())
-                .is_some_and(|d| self.has_scalar_record_mismatch(fields, &d.body, depth + 1)),
-            ExprKind::RecordSet(sets) => {
-                let scalar_lit = |e: &Expr| match &e.kind {
-                    ExprKind::Int(_)
-                    | ExprKind::Prefix(PrefixOp::Neg, _)
-                    | ExprKind::Infix(
-                        InfixOp::Add
-                        | InfixOp::Sub
-                        | InfixOp::Mul
-                        | InfixOp::Div
-                        | InfixOp::Mod
-                        | InfixOp::Pow,
-                        _,
-                        _,
-                    ) => Some(0u8),
-                    ExprKind::Bool(_) => Some(1u8),
-                    ExprKind::Str(_) => Some(2u8),
-                    _ => None,
-                };
-                let scalar_set = |s: &Expr| match &s.kind {
-                    ExprKind::NatSet | ExprKind::IntSet | ExprKind::Infix(InfixOp::Range, _, _) => {
-                        Some(0u8)
-                    }
-                    ExprKind::BoolSet => Some(1u8),
-                    ExprKind::StrSet => Some(2u8),
-                    ExprKind::SetLit(xs) => {
-                        let first = scalar_lit(xs.first()?)?;
-                        xs.iter().all(|x| scalar_lit(x) == Some(first)).then_some(first)
-                    }
-                    _ => None,
-                };
-                sets.iter().any(|(field, fset)| {
-                    fields.iter().find(|(k, _)| k == field).is_some_and(|(_, value)| {
-                        matches!((scalar_lit(value), scalar_set(fset)), (Some(a), Some(b)) if a != b)
-                    })
-                })
-            }
-            _ => false,
-        }
     }
 
     /// `[fields] \in set`, where `record` is that value.
@@ -282,18 +336,30 @@ impl Expander {
                 let names = |fs: &[(String, Expr)]| {
                     fs.iter().map(|(k, _)| k.clone()).collect::<BTreeSet<_>>()
                 };
+                if names(fields).len() != fields.len() || names(sets).len() != sets.len() {
+                    return Expr::new(ExprKind::Unsupported("duplicate record field".into()), span);
+                }
                 if names(fields) != names(sets) {
                     return Expr::new(ExprKind::Bool(false), span);
                 }
                 let tests = sets.iter().filter_map(|(field, set)| {
                     let (_, value) = fields.iter().find(|(k, _)| k == field)?;
+                    if let ExprKind::Prefix(PrefixOp::Powerset, domain) = &set.kind
+                        && let ExprKind::SetLit(items) = &value.kind
+                        && (!items.is_empty() || extract_string_set(domain, &self.defs).is_some())
+                    {
+                        // The empty conjunction is true even when the enum
+                        // representing the declared domain later grows.
+                        let checks = items.iter().map(|v| infix(InfixOp::In, v, domain)).collect();
+                        return Some(Expr::new(ExprKind::ConjList(checks), span));
+                    }
                     let nested =
                         self.holds_records(set, 0).then(|| self.member(value, set, depth + 1));
                     Some(nested.flatten().unwrap_or_else(|| infix(InfixOp::In, value, set)))
                 });
                 Expr::new(ExprKind::ConjList(tests.collect()), span)
             }
-            ExprKind::Ident(name) => match self.def(name) {
+            ExprKind::Ident(name) => match self.defs.get(name) {
                 Some(def) if def.params.is_empty() => again(&def.body),
                 _ => unchanged(),
             },
@@ -346,7 +412,6 @@ fn replace_at(expr: &Expr, old: &Expr) -> Expr {
     }
 }
 
-/// The names `expr` binds in its parts.
 fn bound_names(expr: &Expr) -> Vec<String> {
     let of = |bounds: &[QuantBound]| {
         bounds.iter().flat_map(|b| &b.pats).flat_map(BoundPat::names).map(String::from).collect()

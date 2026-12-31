@@ -108,3 +108,103 @@ Inv == x = First \/ x # Other
         }
     }
 }
+
+#[test]
+fn comparing_an_atom_to_a_set_preserves_demanded_errors() {
+    let source = r"---- MODULE CompareSet ----
+EXTENDS Integers
+CONSTANTS Plain, Tagged
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Good == Plain # {1,2} /\ {} # Plain /\ (x = 0 \/ Tagged = {1})
+Bad == {1,2} = Plain
+TaggedError == {1} # Tagged
+Partial == Plain # {1 \div x}
+====";
+    for optimize in [true, false] {
+        for name in ["Good", "Bad", "TaggedError", "Partial"] {
+            let cfg =
+                format!("CONSTANTS Plain = K Tagged = A_1\nINIT Init\nNEXT Next\nINVARIANT {name}");
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("compare_set.spock", &m.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert!(result.unchecked.is_empty());
+            assert!(
+                matches!(
+                    (name, &result.outcome),
+                    ("Good", Outcome::Ok)
+                        | ("Bad", Outcome::InvariantViolated { .. })
+                        | ("TaggedError" | "Partial", Outcome::Error { .. })
+                ),
+                "{name}: {:?}\n{}",
+                result.outcome,
+                m.code
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_tuple_membership_tests_fields_and_candidates_in_order() {
+    for (predicate, error) in [
+        // The successful disjunct after the test cannot hide a demanded error.
+        (r"{<<1,x>>} \in SUBSET {<<1,k>>, <<1,First>>} \/ TRUE", true),
+        (r"{<<1,x>>} \notin SUBSET {<<1,First>>, <<1,x>>}", true),
+        (r"{<<1,x>>} \subseteq {<<1,First>>, <<1,x>>}", true),
+        (r"<<1,x>> \in {<<1,First>>, <<1,x>>}", true),
+        (r"<<1,x>> = <<1,First>> \/ TRUE", true),
+        // Mismatched tuple prefixes and earlier hits skip the bad comparison.
+        (r"<<1,x>> # <<0,First>>", false),
+        (r"{<<1,x>>} \notin SUBSET {<<0,First>>, <<1,k>>}", false),
+        (r"{<<1,x>>} \in SUBSET {<<1,x>>, <<1,First>>}", false),
+        (r"TRUE \/ {<<1,x>>} \in SUBSET {<<1,First>>}", false),
+        // Construct all literal members before probing any of them.
+        (r"{<<1,x>>} \in SUBSET {<<1,x>>, <<1 \div (n-7),First>>}", true),
+    ] {
+        run("Other", "x", predicate, error);
+    }
+}
+
+#[test]
+fn typed_union_probes_the_left_literal_only_when_inserting() {
+    let cfg = "CONSTANTS First = A_1 Other = B_1 k = k\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv";
+    for (union, count) in [
+        (r"{y[1],k} \cup {x[1]}", None),
+        (r"{k,x[1]} \cup {y[1]}", None),
+        (r"{k,x[1]} \cup {x[1]}", Some(2)),
+        (r"{y[1],k} \cup {y[1]}", Some(2)),
+        (r"{y[1]} \cup {y[1]}", Some(1)),
+        (r"IF n = 7 THEN {y[1],k} \cup {x[1]} ELSE {x[1]}", Some(1)),
+    ] {
+        let source = format!(
+            r"---- MODULE UnionProbe ----
+EXTENDS Integers, FiniteSets
+CONSTANTS First, Other, k
+VARIABLE n, x, y, s
+Init == n = 0 /\ x = <<Other, 1>> /\ y = <<First, 1>> /\ s = {{}}
+Next == n < 9 /\ n' = n + 1 /\ UNCHANGED <<x,y>>
+        /\ s' = IF n = 6 THEN {union} ELSE s
+Inv == n < 7 \/ Cardinality(s) = {}
+====",
+            count.unwrap_or(3)
+        );
+        for optimize in [true, false] {
+            let m =
+                migrate_str(&source, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let program = spock_types::load("union.spock", &m.code, None).unwrap();
+            let result = check(&program, &Options::exact());
+            assert!(result.unchecked.is_empty());
+            match result.outcome {
+                Outcome::Error { trace, .. } if count.is_none() => assert_eq!(trace.len(), 7),
+                Outcome::Ok if count.is_some() => assert_eq!(result.distinct, 10),
+                other => panic!("{other:?}\n{union}\n{}", m.code),
+            }
+        }
+    }
+}

@@ -61,3 +61,23 @@ Bad == Len(Rows(flag)[2]) = 1
         2,
     );
 }
+
+#[test]
+fn one_based_record_update_rebuilds_integer_rows_without_transposing() {
+    verify(
+        r"---- MODULE Grid ----
+EXTENDS Sequences, Naturals
+VARIABLE grid
+Rows == 1..3
+Empty == <<0,0,0,0>>
+Initial == [cursor |-> 0, matrix |-> <<Empty,Empty,Empty>>]
+Init == grid = Initial
+Next == grid' = [grid EXCEPT !.matrix =
+                    [i \in Rows |-> [grid.matrix[i] EXCEPT ![2] = i]]]
+Good == Len(grid.matrix) = 3 /\ Len(grid.matrix[1]) = 4 /\
+        \A i \in Rows : grid.matrix[i][2] \in {0,i} /\ grid.matrix[i][1] = 0
+Bad == grid.matrix[3][2] = 0
+====",
+        2,
+    );
+}

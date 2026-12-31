@@ -7,6 +7,8 @@
 //!     [--spock target/release/spock] [--tlc tla2tools.jar] [--java java]
 //!     [--class-path DIR_OR_JAR]... [--everystate PATH] [--no-everystate]
 //!     [--workers N] [--filter TEXT] [--tlc-only] [--no-cache]
+//! spock_oracle --examples DIR --record FILE [--filter TEXT]
+//! spock_oracle --answers FILE [--spock PATH] [--filter TEXT] [--min-compared N]
 //! spock_oracle --baseline <another spock> [--pairs ..] [--spock ..] [--workers N] [--filter ..]
 //! ```
 //!
@@ -31,6 +33,7 @@ mod answer;
 mod everystate;
 mod parity;
 mod raw;
+mod recorded;
 mod smt;
 mod tla;
 mod tlc;
@@ -98,6 +101,7 @@ struct Options {
     workers: usize,
     filter: Option<String>,
     smt: Option<smt::SmtConfig>,
+    min_compared: usize,
     against: Against,
 }
 
@@ -113,6 +117,10 @@ enum Against {
         /// Print TLC's answers, filling its cache, and check nothing.
         only: bool,
     },
+    /// TLC's answers as `--record` wrote them, which need no TLC.
+    Recorded(recorded::Recorded),
+    /// Run TLC on every pair, even one it takes long on, and write its answers to the file.
+    Record { examples: PathBuf, tlc: tlc::Tlc, file: PathBuf, cache: Option<PathBuf> },
     /// Another build of spock, on the same port.
     Baseline(PathBuf),
 }
@@ -122,8 +130,24 @@ enum Against {
 #[command(name = "spock_oracle")]
 struct Cli {
     /// A checkout of tlaplus/Examples, which the pairs' TLA+ paths are relative to.
-    #[arg(long, value_name = "DIR", required_unless_present = "baseline")]
+    #[arg(long, value_name = "DIR", required_unless_present_any = ["baseline", "answers"])]
     examples: Option<PathBuf>,
+    /// Check spock against TLC's answers as `--record` wrote them, without running TLC.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["examples", "tlc", "java", "class_path", "everystate", "no_everystate", "tlc_only", "no_cache", "cache_dir", "baseline", "record"]
+    )]
+    answers: Option<PathBuf>,
+    /// Run TLC on every selected pair, also those whose pair says it takes too long, and write
+    /// its answers, with its version and the Examples commit, to FILE for `--answers`.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "examples",
+        conflicts_with_all = ["everystate", "tlc_only", "smt", "smt_only", "min_compared", "baseline"]
+    )]
+    record: Option<PathBuf>,
     /// The pairs file.
     #[arg(long, value_name = "FILE", default_value = "specs/pairs.json")]
     pairs: PathBuf,
@@ -152,6 +176,10 @@ struct Cli {
     /// Check the pairs whose paths, or spec and model, contain TEXT.
     #[arg(long, value_name = "TEXT")]
     filter: Option<String>,
+    /// Require at least N explicit pairs to pass or partly pass, or N distinct models to
+    /// agree with --baseline. Skipped pairs do not count. Use 0 to permit an empty run.
+    #[arg(long, value_name = "N", default_value_t = 1, conflicts_with_all = ["tlc_only", "smt_only"])]
+    min_compared: usize,
     /// Print TLC's answers, filling its cache, and check nothing.
     #[arg(long)]
     tlc_only: bool,
@@ -226,7 +254,50 @@ fn main() -> ExitCode {
             let checkers = Checkers { tlc, everystate: everystate.as_ref() };
             against_tla(&options, &selected, examples, checkers, cache.as_deref(), *only)
         }
+        Against::Recorded(recording) => {
+            let mut answers = match recording.index() {
+                Ok(answers) => answers,
+                Err(why) => {
+                    eprintln!("{why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Consume each answer once, so a repeated pair cannot inflate --min-compared.
+            check_against(&options, &selected, false, false, |pair| {
+                answers
+                    .remove(&recorded::Key::new(pair))
+                    .map(|answer| (answer.clone(), None))
+                    .ok_or_else(|| {
+                        format!(
+                            "no recorded TLC answer for {}{} (missing or repeated pair)",
+                            pair.cfg,
+                            edits(pair)
+                        )
+                    })
+            })
+        }
+        Against::Record { examples, tlc, file, cache } => {
+            match recorded::record(&selected, examples, tlc, file, cache.as_deref()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("{why}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Against::Baseline(baseline) => against_baseline(&options, &selected, baseline),
+    }
+}
+
+/// The TLA+ model that `pair` was ported from.
+fn model(examples: &Path, pair: &Pair) -> tla::Model {
+    tla::Model {
+        tla: examples.join(&pair.tla),
+        cfg: examples.join(&pair.cfg),
+        symmetry: pair.symmetry,
+        action_composition: pair.action_composition,
+        specification: pair.specification.clone(),
+        properties: pair.properties.clone(),
     }
 }
 
@@ -249,6 +320,28 @@ fn against_tla(
     let everystate_cache = cache_dir.map(|dir| dir.join("everystate.json"));
     let mut tlc_runs = tlc_cache.as_deref().map(tla::Cache::load).unwrap_or_default();
     let mut everystate_runs = everystate_cache.as_deref().map(tla::Cache::load).unwrap_or_default();
+    let with_everystate = !only && checkers.everystate.is_some();
+    check_against(options, selected, only, with_everystate, |pair| {
+        let model = model(examples, pair);
+        let tlc = if pair.tlc {
+            tlc_runs.answer(checkers.tlc, &model, tlc_cache.as_deref())
+        } else {
+            Answer::not_run("the pair runs no TLC, which takes too long on it".to_owned())
+        };
+        let everystate = checkers.everystate.filter(|_| !only).map(|everystate| {
+            everystate_runs.answer(everystate, &model, everystate_cache.as_deref())
+        });
+        Ok((tlc, everystate))
+    })
+}
+
+fn check_against(
+    options: &Options,
+    selected: &[&Pair],
+    only: bool,
+    with_everystate: bool,
+    mut references: impl FnMut(&Pair) -> Result<(Answer, Option<Answer>), String>,
+) -> ExitCode {
     let mut tally = [0usize; 4];
     let (mut stood_in, mut disagreed) = (0, 0);
     let mut prove_tally = [0usize; 3]; // [pass, fail, skip]
@@ -257,27 +350,18 @@ fn against_tla(
     let smt_only = options.smt.as_ref().is_some_and(|s| s.only);
     for pair in selected {
         let label = format!("{} {}", pair.spock, pair.model);
-        let model = tla::Model {
-            tla: examples.join(&pair.tla),
-            cfg: examples.join(&pair.cfg),
-            symmetry: pair.symmetry,
-            action_composition: pair.action_composition,
-            specification: pair.specification.clone(),
-            properties: pair.properties.clone(),
-        };
         let how = edits(pair);
-        let tlc = if pair.tlc {
-            tlc_runs.answer(checkers.tlc, &model, tlc_cache.as_deref())
-        } else {
-            Answer::not_run("the pair runs no TLC, which takes too long on it".to_owned())
+        let (tlc, everystate) = match references(pair) {
+            Ok(answers) => answers,
+            Err(why) => {
+                eprintln!("FAIL {label}: {why}");
+                return ExitCode::FAILURE;
+            }
         };
         if only {
             println!("TLC  {label}: {}{how}", tlc.describe());
             continue;
         }
-        let everystate = checkers.everystate.map(|everystate| {
-            everystate_runs.answer(everystate, &model, everystate_cache.as_deref())
-        });
         let reference = parity::reference(&tlc, everystate.as_ref());
         if !smt_only {
             let spock = run_spock(&options.spock, options.workers, pair);
@@ -392,7 +476,7 @@ fn against_tla(
                 tally[2],
                 tally[3]
             );
-            if checkers.everystate.is_some() {
+            if with_everystate {
                 summary.push_str(&format!(
                     "; {stood_in} held to everystate, as TLC gave no answer; everystate disagrees \
                      with TLC on {disagreed}"
@@ -414,7 +498,8 @@ fn against_tla(
     if options.smt.as_ref().is_some_and(|s| s.wasm.is_some()) {
         println!("SMT wasm:     {} pass, {} fail", wasm_tally[0], wasm_tally[1]);
     }
-    if tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 || wasm_tally[1] > 0 {
+    let too_few = !only && !smt_only && below_minimum(tally[0] + tally[1], options.min_compared);
+    if too_few || tally[2] > 0 || prove_tally[1] > 0 || sym_tally[1] > 0 || wasm_tally[1] > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -443,13 +528,25 @@ fn against_baseline(options: &Options, selected: &[&Pair], baseline: &Path) -> E
         }
     }
     println!("{} models: {} the same, {different} different", seen.len(), seen.len() - different);
-    if different > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+    if below_minimum(seen.len() - different, options.min_compared) || different > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn below_minimum(compared: usize, minimum: usize) -> bool {
+    if compared < minimum {
+        eprintln!("FAIL: {compared} compared, below --min-compared {minimum}");
+        return true;
+    }
+    false
 }
 
 /// What to check against what, from the command line, with the defaults that clap can't give:
 /// TLC's files, which may be missing, and absolute paths.
 fn options(cli: Cli) -> Result<Options, String> {
-    let Cli { pairs, spock, filter, .. } = cli;
+    let Cli { pairs, spock, filter, min_compared, .. } = cli;
     let workers = cli.workers as usize;
     if cli.smt_wasm.is_some() && (!(cli.smt || cli.smt_only) || cli.smt_solver != "native") {
         return Err("--smt-wasm requires --smt or --smt-only with --smt-solver native".into());
@@ -464,7 +561,11 @@ fn options(cli: Cli) -> Result<Options, String> {
     });
     if let Some(baseline) = cli.baseline {
         let against = Against::Baseline(baseline);
-        return Ok(Options { pairs, spock, workers, filter, smt: None, against });
+        return Ok(Options { pairs, spock, workers, filter, min_compared, smt: None, against });
+    }
+    if let Some(file) = cli.answers {
+        let against = Against::Recorded(recorded::Recorded::load(&file)?);
+        return Ok(Options { pairs, spock, workers, filter, min_compared, smt, against });
     }
     let examples = cli.examples.ok_or("--examples names a checkout of tlaplus/Examples")?;
     let jar = cli.tlc.or_else(|| home(TLC_JAR)).ok_or(format!(
@@ -477,6 +578,12 @@ fn options(cli: Cli) -> Result<Options, String> {
     let jar = absolute(jar)?;
     let class_path = class_path.into_iter().map(absolute).collect::<Result<_, _>>()?;
     let tlc = tlc::Tlc { jar, java: cli.java.unwrap_or_else(find_java), class_path };
+    let cache = (!cli.no_cache)
+        .then(|| cli.cache_dir.unwrap_or_else(|| PathBuf::from("target/spock-oracle")));
+    if let Some(file) = cli.record {
+        let against = Against::Record { examples, tlc, file, cache };
+        return Ok(Options { pairs, spock, workers, filter, min_compared, smt: None, against });
+    }
     let everystate = if cli.no_everystate {
         None
     } else if let Some(path) = cli.everystate {
@@ -496,10 +603,8 @@ fn options(cli: Cli) -> Result<Options, String> {
              or pass --no-everystate)"
             .into());
     };
-    let cache = (!cli.no_cache)
-        .then(|| cli.cache_dir.unwrap_or_else(|| PathBuf::from("target/spock-oracle")));
     let against = Against::Tla { examples, tlc, everystate, cache, only: cli.tlc_only };
-    Ok(Options { pairs, spock, workers, filter, smt, against })
+    Ok(Options { pairs, spock, workers, filter, min_compared, smt, against })
 }
 
 /// TLC's default jar, relative to the home directory: the rolling build that tlaplus/Examples'

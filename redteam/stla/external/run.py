@@ -91,7 +91,8 @@ def verify_inputs(opts):
 def missing_module(log):
     # Only resolve plain module names from a missing-source diagnostic.
     match = re.search(
-        r"^error: .*: (?:EXTENDS|INSTANCE) (\w+): \1\.tla: No such file or directory",
+        r"^error: (?:.*: (?:EXTENDS|INSTANCE)|\w+(?:!\w+)* imports) "
+        r"(\w+): \1\.tla: No such file or directory",
         log, re.MULTILINE | re.ASCII,
     )
     return match[1] + ".tla" if match else None

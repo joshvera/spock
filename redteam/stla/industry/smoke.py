@@ -7,9 +7,9 @@ from pathlib import Path
 import tempfile
 from zipfile import ZipFile
 
-from compare import CONFIRMED, REPLAYED, classify
+from compare import CONFIRMED, REPLAYED, UNREDUCED, classify
 from witness_constants import constant_extension
-from controls import check_advisory, CONTROLS
+from controls import check_advisory, CONTROLS, pluscal_control, symmetry_control
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
 from replay import confirmed, replay_status
@@ -54,10 +54,22 @@ def main():
                 reference = oracles.read(k + ".log").decode()
                 result = classify(oracle["reference"], reference, rc, log, **model)
                 status = result["status"]
+                if (oracle["status"] == UNREDUCED.get(rc) and rc == oracle["reference"]
+                        and result.get("witness_review") in ("configuration", "diagnostics")
+                        and symmetry_control(case, root, exe, timeout, reference, log, model,
+                                             captured=oracles.read(k + ".unreduced.log").decode(),
+                                             expected=rc)):
+                    status = UNREDUCED[rc]
                 if oracle["status"] in REPLAYED and confirmed(
                     result, REPLAYED[oracle["status"]], oracles.read(k + ".replay.log").decode(), rc, log, **model,
                 ):
                     status = replay_status(result)
+                if (oracle["status"] == "controlled-pluscal" and pluscal_control(
+                    case, root, exe, timeout, result, reference, model,
+                    captured=oracles.read(f"{k}.pluscal.log").decode(),
+                    spock_gib=8 if opts.extended else 4,
+                )):
+                    status = "controlled-pluscal"
                 if oracle["status"] == "controlled-invariant":
                     captured = {
                         name: oracles.read(f"{k}.{name}.log").decode() for name in CONTROLS

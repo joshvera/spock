@@ -17,6 +17,26 @@ pub struct Tlc {
     pub class_path: Vec<PathBuf>,
 }
 
+impl Tlc {
+    /// The version TLC prints first, which names its build, or why there is none.
+    pub fn version(&self) -> String {
+        std::process::Command::new(&self.java)
+            .arg("-cp")
+            .arg(&self.jar)
+            .arg("tlc2.TLC")
+            .output()
+            .map_err(|err| format!("running {} failed: {err}", self.java.display()))
+            .and_then(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .find(|line| line.starts_with("TLC2 Version "))
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{} printed no version", self.jar.display()))
+            })
+            .unwrap_or_else(|why| format!("unknown: {why}"))
+    }
+}
+
 impl Checker for Tlc {
     fn tools(&self) -> Vec<&Path> {
         std::iter::once(&self.jar).chain(&self.class_path).map(PathBuf::as_path).collect()
