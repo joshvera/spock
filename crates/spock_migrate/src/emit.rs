@@ -6699,7 +6699,26 @@ impl<'a> Emitter<'a> {
                     continue;
                 }
                 let expected = self.env.vars.get(&v);
-                let val = self.emit_expr(&rhs, &local_scope, expected);
+                // The values selected from a set of permutations may still
+                // be represented as maps. An assignment to a sequence field
+                // reads every one-based key, in order. A missing key must be
+                // an evaluation error, not a silently shortened sequence.
+                let val = if let Some(Ty::Seq(elem)) = expected
+                    && let ExprKind::Ident(id) = &rhs.kind
+                    && let Some(Ty::Map(key, _)) = local_scope.local_tys.get(id)
+                    && key.is_int_like()
+                {
+                    let map = self.emit_ident(id, &local_scope);
+                    let i = fresh_local_name("_index", &local_scope);
+                    let idx = self.seq_from_helpers.len();
+                    let helper = self
+                        .seq_from_helpers
+                        .entry(elem.render())
+                        .or_insert_with(|| format!("_seq_from_{idx}"));
+                    format!("{helper}({map}.len(), fn({i}: Int) {{ {map}[{i}] }})")
+                } else {
+                    self.emit_expr(&rhs, &local_scope, expected)
+                };
                 let field_name = self.var_names[&v].clone();
                 if let Some((_, prev_val)) = field_updates.iter().find(|(f, _)| f == &field_name) {
                     stmts.push(format!("require {prev_val} == {val};"));
