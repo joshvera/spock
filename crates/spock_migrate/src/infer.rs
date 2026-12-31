@@ -5382,6 +5382,13 @@ fn infer_expr(
                                 .map(|a| infer_expr(a, locals, defs, op_sigs, var_set, env, solver))
                                 .collect();
                             let k = if ats.len() == 1 { ats[0].clone() } else { Ty::Tuple(ats) };
+                            // EXCEPT consumes an index. Inferring its domain
+                            // must not narrow an optional state variable used
+                            // as the index to a permanently present value.
+                            let k = match solver.resolve_head(&k) {
+                                opt @ Ty::Option(_) => opt,
+                                _ => k,
+                            };
                             let v = solver.fresh();
                             if let Ty::Seq(inner) = cur {
                                 cur = *inner;
