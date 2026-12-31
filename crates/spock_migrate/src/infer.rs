@@ -5544,11 +5544,21 @@ fn bind_one_bound(
 ) -> Ty {
     let rich = type_from_set_expr(&b.domain, "elem", defs, env, solver);
     let elem_ty = if !matches!(rich, Ty::Var(_)) {
-        // Still infer domain expression when it calls an operator (e.g. `Seq <- LimitedSeq`
-        // or `Array(SymbolOrArbitrary, len)`) or uses parameters as range endpoints.
-        if matches!(&b.domain.kind, ExprKind::Apply { .. } | ExprKind::Infix(InfixOp::Range, _, _))
-        {
-            let _ = infer_expr(&b.domain, locals, defs, op_sigs, var_set, env, solver);
+        // The computed element type does not constrain operator parameters.
+        // Walk calls in every arm of a domain union, without unifying unlike
+        // arms of a heterogeneous union into the same operator signature.
+        let mut pending = vec![&b.domain];
+        while let Some(domain) = pending.pop() {
+            match &domain.kind {
+                ExprKind::Infix(InfixOp::Cup, left, right) => {
+                    pending.push(right);
+                    pending.push(left);
+                }
+                ExprKind::Apply { .. } | ExprKind::Infix(InfixOp::Range, _, _) => {
+                    infer_expr(domain, locals, defs, op_sigs, var_set, env, solver);
+                }
+                _ => {}
+            }
         }
         rich
     } else {
