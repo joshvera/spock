@@ -9,7 +9,7 @@ import platform
 import statistics
 import tempfile
 
-from compare import CONFIRMED, classify
+from compare import CONFIRMED, UNREDUCED, classify
 from witness_constants import constant_extension
 from controls import check_advisory, pluscal_control, symmetry_control
 from corpus import BASE, cases, read_manifest, stage
@@ -67,11 +67,13 @@ def run_one(case, root, opts, folder, reverse):
                                  spock_gib=opts.spock_gib):
                 result.update(status="controlled-pluscal", eligible=False)
         if opts.replay_witnesses:
-            if (result["reference"] == result["check"] == 11
-                    and result.get("witness_review") == "configuration"
+            rc = result["reference"]
+            if (rc in UNREDUCED and rc == result["check"]
+                    and result.get("witness_review") in ("configuration", "diagnostics")
                     and symmetry_control(case, root, opts.spock, opts.seconds, logs["reference"],
-                                         logs["check"], model, stla=opts.stla, dest=folder)):
-                result.update(status="unreduced-deadlock", eligible=False)
+                                         logs["check"], model, stla=opts.stla, dest=folder,
+                                         expected=rc)):
+                result.update(status=UNREDUCED[rc], eligible=False)
             predicate = projection(result, logs["check"], logs["reference"], **model)
             if predicate is not None:
                 # TLC can report an invariant violation on a generated

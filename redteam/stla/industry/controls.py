@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from compare import WARNING, _configured, _field_name, _unique, classify
+from compare import UNREDUCED, WARNING, _configured, _field_name, _unique, classify
 from runner import execute, relative
 from witness_constants import configuration_text
 from witness_values import enum_labels
@@ -140,8 +140,8 @@ def _unreduced(config):
 
 
 def symmetry_control(case, root, spock, seconds, reference, check, model, *,
-                     stla=None, dest=None, captured=None):
-    """Require the same typed deadlock with and without state-space reduction.
+                     stla=None, dest=None, captured=None, expected=11):
+    """Require the same typed safety failure with and without state-space reduction.
 
     The caller has already checked both original exit codes. Re-import the
     unreduced configuration and demand byte-identical Spock code. An entire
@@ -150,8 +150,17 @@ def symmetry_control(case, root, spock, seconds, reference, check, model, *,
     config = _unreduced(model["config"])
     if config is None or (stla is None) == (captured is None):
         return False
-    plain = dict(model, config=config)
-    if classify(11, reference, 11, check, **plain)["status"] != "witness-match":
+    if expected not in UNREDUCED:
+        return False
+    # Removing the directive may remove a single notice that explains why
+    # Spock already explored the full graph. Require every other byte of the
+    # migration log to agree, including all enum and variant metadata.
+    name = re.search(r"^[ \t]*SYMMETRY[ \t]+(\w+)", model["config"], re.M)[1]
+    notice = (f"diagnostics:\n  - SYMMETRY {name} disabled: shared model-value type "
+              "includes fixed atoms, exploring unreduced states\n")
+    notes = model["migration"].replace(notice, "", 1)
+    plain = dict(model, config=config, migration=notes)
+    if classify(expected, reference, expected, check, **plain)["status"] != "witness-match":
         return False
     with tempfile.TemporaryDirectory() as tmp:
         staging = Path(tmp)
@@ -159,17 +168,17 @@ def symmetry_control(case, root, spock, seconds, reference, check, model, *,
         rc, _, migration, code = execute(
             derived, staging, spock, "migrate", seconds, sandbox=stla is not None,
         )
-        if rc != 0 or not code or code != model["code"] or migration != model["migration"]:
+        if rc != 0 or not code or code != model["code"] or migration != notes:
             return False
         if stla is not None:
             status, _, log, _ = execute(derived, staging, stla, "reference", seconds)
         else:
-            status, log = 11, captured
+            status, log = expected, captured
     if dest is not None:
         (dest / "unreduced.cfg").write_text(config)
         (dest / "unreduced.log").write_text(log)
-    result = classify(status, log, 11, check, **plain)
-    return (status == 11 and result["status"] == "witness-match"
+    result = classify(status, log, expected, check, **plain)
+    return (status == expected and result["status"] == "witness-match"
             and all(result[k] == result["ref_" + k] for k in ("distinct", "generated", "depth")))
 
 

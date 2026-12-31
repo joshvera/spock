@@ -7709,6 +7709,13 @@
       "config": "formal/tla/Spawn.cfg",
       "status": "controlled-pluscal",
       "reference": 0
+    },
+    "f0c671c1fdea6db23611": {
+      "project": "microsoft/duroxide",
+      "module": "docs/formal/durable-handles/DurableHandles.tla",
+      "config": "docs/formal/durable-handles/WITNESS-W8.cfg",
+      "status": "unreduced-invariant",
+      "reference": 12
     }
   }
 }

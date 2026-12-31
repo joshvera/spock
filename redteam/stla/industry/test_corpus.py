@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from zipfile import ZipFile
 
-from compare import CONFIRMED, REPLAYED
+from compare import CONFIRMED, REPLAYED, UNREDUCED
 from controls import CONTROLS
 from corpus import BASE, cases, read_manifest, verify
 from run import summarize
@@ -37,7 +37,7 @@ class IndustryInputs(unittest.TestCase):
         with ZipFile(BASE / "oracles.zip") as archive:
             expected = [k + ".log" for k in regressions]
             expected += [k + ".unreduced.log" for k, r in regressions.items()
-                         if r["status"] == "unreduced-deadlock"]
+                         if r["status"] in UNREDUCED.values()]
             expected += [k + ".pluscal.log" for k, r in regressions.items()
                          if r["status"] == "controlled-pluscal"]
             expected += [k + ".replay.log" for k, r in regressions.items()

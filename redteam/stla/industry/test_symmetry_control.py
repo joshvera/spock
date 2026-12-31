@@ -34,3 +34,27 @@ class SymmetryControl(unittest.TestCase):
                     ref.replace("Deadlock reached", "Invariant NoLateCAS is violated")):
             self.assertFalse(ok(original=bad))
             self.assertFalse(ok(control=bad))
+
+    def test_disabled_symmetry_requires_both_concrete_invariant_witnesses(self):
+        notice = ("diagnostics:\n  - SYMMETRY Servers disabled: shared model-value type "
+                  "includes fixed atoms, exploring unreduced states\n")
+        reduced = TRACE.replace("5 distinct", "4 distinct")
+        config = CONFIG + "SYMMETRY Servers\n"
+
+        def ok(original=reduced, control=TRACE, message=notice, notes="", code=SOURCE):
+            model = dict(config=config, source="", code=SOURCE, migration=message)
+            with patch("controls._stage"), patch("controls.execute", return_value=(0, 0, notes, code)):
+                return symmetry_control(None, None, None, 5, original, failure(), model,
+                                        captured=control, expected=12)
+
+        self.assertTrue(ok())
+        self.assertFalse(ok(message=notice.replace("Servers", "Nodes")))
+        self.assertFalse(ok(message=notice + "  - missing predicate\n"))
+        self.assertFalse(ok(message=notice + notice))
+        self.assertFalse(ok(notes=notice))
+        self.assertFalse(ok(control=reduced))
+        self.assertFalse(ok(code=SOURCE + "\n"))
+        for bad in (TRACE.replace("delta = 0", "delta = 1"), "Warning: bad\n" + TRACE,
+                    TRACE.replace("NoLateCAS", "Other")):
+            self.assertFalse(ok(original=bad))
+            self.assertFalse(ok(control=bad))
