@@ -222,3 +222,89 @@ fn applied_nat_functions_enforce_non_negative_domain_and_refuse_map_ops() {
         refuses(body, CFG);
     }
 }
+
+#[test]
+fn configured_nat_is_enforced_in_membership_subsets_records_and_recursive_functions() {
+    // 1. Plain membership, subsets, record fields, filters, and Print with configured Nat holes.
+    for (definition, setting) in [
+        ("", "Nat = {0, 1, 2, 12}"),
+        ("", "Nat = {0, 2}"),
+        ("Small == {0, 1, 2, 12}", "Nat <- Small"),
+        ("Small == 0..3", "Nat <- Small"),
+    ] {
+        let cfg = format!("{CFG}CONSTANT {setting}\n");
+        for optimize in [true, false] {
+            for inv in [
+                r"x \in Nat",
+                r"{x} \subseteq Nat",
+                r"{x} \in SUBSET Nat",
+                r"[n |-> x] \in [n : Nat]",
+                r"x \in {n \in Nat : TRUE}",
+                r"x \in Nat \ {0}",
+            ] {
+                let bad_val = if setting == "Nat = {0, 2}" { 1 } else { 11 };
+                let body = format!(
+                    "{definition}\nInit == x = {bad_val}\nNext == UNCHANGED x\nInv == {inv}"
+                );
+                let bad = check_report(&body, &cfg, optimize);
+                assert!(
+                    matches!(bad.outcome, Outcome::InvariantViolated { .. }),
+                    "{setting} / {inv}, optimize={optimize}: got {:?}",
+                    bad.outcome
+                );
+                let good =
+                    format!("{definition}\nInit == x = 2\nNext == UNCHANGED x\nInv == {inv}");
+                let ok = check_report(&good, &cfg, optimize);
+                assert_eq!(ok.outcome, Outcome::Ok, "{setting} / {inv}, optimize={optimize}");
+            }
+        }
+    }
+
+    // 2. Reviewer Blocking Finding 2: recursive Nat functions with configured Nat must enforce
+    //    the configured set on every recursive self-call (not just n >= 0).
+    for (label, nat_cfg, body) in [
+        (
+            "contiguous_0_2_overflow",
+            "Nat = {0, 1, 2}",
+            "g[n \\in Nat] == IF n >= 2 THEN 1 ELSE g[n + 2]\nInit == x = 0\nNext == UNCHANGED x\nInv == g[1] = 1",
+        ),
+        (
+            "hole_0_2_step_to_1",
+            "Nat = {0, 2}",
+            "g[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 1]\nInit == x = 0\nNext == UNCHANGED x\nInv == g[2] = 1",
+        ),
+        (
+            "offset_1_2_step_to_0",
+            "Nat = {1, 2}",
+            "g[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 1]\nInit == x = 0\nNext == UNCHANGED x\nInv == g[1] = 1",
+        ),
+        (
+            "named_hole_override",
+            "Nat <- Small",
+            "Small == {0, 2}\ng[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 1]\nInit == x = 0\nNext == UNCHANGED x\nInv == g[2] = 1",
+        ),
+    ] {
+        let cfg = format!("{CFG}CONSTANT {nat_cfg}\n");
+        for optimize in [true, false] {
+            let rep = check_report(body, &cfg, optimize);
+            assert!(
+                matches!(rep.outcome, Outcome::Error { .. }),
+                "{label} (optimize={optimize}): expected domain error, got {:?}",
+                rep.outcome
+            );
+        }
+    }
+
+    // In-domain recursive calls on configured Nat still pass.
+    let in_dom_cfg = format!("{CFG}CONSTANT Nat = {{0, 2}}\n");
+    let in_dom_body = "g[n \\in Nat] == IF n <= 0 THEN 1 ELSE g[n - 2] + 1\nInit == x = 0\nNext == UNCHANGED x\nInv == g[2] = 2";
+    for optimize in [true, false] {
+        let rep = check_report(in_dom_body, &in_dom_cfg, optimize);
+        assert_eq!(rep.outcome, Outcome::Ok, "optimize={optimize}");
+        assert_eq!(rep.distinct, 1, "optimize={optimize}");
+    }
+
+    // Configured Int override must fail closed rather than treating `x \in Int` as unconditionally true.
+    let int_cfg = format!("{CFG}CONSTANT Int = {{0, 1}}\n");
+    refuses("Init == x = 5\nNext == UNCHANGED x\nInv == x \\in Int", &int_cfg);
+}

@@ -1363,7 +1363,7 @@ impl<'a> Emitter<'a> {
     /// Whether the set `expr` is built from `Nat`, here or in a definition it names.
     fn built_from_nat(&self, expr: &Expr, seen: &mut HashSet<String>) -> bool {
         match &expr.kind {
-            ExprKind::NatSet => return self.env.nat_override.is_none(),
+            ExprKind::NatSet => return self.finite_nat_set().is_none(),
             ExprKind::Ident(name) => {
                 let name = self.env.cfg_overrides.get(name).unwrap_or(name);
                 return seen.insert(name.clone())
@@ -1422,7 +1422,7 @@ impl<'a> Emitter<'a> {
 
         match &expr.kind {
             ExprKind::BoolSet => matches!(eff_ty, Ty::Bool),
-            ExprKind::IntSet => matches!(eff_ty, Ty::Int),
+            ExprKind::IntSet => !self.configured_int() && matches!(eff_ty, Ty::Int),
             ExprKind::StrSet => matches!(eff_ty, Ty::Str),
             ExprKind::NatSet => match &self.env.nat_override {
                 Some(ov) => {
@@ -1432,7 +1432,7 @@ impl<'a> Emitter<'a> {
                     };
                     eff_ty == ov_peeled
                 }
-                None => matches!(eff_ty, Ty::Nat),
+                None => !self.configured_nat() && matches!(eff_ty, Ty::Nat),
             },
             ExprKind::Infix(InfixOp::Range, _, _) => {
                 try_range_type(expr, &defs_owned, self.env).as_ref() == Some(eff_ty)
@@ -2012,8 +2012,9 @@ impl<'a> Emitter<'a> {
             .iter()
             .map(|(key, set)| {
                 let ty = match &set.kind {
-                    ExprKind::NatSet if self.env.nat_override.is_none() => Ty::Int,
-                    ExprKind::IntSet | ExprKind::Infix(InfixOp::Range, _, _) => Ty::Int,
+                    ExprKind::NatSet => Ty::Int,
+                    ExprKind::IntSet if !self.configured_int() => Ty::Int,
+                    ExprKind::Infix(InfixOp::Range, _, _) => Ty::Int,
                     ExprKind::BoolSet => Ty::Bool,
                     ExprKind::StrSet => Ty::Str,
                     ExprKind::SetLit(items) => {
@@ -2052,7 +2053,7 @@ impl<'a> Emitter<'a> {
                 "(choose _compatible_field in {false} { false })".to_string()
             } else {
                 match set.kind {
-                    ExprKind::NatSet => format!("{local} >= 0"),
+                    ExprKind::NatSet => self.nat_membership(local),
                     ExprKind::IntSet | ExprKind::BoolSet | ExprKind::StrSet => continue,
                     _ => format!("{local} in {domain}"),
                 }
@@ -2156,7 +2157,7 @@ impl<'a> Emitter<'a> {
             inner.local_tys.insert(name.clone(), Ty::Int);
             let predicate = self.emit_expr(filter, &inner, Some(&Ty::Bool));
             let guard = if matches!(bound.domain.kind, ExprKind::NatSet) {
-                format!("{local} >= 0 && ")
+                format!("{} && ", self.nat_membership(&local))
             } else {
                 String::new()
             };
@@ -2165,16 +2166,17 @@ impl<'a> Emitter<'a> {
 
         // 1. Primitive infinite / built-in TLA+ sets.
         match &rhs.kind {
-            ExprKind::IntSet if eff_ty.is_none_or(Ty::is_int_like) => return "true".into(),
-            ExprKind::NatSet => {
-                if let Some(ov) = &self.env.nat_override {
-                    let s = self.set_expr_for_type(ov);
-                    return format!("({lhs_str} in {s})");
+            ExprKind::IntSet if eff_ty.is_none_or(Ty::is_int_like) => {
+                if self.configured_int() {
+                    return self.unresolved_expr("unsupported Int override in membership".into());
                 }
-                if matches!(eff_ty, Some(Ty::Nat)) {
+                return "true".into();
+            }
+            ExprKind::NatSet => {
+                if matches!(eff_ty, Some(Ty::Nat)) && !self.configured_nat() {
                     return "true".into();
                 }
-                return format!("({lhs_str} >= 0)");
+                return self.nat_membership(lhs_str);
             }
             ExprKind::StrSet if matches!(eff_ty, Some(Ty::Str | Ty::Enum(_))) => {
                 return "true".into();
@@ -9024,32 +9026,63 @@ impl<'a> Emitter<'a> {
         )
     }
 
-    // A configured `Nat <- 0..N` or `Nat = {0, 1, 2}` is a finite set.
-    // An unbounded Nat stays a hole: inventing `0..N` would hide states.
+    fn configured_nat(&self) -> bool {
+        self.env.nat_override.is_some() || self.cfg.constants.iter().any(|c| c.name == "Nat")
+    }
+
+    fn configured_int(&self) -> bool {
+        self.cfg.constants.iter().any(|c| c.name == "Int")
+    }
+
+    // A finite replacement need not be a range. Test the actual set,
+    // including its holes, even inside a record, subset, or hoisted function guard.
+    fn nat_membership(&mut self, value: &str) -> String {
+        if !self.configured_nat() {
+            return format!("({value} >= 0)");
+        }
+        if let Some(set) = self.finite_nat_set() {
+            return format!("({value} in {set})");
+        }
+        self.unresolved_expr("unsupported Nat override in membership".into())
+    }
+
+    // A configured `Nat <- 0..N`, `Nat = {0, 1, 2}`, or `Nat <- Small` (for a finite set literal
+    // `Small`) is a finite set. An unbounded Nat stays a hole: inventing `0..N` would hide states.
     fn finite_nat_set(&self) -> Option<String> {
         if let Some(ov) = &self.env.nat_override {
             return Some(self.set_expr_for_type(ov));
         }
         let assign = self.cfg.constants.iter().find(|c| c.name == "Nat" && c.module.is_none())?;
-        let crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Set(items)) = &assign.kind else {
-            return None;
+        use crate::cfg::{AssignKind, CfgVal};
+        let nums = match &assign.kind {
+            AssignKind::Value(CfgVal::Set(items)) => items
+                .iter()
+                .map(|item| match item {
+                    CfgVal::Int(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            AssignKind::Override(target) => {
+                let def = self.defs.get(target.as_str())?;
+                let ExprKind::SetLit(items) = &def.body.kind else { return None };
+                if !def.params.is_empty() || self.env.cfg_overrides.contains_key(target) {
+                    return None;
+                }
+                items
+                    .iter()
+                    .map(|item| match item.kind {
+                        ExprKind::Int(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            }
+            _ => return None,
         };
-        if items.is_empty() || !items.iter().all(|item| matches!(item, crate::cfg::CfgVal::Int(_)))
-        {
-            return None;
-        }
-        let nums: Vec<String> = items
-            .iter()
-            .map(|item| match item {
-                crate::cfg::CfgVal::Int(n) => n.to_string(),
-                _ => unreachable!(),
-            })
-            .collect();
-        Some(format!("{{{}}}", nums.join(", ")))
+        (!nums.is_empty()).then(|| format!("{{{}}}", nums.join(", ")))
     }
 
     fn is_applied_nat_function(&self, name: &str) -> bool {
-        if self.env.nat_override.is_some() || self.cfg.constants.iter().any(|c| c.name == "Nat") {
+        if self.configured_nat() {
             return false;
         }
         let Some(def) = self.defs.get(name) else { return false };
@@ -10385,11 +10418,9 @@ impl<'a> Emitter<'a> {
                 let value = self.emit_expr(lhs, scope, None);
                 let name = fresh_local_name("_operand", scope);
                 let test = if matches!(rhs.kind, ExprKind::NatSet) {
-                    if let Some(ov) = &self.env.nat_override {
-                        format!("{name} in {}", self.set_expr_for_type(ov))
-                    } else {
-                        format!("{name} >= 0")
-                    }
+                    self.nat_membership(&name)
+                } else if matches!(rhs.kind, ExprKind::IntSet) && self.configured_int() {
+                    return self.unresolved_expr("unsupported Int override inside Print".into());
                 } else {
                     "true".into()
                 };
@@ -10408,6 +10439,9 @@ impl<'a> Emitter<'a> {
             return format!("{{ let _excluded = {value}; {answer} }}");
         }
         if matches!(op, InfixOp::In | InfixOp::NotIn) && matches!(rhs.kind, ExprKind::IntSet) {
+            if self.configured_int() {
+                return self.unresolved_expr("unsupported Int override in membership".into());
+            }
             let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
             let v = fresh_local_name("_int_value", scope);
             let test = format!("{{ let {v} = {value}; {v} >= 0 || {v} < 0 }}");
@@ -10415,20 +10449,15 @@ impl<'a> Emitter<'a> {
         }
         if matches!(op, InfixOp::In | InfixOp::NotIn)
             && matches!(rhs.kind, ExprKind::NatSet)
-            && let Some(ty) = &self.env.nat_override
+            && self.configured_nat()
         {
             let l = self.emit_expr(lhs, scope, Some(&Ty::Int));
-            let set = self.set_expr_for_type(ty);
-            return if matches!(op, InfixOp::NotIn) {
-                format!("!({l} in {set})")
-            } else {
-                format!("({l} in {set})")
-            };
+            let check = self.nat_membership(&l);
+            return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
         }
         if matches!(op, InfixOp::In | InfixOp::NotIn)
             && self.builtin_domain("Nat")
-            && self.env.nat_override.is_none()
-            && !self.cfg.constants.iter().any(|c| c.name == "Nat")
+            && !self.configured_nat()
         {
             let cmp = if matches!(op, InfixOp::In) { ">=" } else { "<" };
             if matches!(rhs.kind, ExprKind::NatSet) {
@@ -10763,10 +10792,13 @@ impl<'a> Emitter<'a> {
         // Subset tests demand the set even when all members are integers.
         if matches!(op, InfixOp::SubsetEq) {
             if matches!(rhs.kind, ExprKind::IntSet) {
+                if self.configured_int() {
+                    return self.unresolved_expr("unsupported Int override in subset".into());
+                }
                 let l = self.emit_set_value(lhs, scope);
                 return format!("all _x in {l} {{ _x >= 0 || _x < 0 }}");
             }
-            if matches!(rhs.kind, ExprKind::NatSet) && self.env.nat_override.is_none() {
+            if matches!(rhs.kind, ExprKind::NatSet) && !self.configured_nat() {
                 let l = self.emit_set_value(lhs, scope);
                 return format!("all _x in {l} {{ _x >= 0 }}");
             }
@@ -11154,10 +11186,7 @@ impl<'a> Emitter<'a> {
                 {
                     let l = self.emit_expr(lhs, scope, None);
                     let s_dom = self.emit_set_value(&args[0], scope);
-                    let len_check = match &self.env.nat_override {
-                        Some(ty) => format!("_zs.keys().len() in {}", ty.render()),
-                        None => "_zs.keys().len() >= 0".into(),
-                    };
+                    let len_check = self.nat_membership("_zs.keys().len()");
                     let check = format!(
                         "{{ let _zs = {l}; _zs.keys() == 0.._zs.keys().len() && {len_check} && all _zk in _zs.keys() {{ _zs[_zk] in {s_dom} }} }}"
                     );
