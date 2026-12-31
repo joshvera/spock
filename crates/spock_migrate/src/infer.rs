@@ -1596,6 +1596,23 @@ fn infer_layout(
     // CHOOSE order match plain String values.
     for ed in env.enums.values_mut() {
         ed.variants.sort_by(|a, b| a.0.cmp(&b.0));
+        ed.variants.dedup_by(|a, b| a.0 == b.0);
+        // Normalization is lossy: e.g. both "(" and ")" become Empty.
+        // Reserve native spellings first, including a literal like "Empty2".
+        let mut used: HashSet<_> = ed.variants.iter().map(|(_, v)| v.clone()).collect();
+        if used.len() != ed.variants.len() {
+            let mut counts = HashMap::new();
+            for (_, ctor) in &mut ed.variants {
+                let count = counts.entry(ctor.clone()).or_insert(0usize);
+                *count += 1;
+                if *count > 1 {
+                    while !used.insert(format!("{ctor}{count}")) {
+                        *count += 1;
+                    }
+                    ctor.push_str(&count.to_string());
+                }
+            }
+        }
     }
 
     // 10c. Detect structurally-polymorphic non-recursive pure operators called with distinct
