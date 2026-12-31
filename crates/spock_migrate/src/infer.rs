@@ -6012,7 +6012,14 @@ fn infer_expr(
                     }
                 }
             }
-            solver.resolve(&bt)
+            // EXCEPT preserves a function's domain, but replacement values
+            // need not belong to the range inferred from its generator. Widen
+            // only the result, leaving the source and explicit TypeOK intact.
+            let mut result = solver.resolve(&bt);
+            if let Ty::Map(_, value) = &mut result {
+                widen_inferred_numbers(value, &env.aliases);
+            }
+            result
         }
         ExprKind::Fairness { action, .. } => {
             // A quantified fairness clause may be the only call that
