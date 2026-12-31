@@ -538,13 +538,56 @@ fn decode_let_instance(def: &OpDef) -> Option<InstanceDef> {
     })
 }
 
+fn stdlib_exported_names(module: &str) -> &'static [&'static str] {
+    match module {
+        "Naturals" => &["Nat"],
+        "Integers" => &["Nat", "Int"],
+        "Reals" => &["Nat", "Int", "Real", "Infinity"],
+        "Sequences" => {
+            &["Seq", "Len", "BSeq", "Cat", "Append", "Head", "Tail", "SubSeq", "SelectSeq"]
+        }
+        "FiniteSets" => &["IsFiniteSet", "Cardinality"],
+        "Bags" => &[
+            "IsABag",
+            "BagToSet",
+            "SetToBag",
+            "BagIn",
+            "EmptyBag",
+            "CopiesIn",
+            "BagUnion",
+            "SubBag",
+            "BagOfAll",
+            "BagCardinality",
+        ],
+        "TLC" => &[
+            "Print",
+            "PrintT",
+            "Assert",
+            "JavaTime",
+            "TLCGet",
+            "TLCSet",
+            "Permutations",
+            "SortSeq",
+            "RandomElement",
+            "Any",
+            "ToString",
+        ],
+        _ => &[],
+    }
+}
+
 /// Refuse any module where an `INSTANCE` alias is declared again while in scope, by anything
 /// (another `INSTANCE`, bound variable, `LAMBDA` or operator parameter, `LET` binding, top-level
-/// definition, `CONSTANT`, or `VARIABLE`, including through `EXTENDS` / unaliased `INSTANCE`).
+/// definition, `CONSTANT`, `VARIABLE`, or imported stdlib operator, including through `EXTENDS`
+/// and unaliased `INSTANCE ... WITH ...`).
 ///
 /// For a top-level alias the scope is the whole module. For a `LET` alias it is the rest of that
 /// `LET` and its body, so two separate `LET`s that both use the same alias remain valid.
-fn check_instance_alias_collisions(module: &TlaModule) -> Result<(), String> {
+fn check_instance_alias_collisions(
+    module: &TlaModule,
+    extra_unaliased_defs: &[String],
+    extra_unaliased_aliases: &[String],
+) -> Result<(), String> {
     fn collide(alias: &str) -> String {
         format!("INSTANCE alias `{alias}` is declared more than once in scope")
     }
@@ -557,8 +600,26 @@ fn check_instance_alias_collisions(module: &TlaModule) -> Result<(), String> {
             return Err(collide(alias));
         }
     }
+    for alias in extra_unaliased_aliases {
+        if !top_aliases.insert(alias.as_str()) {
+            return Err(collide(alias));
+        }
+    }
 
     let mut top_declared: HashSet<&str> = top_aliases.clone();
+    for ext in module
+        .extends
+        .iter()
+        .map(String::as_str)
+        .chain(module.instances.iter().filter(|i| i.alias.is_none()).map(|i| i.module.as_str()))
+    {
+        for &name in stdlib_exported_names(ext) {
+            if top_aliases.contains(name) {
+                return Err(collide(name));
+            }
+            top_declared.insert(name);
+        }
+    }
     for c in &module.constants {
         if top_aliases.contains(c.name.as_str()) {
             return Err(collide(&c.name));
@@ -576,6 +637,12 @@ fn check_instance_alias_collisions(module: &TlaModule) -> Result<(), String> {
             return Err(collide(&d.name));
         }
         top_declared.insert(d.name.as_str());
+    }
+    for name in extra_unaliased_defs {
+        if top_aliases.contains(name.as_str()) {
+            return Err(collide(name));
+        }
+        top_declared.insert(name.as_str());
     }
 
     for inst in &module.instances {
@@ -1039,6 +1106,7 @@ fn expand_let_instances_in_expr(
     parent_consts: &HashSet<String>,
     parent_vars: &HashSet<String>,
     parent_defs: &HashSet<String>,
+    enclosing_aliases: &HashSet<String>,
     loader: &ModuleLoader,
     visited: &mut HashSet<String>,
 ) -> Result<Expr, String> {
@@ -1046,6 +1114,7 @@ fn expand_let_instances_in_expr(
         let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
         let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
         let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
+        let mut let_aliases: HashSet<String> = enclosing_aliases.clone();
         let mut tagged_defs: Vec<(OpDef, bool)> = Vec::new();
         let mut had_instance = false;
 
@@ -1068,6 +1137,7 @@ fn expand_let_instances_in_expr(
                 parent_consts,
                 parent_vars,
                 parent_defs,
+                &let_aliases,
                 loader,
                 visited,
             )?;
@@ -1076,6 +1146,9 @@ fn expand_let_instances_in_expr(
             updated_ld.body = rew_body;
             if let Some(inst) = decode_let_instance(&updated_ld) {
                 had_instance = true;
+                if let Some(alias) = &inst.alias {
+                    let_aliases.insert(alias.clone());
+                }
                 if is_stdlib_module(&inst.module) || !loader.modules.contains_key(&inst.module) {
                     continue;
                 }
@@ -1088,6 +1161,25 @@ fn expand_let_instances_in_expr(
                     parent_defs,
                     true,
                 )?;
+                if inst.alias.is_none() {
+                    for d in &expanded.defs {
+                        if let_aliases.contains(&d.name) {
+                            return Err(format!(
+                                "INSTANCE alias `{}` is declared more than once in scope",
+                                d.name
+                            ));
+                        }
+                    }
+                    for sub_inst in &sub.instances {
+                        if let Some(alias) = &sub_inst.alias
+                            && !let_aliases.insert(alias.clone())
+                        {
+                            return Err(format!(
+                                "INSTANCE alias `{alias}` is declared more than once in scope"
+                            ));
+                        }
+                    }
+                }
                 alias_renames.extend(expanded.alias_renames);
                 param_inst_renames.extend(expanded.param_inst_renames);
                 alias_expr_renames.extend(expanded.alias_expr_renames);
@@ -1113,6 +1205,7 @@ fn expand_let_instances_in_expr(
             parent_consts,
             parent_vars,
             parent_defs,
+            &let_aliases,
             loader,
             visited,
         )?;
@@ -1163,6 +1256,7 @@ fn expand_let_instances_in_expr(
             parent_consts,
             parent_vars,
             parent_defs,
+            enclosing_aliases,
             loader,
             visited,
         ) {
@@ -1192,7 +1286,7 @@ fn expand_aliased_instances_rec(
     loader: &ModuleLoader,
     visited: &mut HashSet<String>,
 ) -> Result<(), String> {
-    check_instance_alias_collisions(merged)?;
+    check_instance_alias_collisions(merged, &[], &[])?;
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
     let parent_vars: HashSet<String> = merged.variables.iter().cloned().collect();
@@ -1201,6 +1295,8 @@ fn expand_aliased_instances_rec(
     let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
     let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
     let mut added_defs: Vec<OpDef> = Vec::new();
+    let mut unaliased_def_names: Vec<String> = Vec::new();
+    let mut unaliased_aliases: Vec<String> = Vec::new();
 
     for inst in &instances {
         if is_stdlib_module(&inst.module) {
@@ -1213,9 +1309,17 @@ fn expand_aliased_instances_rec(
         let sub = load_instance_module(&inst.module, loader, visited)?;
         let expanded =
             expand_single_instance(inst, &sub, &parent_consts, &parent_vars, &parent_defs, false)?;
+        if inst.alias.is_none() {
+            unaliased_def_names.extend(expanded.defs.iter().map(|d| d.name.clone()));
+            unaliased_aliases.extend(sub.instances.iter().filter_map(|i| i.alias.clone()));
+        }
         alias_renames.extend(expanded.alias_renames);
         param_inst_renames.extend(expanded.param_inst_renames);
         added_defs.extend(expanded.defs);
+    }
+
+    if !unaliased_def_names.is_empty() || !unaliased_aliases.is_empty() {
+        check_instance_alias_collisions(merged, &unaliased_def_names, &unaliased_aliases)?;
     }
 
     let empty_expr_renames = HashMap::new();
@@ -1247,12 +1351,15 @@ fn expand_aliased_instances_rec(
 
     // Expand `LET M == INSTANCE Mod [WITH ...] IN ...` bindings in defs and assumptions.
     let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
+    let enclosing_aliases: HashSet<String> =
+        merged.instances.iter().filter_map(|i| i.alias.clone()).chain(unaliased_aliases).collect();
     for d in &mut merged.defs {
         d.body = expand_let_instances_in_expr(
             &d.body,
             &parent_consts,
             &parent_vars,
             &all_parent_defs,
+            &enclosing_aliases,
             loader,
             visited,
         )?;
@@ -1263,6 +1370,7 @@ fn expand_aliased_instances_rec(
             &parent_consts,
             &parent_vars,
             &all_parent_defs,
+            &enclosing_aliases,
             loader,
             visited,
         )?;

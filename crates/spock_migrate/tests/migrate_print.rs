@@ -723,12 +723,235 @@ Inv == T!Assert(FALSE, "e")
 ====
 "#,
         ),
+        (
+            "G06aUnaliasedInstWithTlc",
+            "T",
+            r#"---- MODULE G06aUnaliasedInstWithTlc ----
+EXTENDS Integers
+T == INSTANCE TLC
+INSTANCE HelperWithVal WITH c <- 1
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!Assert(TRUE, "ok")
+====
+"#,
+        ),
+        (
+            "G06aUnaliasedInstWithMod",
+            "T",
+            r#"---- MODULE G06aUnaliasedInstWithMod ----
+EXTENDS Integers
+T == INSTANCE ModA
+INSTANCE HelperWithVal WITH c <- 1
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == T!Val = 1
+====
+"#,
+        ),
+        (
+            "G06bUnaliasedInstWithAlias",
+            "M",
+            r#"---- MODULE G06bUnaliasedInstWithAlias ----
+EXTENDS Integers
+M == INSTANCE ModA
+INSTANCE HelperInstWith WITH c <- 2
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Check
+====
+"#,
+        ),
+        (
+            "G13AliasSameAsStdlibHead",
+            "Head",
+            r#"---- MODULE G13AliasSameAsStdlibHead ----
+EXTENDS Integers, Sequences
+Head == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == Head!Val = 1
+====
+"#,
+        ),
     ] {
+        std::fs::write(
+            dir.join("HelperWithVal.tla"),
+            "---- MODULE HelperWithVal ----\nCONSTANT c\nT == c\n====\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("HelperInstWith.tla"),
+            "---- MODULE HelperInstWith ----\nCONSTANT c\nM == INSTANCE ModB\nCheck == M!Val = c\n====\n",
+        )
+        .unwrap();
         let p = dir.join(format!("{name}.tla"));
         std::fs::write(&p, src).unwrap();
         let err = spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default())
             .expect_err(&format!("expected alias collision error for {name}"));
         assert!(err.contains(alias), "{name}: expected error naming `{alias}`, got: {err}");
+    }
+
+    // Review 4 Finding 1 (G01-G05): LET definitions placed before the alias they reference or
+    // collide with must be refused, both with `INSTANCE TLC` and with user modules (`ModA`).
+    std::fs::write(dir.join("UserNoVal.tla"), "---- MODULE UserNoVal ----\nOther == 9\n====\n")
+        .unwrap();
+    for (name, expected, src) in [
+        (
+            "G01Tlc",
+            "T!Assert",
+            r#"---- MODULE G01Tlc ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET F(T) == T!Assert(TRUE, "ok")
+           T == INSTANCE TLC
+       IN F(1)
+====
+"#,
+        ),
+        (
+            "G02Tlc",
+            "T!Assert",
+            r#"---- MODULE G02Tlc ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == (\A T \in {1} : T!Assert(TRUE, "ok"))
+           T == INSTANCE TLC
+       IN a
+====
+"#,
+        ),
+        (
+            "G03Tlc",
+            "T!Assert",
+            r#"---- MODULE G03Tlc ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == (LET T == 1 IN T!Assert(TRUE, "ok"))
+           T == INSTANCE TLC
+       IN a
+====
+"#,
+        ),
+        (
+            "G04Tlc",
+            "T!Assert",
+            r#"---- MODULE G04Tlc ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == (LET T == INSTANCE UserNoVal IN T!Assert(TRUE, "ok"))
+           T == INSTANCE TLC
+       IN a
+====
+"#,
+        ),
+        (
+            "G05Tlc",
+            "T!Assert",
+            r#"---- MODULE G05Tlc ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == T!Assert(FALSE, "e")
+           T == INSTANCE TLC
+       IN a
+====
+"#,
+        ),
+        (
+            "G01User",
+            "M!Val",
+            r#"---- MODULE G01User ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET F(M) == M!Val
+           M == INSTANCE ModA
+       IN F(1) = 1
+====
+"#,
+        ),
+        (
+            "G02User",
+            "M!Val",
+            r#"---- MODULE G02User ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == (\A M \in {1} : M!Val = 1)
+           M == INSTANCE ModA
+       IN a
+====
+"#,
+        ),
+        (
+            "G03User",
+            "M!Val",
+            r#"---- MODULE G03User ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == (LET M == 1 IN M!Val = 1)
+           M == INSTANCE ModA
+       IN a
+====
+"#,
+        ),
+        (
+            "G04User",
+            "M!Val",
+            r#"---- MODULE G04User ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == (LET M == INSTANCE UserNoVal IN M!Val = 1)
+           M == INSTANCE ModA
+       IN a
+====
+"#,
+        ),
+        (
+            "G05User",
+            "M!Val",
+            r#"---- MODULE G05User ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET a == M!Val
+           M == INSTANCE ModA
+       IN a = 1
+====
+"#,
+        ),
+    ] {
+        let p = dir.join(format!("{name}.tla"));
+        std::fs::write(&p, src).unwrap();
+        let res =
+            spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default()).unwrap();
+        assert!(
+            res.typecheck_errors.iter().any(|e| e.contains(expected)),
+            "{name}: expected refusal naming `{expected}`, got {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
