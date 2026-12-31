@@ -8921,6 +8921,24 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Except { base, updates } => self.emit_except(base, updates, scope, expected),
             ExprKind::ModuleRef { prefix, op } => self.emit_module_ref(prefix, op, scope, expected),
+            // A literal action subscript is unchanged under any successor,
+            // including a partial witness inside ENABLED. The action must
+            // still be evaluated first, since it can fail when demanded.
+            ExprKind::Stutter { no_stutter, action, vars }
+                if scope.in_state_method
+                    && !scope.in_step_prop
+                    && matches!(
+                        vars.kind,
+                        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Str(_)
+                    ) =>
+            {
+                let value = self.emit_expr(action, scope, Some(&Ty::Bool));
+                if *no_stutter {
+                    format!("(({value}) && false)")
+                } else {
+                    format!("(({value}) || true)")
+                }
+            }
             // Inside a predicate on a complete successor, [A]_v and
             // <<A>>_v use short-circuit Boolean semantics, not new choices.
             ExprKind::Stutter { no_stutter, action, vars }
@@ -13067,6 +13085,16 @@ impl<'a> Emitter<'a> {
                             )
                         {
                             let result = self.emit_expr(&def.body, scope, expected);
+                            // An ASSUME has no state receiver. An ignored
+                            // declared state variable is already known to
+                            // exist and must not become an unbound argument
+                            // in a synthetic branch. Still reject unknowns.
+                            if !scope.in_state_method && args.iter().all(|a| {
+                                matches!(&a.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str())
+                                    && !scope.locals.contains_key(n))
+                            }) {
+                                return result;
+                            }
                             return format!("(if true {{ {result} }} else {{ {call} }})");
                         }
                         return call;
