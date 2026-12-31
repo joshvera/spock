@@ -117,3 +117,45 @@ Good == a < b
         assert_eq!(report.distinct as u64, 6);
     }
 }
+
+#[test]
+fn configured_init_can_bind_fields_through_named_conjunctions() {
+    let module = r"---- MODULE Nested ----
+EXTENDS Naturals, TLAPS
+VARIABLES x, y
+Inputs == x \in 0..2 /\ y \in 0..2
+Safe == y <= x
+Weak == Inputs /\ Safe
+Seed == Weak
+Strong == Seed /\ x # 0 /\ y < x
+Step == UNCHANGED <<x,y>>
+Bad == x = y
+THEOREM Closed == Strong /\ Step => Strong'
+    BY SMT DEF Inputs, Safe, Weak, Seed, Strong, Step
+====";
+    for optimize in [true, false] {
+        for (root, count) in [("Strong", 3), ("Weak", 6)] {
+            let cfg = format!("INIT {root}\nNEXT Step\nINVARIANT {root}\n");
+            let out =
+                migrate_str(module, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let program = spock_types::load("nested.spock", &out.code, None).unwrap();
+            let report = check(&program, &Options::exact());
+            assert_eq!(report.outcome, Outcome::Ok, "{}", out.code);
+            assert_eq!(report.distinct, count);
+            assert_eq!(report.generated, count * 2);
+        }
+        let out = migrate_str(
+            module,
+            Some("INIT Strong NEXT Step INVARIANT Bad"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        let program = spock_types::load("nested.spock", &out.code, None).unwrap();
+        let report = check(&program, &Options::exact());
+        assert!(
+            matches!(report.outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 1)
+        );
+    }
+}

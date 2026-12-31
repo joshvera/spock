@@ -4441,7 +4441,7 @@ impl<'a> Emitter<'a> {
                     || n.ends_with("_Init")
                     || n.ends_with("Init")
                     || n.starts_with("Init")
-                    || self.init_expr_binds_var(&tdef.body))
+                    || self.init_conjunction_binds_var(&tdef.body))
             {
                 self.expand_init_conjuncts_depth(&tdef.body, out, depth + 1);
             } else if let ExprKind::Apply { callee, args } = &c.kind
@@ -4516,6 +4516,33 @@ impl<'a> Emitter<'a> {
             ));
         }
         Some(clauses)
+    }
+
+    // An inductive check can start from an invariant whose state domains
+    // are supplied by another named conjunct. Follow aliases and conjunctions
+    // only. A reference under a negation or implication is a test, not a binder.
+    fn init_conjunction_binds_var(&self, expr: &Expr) -> bool {
+        if self.init_expr_binds_var(expr) {
+            return true;
+        }
+        let mut pending = vec![expr];
+        let mut seen = HashSet::new();
+        while let Some(body) = pending.pop() {
+            for clause in split_conjuncts(body) {
+                if let ExprKind::Ident(name) = &clause.kind
+                    && let Some(def) = self.defs.get(name.as_str())
+                    && def.params.is_empty()
+                    && !def.is_recursive
+                    && seen.insert(name.as_str())
+                {
+                    if self.init_expr_binds_var(&def.body) {
+                        return true;
+                    }
+                    pending.push(&def.body);
+                }
+            }
+        }
+        false
     }
 
     fn init_expr_binds_var(&self, expr: &Expr) -> bool {
