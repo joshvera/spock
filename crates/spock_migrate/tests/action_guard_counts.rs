@@ -120,3 +120,40 @@ fn selected_case_guard_counts_overlapping_arms_only_in_action_position() {
     guard(r"(CASE FALSE -> 1 \div 0 = 1 [] OTHER -> TRUE \/ TRUE)", Some(5));
     guard(r"(CASE TRUE -> TRUE \/ (1 \div 0 = 1) [] OTHER -> TRUE)", None);
 }
+
+#[test]
+fn importing_integers_does_not_make_a_set_parameter_infinite() {
+    for (test, generated) in [(r"i >= x", Some(5)), (r"1 \div (2 - i) = 1", None)] {
+        let source = format!(
+            r"---- MODULE Finite ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Advance(S) == /\ \E i \in S : {test}
+              /\ x' = 1
+Next == Advance({{1, 2}})
+===="
+        );
+        for optimize in [true, false] {
+            let output = migrate_str(
+                &source,
+                Some("INIT Init\nNEXT Next\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(output.typecheck_errors.is_empty(), "{}", output.code);
+            let program = spock_types::load("parameter.spock", &output.code, None).unwrap();
+            let result = check(&program, &Options::exact());
+            if let Some(count) = generated {
+                assert_eq!((result.distinct, result.generated), (2, count), "{}", output.code);
+                assert_eq!(result.outcome, Outcome::Ok);
+            } else {
+                assert!(
+                    matches!(result.outcome, Outcome::Error { ref message, .. } if message.contains("zero")),
+                    "{:?}",
+                    result.outcome
+                );
+            }
+        }
+    }
+}

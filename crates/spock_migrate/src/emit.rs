@@ -9210,7 +9210,8 @@ impl<'a> Emitter<'a> {
             && !self.env.consts.contains_key(name)
             && (name == "STRING"
                 || self.module.extends.iter().any(|m| {
-                    matches!(m.as_str(), "Integers" | "Reals") || (name == "Nat" && m == "Naturals")
+                    matches!(name, "Nat" | "Int") && matches!(m.as_str(), "Integers" | "Reals")
+                        || (name == "Nat" && m == "Naturals")
                 }))
     }
 
