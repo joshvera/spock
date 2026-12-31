@@ -316,7 +316,7 @@ T == INSTANCE TLC
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
-Inv == T!Print(T!TLCGet(1), TRUE)
+Inv == T!TLCGet(1) = 0
 ===="#,
         ),
         (
