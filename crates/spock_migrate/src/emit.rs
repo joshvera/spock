@@ -560,7 +560,7 @@ fn emit_layout(
             || env.vars.values().any(|ty| matches!(ty, Ty::Str | Ty::Struct(_))));
     let mixed_state = !env.atom_types.is_empty()
         && env.vars.values().any(|ty| {
-            matches!(ty, Ty::Str | Ty::Atom(_))
+            matches!(ty, Ty::Str | Ty::Atom(_) | Ty::Tuple(_))
                 || matches!(ty, Ty::Map(_, v) if matches!(&**v, Ty::Str | Ty::Int | Ty::Atom(_)))
         });
     if !typecheck_errors.is_empty()
@@ -7156,7 +7156,25 @@ impl<'a> Emitter<'a> {
         if let Some(Ty::Sum(sn)) = expected
             && !matches!(expr.kind, ExprKind::If { .. } | ExprKind::Case { .. })
         {
-            let gty = self.guess_expr_ty(expr, scope).or_else(|| scalar_syntax(expr));
+            let gty =
+                self.guess_expr_ty(expr, scope).or_else(|| scalar_syntax(expr)).or_else(|| {
+                    // An unambiguous raw string can identify the tuple variant
+                    // even when context-free tuple inference declines to guess.
+                    let ExprKind::TupleLit(parts) = &expr.kind else {
+                        return None;
+                    };
+                    if !self.env.enums.is_empty()
+                        || !self.env.str_atom_members.is_empty()
+                        || parts.len() < 2
+                    {
+                        return None;
+                    }
+                    parts
+                        .iter()
+                        .map(|p| self.guess_expr_ty(p, scope).or_else(|| scalar_syntax(p)))
+                        .collect::<Option<Vec<_>>>()
+                        .map(Ty::Tuple)
+                });
             if let Some(Ty::Sum(s2)) = &gty
                 && s2 != sn
                 && let Some(sd2) = self.env.sums.get(s2)

@@ -987,9 +987,26 @@ impl Solver {
             {
                 Ty::Tuple(ts.clone())
             }
-            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-                Ty::Tuple(xs.iter().zip(ys).map(|(x, y)| self.unify(x, y)).collect())
-            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => Ty::Tuple(
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| {
+                        // On retry, let calls supply the key type across the
+                        // pass-1 reset before accepting a string default.
+                        if !self.string_enums
+                            && self.pass < 2
+                            && matches!(
+                                (self.resolve_head(x), self.resolve_head(y)),
+                                (Ty::Var(_), Ty::Str) | (Ty::Str, Ty::Var(_))
+                            )
+                        {
+                            x.clone()
+                        } else {
+                            self.unify(x, y)
+                        }
+                    })
+                    .collect(),
+            ),
             // In TLA+, tuples of different lengths (e.g. `<<TRUE, FALSE>>` and `<<TRUE, FALSE, TRUE>>`)
             // or a tuple unified with `Seq<T>` are homogeneous sequences `Seq<T>`!
             (Ty::Tuple(xs), Ty::Tuple(ys)) if !xs.is_empty() && !ys.is_empty() => {
@@ -4202,6 +4219,36 @@ fn infer_expr(
                 InfixOp::Eq | InfixOp::Neq => {
                     let lr = solver.resolve(&lt);
                     let rr = solver.resolve(&rt);
+                    // Assigning one variant must not widen its producer.
+                    if !solver.string_enums
+                        && let Ty::Sum(name) = &lr
+                        && matches!(&rr, Ty::Tuple(_))
+                        && env.find_sum_variant(name, &rr).is_some()
+                    {
+                        return Ty::Bool;
+                    }
+                    // A string and an atom in the same tuple position prove
+                    // the two representations are disjoint, even for equal spellings.
+                    if !solver.string_enums
+                        && matches!(op, InfixOp::Eq)
+                        && let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
+                        && let ExprKind::Ident(n) = &inner.kind
+                        && var_set.contains(n.as_str())
+                        && !locals.contains_key(n)
+                        && !env.typeok_covered_vars.contains(n)
+                        && let Ty::Var(id) = &lt
+                        && let (Ty::Tuple(xs), Ty::Tuple(ys)) = (&lr, &rr)
+                        && xs.len() == ys.len()
+                        && !ty_has_var(&lr)
+                        && !ty_has_var(&rr)
+                        && xs.iter().zip(ys).any(|(x, y)| {
+                            matches!((x, y), (Ty::Str, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str))
+                        })
+                    {
+                        let sum = find_or_create_sum_type(&lr, &rr, "state", env);
+                        solver.bind(*id, sum);
+                        return Ty::Bool;
+                    }
                     // A helper can produce an optional model value even when
                     // TypeOK requires a plain value. Keep the sentinel in the
                     // successor map so the invariant can reject it.
@@ -4379,6 +4426,14 @@ fn infer_expr(
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;
                         }
+                    }
+                    if !solver.string_enums
+                        && let (Ty::Sum(name), Ty::Set(et)) =
+                            (solver.resolve_head(&lt), solver.resolve(&rt))
+                        && matches!(et.as_ref(), Ty::Tuple(_))
+                        && env.find_sum_variant(&name, &et).is_some()
+                    {
+                        return Ty::Bool;
                     }
                     // Testing an optional value for membership in a set
                     // of its payloads does not make that set optional.
