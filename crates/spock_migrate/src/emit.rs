@@ -10111,6 +10111,28 @@ impl<'a> Emitter<'a> {
         {
             return matches!(op, InfixOp::NotIn).to_string();
         }
+        // A configured string can be tested against a named domain stored
+        // as an enum. Compare the original literals, including their case,
+        // so an unrecognized value still fails the source assumption.
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && let ExprKind::Ident(name) = &rhs.kind
+            && !scope.locals.contains_key(name)
+            && matches!(self.env.set_def_types.get(name), Some(Ty::Enum(_)))
+            && let Some(def) = self.defs.get(name.as_str())
+            && def.params.is_empty()
+            && let ExprKind::SetLit(items) = &def.body.kind
+            && items.iter().all(|v| matches!(v.kind, ExprKind::Str(_)))
+            && matches!(self.guess_expr_ty(lhs, scope), Some(Ty::Str))
+        {
+            let value = self.emit_expr(lhs, scope, Some(&Ty::Str));
+            let strings = items
+                .iter()
+                .map(|v| self.emit_expr(v, scope, Some(&Ty::Str)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let check = format!("(({value}) in {{{strings}}})");
+            return if matches!(op, InfixOp::NotIn) { format!("!{check}") } else { check };
+        }
         if let Some(comparison) = self.model_comparison(op, lhs, rhs, scope) {
             return comparison;
         }
