@@ -139,6 +139,21 @@ fn dot(
     Ok((g, labels))
 }
 
+// TLC's DOT lists retained edges only. The engine also knows whether a raw
+// successor was discarded by a constraint when deciding a deadlock. Compare
+// sinks on the two retained graphs, leaving actual checker verdicts separate.
+fn retained_topology(g: &mut ExploredGraph, reference: &ExploredGraph) -> IsoResult {
+    g.deadlock_states = g
+        .succs
+        .iter()
+        .enumerate()
+        .filter(|(_, edges)| edges.is_empty())
+        .map(|(i, _)| i as u32)
+        .collect();
+    g.deadlocks = g.deadlock_states.len() as u64;
+    check_isomorphism(g, reference, None)
+}
+
 fn compare() -> Result<Json, String> {
     let expected =
         env::args().nth(1).and_then(|x| x.parse::<usize>().ok()).ok_or("missing count")?;
@@ -153,7 +168,7 @@ fn compare() -> Result<Json, String> {
     let log = fs::read_to_string("migration.log").map_err(|e| e.to_string())?;
     let (strings, sentinel) = values::metadata(&log)?;
     let opts = GraphOptions { max_states: limit, ..GraphOptions::default() };
-    let g = explore_graph(&p, &opts)?;
+    let mut g = explore_graph(&p, &opts)?;
     if g.truncated
         || g.stopped_reason.is_some()
         || !g.assumptions_failed.is_empty()
@@ -197,7 +212,7 @@ fn compare() -> Result<Json, String> {
     let status = if verified {
         "labelled-isomorphism"
     } else {
-        match check_isomorphism(&g, &reference, None) {
+        match retained_topology(&mut g, &reference) {
             IsoResult::Isomorphic { .. } => "topology-only",
             IsoResult::NotIsomorphic => "different-graph",
             IsoResult::Unknown(_) => "undecided",
@@ -300,6 +315,19 @@ mod tests {
         names.observe(&record("x = [on_call |-> 3, kind |-> 4]"));
         assert!(names.resolve("on_call").is_err());
         assert!(names.resolve("kind").is_err());
+    }
+
+    #[test]
+    fn discarded_successors_do_not_change_retained_topology() {
+        let text = graph(&[(1, 2)]);
+        let (reference, _) = dot(text.as_bytes(), &["x"], 2).unwrap();
+        let (mut spock, _) = dot(text.as_bytes(), &["x"], 2).unwrap();
+        assert_eq!(reference.deadlocks, 1);
+        spock.deadlocks = 0;
+        spock.deadlock_states.clear();
+        assert!(matches!(retained_topology(&mut spock, &reference), IsoResult::Isomorphic { .. }));
+        spock.succs[1].push(1);
+        assert!(matches!(retained_topology(&mut spock, &reference), IsoResult::NotIsomorphic));
     }
 
     #[test]
