@@ -11824,7 +11824,24 @@ impl<'a> Emitter<'a> {
                         "({s_recv}.slice(0, ({i}) - 1) ++ {s_recv}.slice({i}, {s_recv}.len()))"
                     );
                 }
-                "FoldFunction" if args.len() == 3 && !self.defs.contains_key("FoldFunction") => {
+                "SumSet" if builtin && args.len() == 1 => {
+                    let [op, base, set] = integer_sum_args(&args[0]);
+                    return self.emit_fold_set(&op, &base, &set, scope, Some(&Ty::Int));
+                }
+                "FoldFunction" | "SumFunction"
+                    if (fname == "FoldFunction"
+                        && args.len() == 3
+                        && !self.defs.contains_key("FoldFunction"))
+                        || (fname == "SumFunction" && builtin && args.len() == 1) =>
+                {
+                    // SumFunction visits every key, even when values repeat.
+                    let sum;
+                    let args = if fname == "SumFunction" {
+                        sum = integer_sum_args(&args[0]);
+                        &sum[..]
+                    } else {
+                        args
+                    };
                     // `FoldFunction(op, base, f)`: fold `op` over values of map or seq `f`!
                     let base = self.emit_expr(&args[1], scope, None);
                     let f = self.emit_expr(&args[2], scope, None);
@@ -13788,6 +13805,9 @@ impl<'a> Emitter<'a> {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     let builtin = self.is_builtin_call(fname) && !scope.locals.contains_key(fname);
                     match fname.as_str() {
+                        "SumSet" | "SumFunction" if builtin && args.len() == 1 => {
+                            return Some(Ty::Int);
+                        }
                         "SetToBag" if builtin && args.len() == 1 => {
                             if let Some(Ty::Set(item)) = self.guess_expr_ty(&args[0], scope) {
                                 return Some(Ty::Map(item, Box::new(Ty::Int)));
@@ -15056,6 +15076,19 @@ fn contains_action_case(e: &Expr, env: &TypeEnv) -> bool {
         }
         _ => false,
     }
+}
+
+/// The integer specializations in FiniteSetsExt and Functions both start at zero.
+/// Use lexical formals instead of resolving a user operator named Add.
+fn integer_sum_args(domain: &Expr) -> [Expr; 3] {
+    let span = domain.span;
+    let term = |name: &str| Box::new(Expr::new(ExprKind::Ident(name.into()), span));
+    let add = ExprKind::Infix(InfixOp::Add, term("$a"), term("$b"));
+    let lambda = ExprKind::Lambda {
+        params: vec!["$a".into(), "$b".into()],
+        body: Box::new(Expr::new(add, span)),
+    };
+    [Expr::new(lambda, span), Expr::new(ExprKind::Int(0), span), domain.clone()]
 }
 
 fn fresh_local_name(raw: &str, scope: &Scope) -> String {

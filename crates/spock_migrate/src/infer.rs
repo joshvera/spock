@@ -4320,6 +4320,11 @@ fn infer_expr(
                     && !env.consts.contains_key(fname)
                     && !env.vars.contains_key(fname);
                 match fname.as_str() {
+                    "SumSet" if builtin && arg_tys.len() == 1 => {
+                        solver.unify(&arg_tys[0], &Ty::Set(Box::new(Ty::Int)));
+                        return Ty::Int;
+                    }
+                    "SumFunction" if builtin && arg_tys.len() == 1 => return Ty::Int,
                     "Len" | "Cardinality" if builtin => {
                         if fname == "Len" && arg_tys.len() == 1 {
                             let e = solver.fresh();
