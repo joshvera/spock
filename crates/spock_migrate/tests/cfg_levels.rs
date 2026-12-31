@@ -159,3 +159,21 @@ fn temporal_modalities_respect_scoped_operands() {
             .unwrap_or_else(|err| panic!("{body}: {err}"));
     }
 }
+
+#[test]
+fn configured_invariants_must_not_read_a_successor() {
+    let cfg = "INIT Init NEXT Next INVARIANT Inv";
+    for body in ["UNCHANGED x", "Next", "Keep(x)", "TRUE \\/ x' = 1", "Alias"] {
+        let src = MODEL.replace(
+            "====",
+            &format!("Keep(y) == UNCHANGED y\nAlias == Keep(x)\nInv == {body}\n===="),
+        );
+        let err = migrate_str(&src, Some(cfg), &MigrateOptions::default()).unwrap_err();
+        assert!(err.contains("INVARIANT Inv") && err.contains("state predicate"), "{body}: {err}");
+    }
+    for body in ["ENABLED Next", "Can(Next)", "x = 0"] {
+        let src = MODEL.replace("====", &format!("Can(a) == ENABLED a\nInv == {body}\n===="));
+        migrate_str(&src, Some(cfg), &MigrateOptions::default())
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+}

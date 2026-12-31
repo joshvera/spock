@@ -182,6 +182,16 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
         }
     }
     let mut levels = PropertyLevels { module, cache: HashMap::new() };
+    // A state invariant has no successor. In particular, an UNCHANGED
+    // operand must never silently reduce to true in a one-state scope.
+    for name in &cfg.invariants {
+        let action = levels
+            .operator(name, Vec::new())
+            .map_err(|msg| format!("INVARIANT {name} in .cfg: {msg} for an action operand"))?;
+        if action {
+            return Err(format!("INVARIANT {name} in .cfg must be a state predicate"));
+        }
+    }
     for name in &cfg.properties {
         levels
             .operator(name, Vec::new())
