@@ -5389,6 +5389,7 @@ fn infer_expr(
                         && !ty_has_var(&rr)
                         && xs.iter().zip(ys).all(|(x, y)| {
                             x == y
+                                || (x.is_int_like() && y.is_int_like())
                                 || (matches!(x, Ty::Str) && is_untyped_atom(y, env))
                                 || (is_untyped_atom(x, env) && matches!(y, Ty::Str))
                         })
