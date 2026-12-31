@@ -449,7 +449,10 @@ impl ModuleLoader {
             check_source_name(name, &origins)?;
         }
         for entry in &cfg.constants {
-            if entry.module.is_none() {
+            if entry.module.is_none()
+                || (entry.module.as_deref() == Some(root)
+                    && matches!(entry.kind, crate::cfg::AssignKind::Override(_)))
+            {
                 check_source_name(&entry.name, &origins)?;
             }
             if let crate::cfg::AssignKind::Override(target) = &entry.kind {
@@ -463,7 +466,36 @@ impl ModuleLoader {
     fn graph(&self, root: &str) -> Result<Vec<TlaModule>, String> {
         let mut ordered = Vec::new();
         let private = self.check_flattened_names(root)?;
-        self.visit(root, &private, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
+        let mut merged = HashSet::new();
+        self.visit(root, &private, &mut HashSet::new(), &mut merged, &mut ordered)?;
+        // Ordinary imports already supplied the unqualified definitions.
+        // A later WITH expansion would silently reuse them even if it binds
+        // the formals differently. Only identity substitutions are redundant.
+        for inst in ordered.iter().flat_map(|m| &m.instances) {
+            if inst.alias.is_some() || !merged.contains(&inst.module) {
+                continue;
+            }
+            for (formal, actual) in &inst.substitutions {
+                // The same spelling in two modules need not refer to the same
+                // declaration. A shared EXTENDS ancestor occurs only once here.
+                let shared = matches!(&actual.kind, ExprKind::Ident(name) if name == formal)
+                    && ordered
+                        .iter()
+                        .filter(|m| {
+                            m.constants.iter().any(|c| c.name == *formal)
+                                || m.variables.contains(formal)
+                                || m.defs.iter().any(|d| d.name == *formal)
+                        })
+                        .count()
+                        == 1;
+                if !shared {
+                    return Err(format!(
+                        "ambiguous unaliased INSTANCE of {} for {formal}",
+                        inst.module
+                    ));
+                }
+            }
+        }
         Ok(ordered)
     }
 
@@ -471,23 +503,34 @@ impl ModuleLoader {
     // including WITH imports whose bodies will only be expanded later. A public
     // path through a diamond wins over a LOCAL path to the same declaration.
     fn check_flattened_names(&self, root: &str) -> Result<HashSet<String>, String> {
-        let mut public = BTreeMap::new();
-        let mut todo = vec![(root, true)];
-        while let Some((id, exported)) = todo.pop() {
-            if is_stdlib_module(id) || public.get(id).is_some_and(|&old| old || !exported) {
+        // The strongest path wins. EXTENDS keeps the module's declarations,
+        // INSTANCE binds its formals (even without WITH), and LOCAL INSTANCE
+        // also hides its definitions from subsequent importers.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Reach {
+            Private,
+            Instanced,
+            Extended,
+        }
+        let mut paths = BTreeMap::new();
+        let mut todo = vec![(root, Reach::Extended)];
+        while let Some((id, reach)) = todo.pop() {
+            if is_stdlib_module(id) || paths.get(id).is_some_and(|&old| old >= reach) {
                 continue;
             }
-            public.insert(id, exported);
+            paths.insert(id, reach);
             let module = self.get(id)?;
-            todo.extend(module.extends.iter().map(|name| (name.as_str(), exported)));
+            todo.extend(module.extends.iter().map(|name| (name.as_str(), reach)));
             for inst in module.instances.iter().filter(|i| i.alias.is_none()) {
-                todo.push((&inst.module, exported && !inst.is_local));
+                let edge = if inst.is_local { Reach::Private } else { Reach::Instanced };
+                todo.push((&inst.module, reach.min(edge)));
             }
         }
 
         let mut declarations = HashMap::new();
         let mut private = HashSet::new();
-        for (id, exported) in public {
+        for (id, reach) in paths {
+            let exported = reach != Reach::Private;
             let module = self.get(id)?;
             if !exported {
                 private.insert(id.to_owned());
@@ -498,7 +541,7 @@ impl ModuleLoader {
                 .filter(|d| d.is_local || !exported)
                 .map(|d| d.name.as_str())
                 .collect();
-            for name in collect_top_declared_names(module).into_keys() {
+            for name in collect_top_declared_names(module, reach == Reach::Extended).into_keys() {
                 let local = locals.contains(name.as_str());
                 if let Some((other, other_local)) = declarations.insert(name.clone(), (id, local))
                     && (local || other_local)
@@ -1091,13 +1134,24 @@ fn check_source_name(name: &str, origins: &HashMap<String, String>) -> Result<()
 fn check_source_refs(expr: &Expr, origins: &HashMap<String, String>) -> Result<(), String> {
     match &expr.kind {
         ExprKind::Ident(name) => return check_source_name(name, origins),
-        ExprKind::ModuleRef { op, .. } => match &op.kind {
-            ExprKind::Apply { args, .. } => {
-                return args.iter().try_for_each(|arg| check_source_refs(arg, origins));
+        ExprKind::ModuleRef { prefix, op } => {
+            // P(arg)!Op stores its simple arguments in the prefix, as
+            // decoded by rewrite_alias_refs, rather than in the Apply node.
+            for part in prefix {
+                if let Some((_, args)) = part.strip_suffix(')').and_then(|s| s.split_once('(')) {
+                    for arg in args.split(',') {
+                        check_source_name(arg.trim(), origins)?;
+                    }
+                }
             }
-            ExprKind::RecordLit(_) => return check_source_refs(op, origins),
-            _ => return Ok(()),
-        },
+            return match &op.kind {
+                ExprKind::Apply { args, .. } => {
+                    args.iter().try_for_each(|arg| check_source_refs(arg, origins))
+                }
+                ExprKind::RecordLit(_) => check_source_refs(op, origins),
+                _ => Ok(()),
+            };
+        }
         _ => {}
     }
     let mut result = Ok(());
@@ -1202,13 +1256,18 @@ fn collect_expr_declared_names(expr: &Expr, out: &mut HashMap<String, String>) {
     });
 }
 
-fn collect_top_declared_names(module: &TlaModule) -> HashMap<String, String> {
+fn collect_top_declared_names(
+    module: &TlaModule,
+    include_formals: bool,
+) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for c in &module.constants {
-        out.entry(c.name.clone()).or_insert_with(|| format!("constant {}", c.name));
-    }
-    for v in &module.variables {
-        out.entry(v.clone()).or_insert_with(|| format!("variable {v}"));
+    if include_formals {
+        for c in &module.constants {
+            out.entry(c.name.clone()).or_insert_with(|| format!("constant {}", c.name));
+        }
+        for v in &module.variables {
+            out.entry(v.clone()).or_insert_with(|| format!("variable {v}"));
+        }
     }
     for inst in &module.instances {
         if let Some(alias) = &inst.alias {
@@ -1227,7 +1286,7 @@ fn collect_top_declared_names(module: &TlaModule) -> HashMap<String, String> {
 }
 
 fn collect_all_declared_names(module: &TlaModule) -> HashMap<String, String> {
-    let mut out = collect_top_declared_names(module);
+    let mut out = collect_top_declared_names(module, true);
     for inst in &module.instances {
         for p in &inst.params {
             out.entry(p.name.clone()).or_insert_with(|| format!("INSTANCE parameter {}", p.name));
@@ -1336,14 +1395,18 @@ fn expand_single_instance(
             }
             continue;
         }
-        if d.params.is_empty() && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet) {
+        let number_set =
+            d.params.is_empty() && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet);
+        if number_set {
             if d.is_local {
                 // Keep membership tests symbolic. A private infinite set
                 // cannot be materialized or replaced by a caller's finite set.
                 sub_map.insert(d.name.clone(), d.body.clone());
                 continue;
             }
-            if parent_defs.contains(&d.name) || parent_consts.contains(&d.name) {
+            if inst.alias.is_none()
+                && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
+            {
                 continue;
             }
         }
@@ -1360,7 +1423,13 @@ fn expand_single_instance(
             expanded_origins.insert(prefixed.clone(), orig.clone());
             // LOCAL definitions still need internal rewrites, but never
             // enter the caller's table of qualified names.
-            if !inst.params.is_empty() {
+            if number_set && inst.params.is_empty() {
+                // Keep both internal and qualified membership tests symbolic.
+                // The exported definition is still needed for nested aliases.
+                sub_map.insert(d.name.clone(), d.body.clone());
+                alias_expr_renames.insert(orig, d.body.clone());
+                to_emit.push((prefixed, d.clone()));
+            } else if !inst.params.is_empty() {
                 internal_param_ops.insert(d.name.clone(), prefixed.clone());
                 if !d.is_local {
                     param_inst_renames.insert(orig, prefixed.clone());
@@ -1518,6 +1587,12 @@ fn expand_let_instances_in_expr(
                     &mut let_declared,
                     true,
                 )?;
+                if !expanded.expanded_origins.is_empty() {
+                    check_source_refs(body, &expanded.expanded_origins)?;
+                    for def in defs {
+                        check_source_refs(&def.body, &expanded.expanded_origins)?;
+                    }
+                }
                 if inst.alias.is_none() {
                     for name in &expanded.unaliased_def_names {
                         if let_aliases.contains(name) {
@@ -1698,7 +1773,11 @@ fn same_literal(a: &Expr, b: &Expr) -> bool {
         (Bool(x), Bool(y)) => x == y,
         (Int(x), Int(y)) => x == y,
         (Str(x), Str(y)) => x == y,
-        (TupleLit(xs), TupleLit(ys)) | (SetLit(xs), SetLit(ys)) => {
+        (SetLit(xs), SetLit(ys)) => {
+            xs.iter().all(|x| ys.iter().any(|y| same_literal(x, y)))
+                && ys.iter().all(|y| xs.iter().any(|x| same_literal(x, y)))
+        }
+        (TupleLit(xs), TupleLit(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_literal(x, y))
         }
         (RecordLit(xs), RecordLit(ys)) => same_bindings(xs, ys),
@@ -1723,6 +1802,7 @@ fn expand_aliased_instances_rec(
     let parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
     let mut module_declared = collect_all_declared_names(merged);
 
+    let mut alias_expr_renames = HashMap::new();
     let mut alias_renames: HashMap<String, String> = HashMap::new();
     let mut param_inst_renames: HashMap<String, String> = HashMap::new();
     let mut expanded_origins: HashMap<String, String> = HashMap::new();
@@ -1775,6 +1855,7 @@ fn expand_aliased_instances_rec(
         }
         expanded_origins.extend(expanded.expanded_origins);
         alias_renames.extend(expanded.alias_renames);
+        alias_expr_renames.extend(expanded.alias_expr_renames);
         param_inst_renames.extend(expanded.param_inst_renames);
         added_defs.extend(expanded.defs);
     }
@@ -1792,15 +1873,15 @@ fn expand_aliased_instances_rec(
             check_source_refs(expr, &expanded_origins)?;
         }
     }
-    let empty_expr_renames = HashMap::new();
-    if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
+    if !alias_renames.is_empty() || !param_inst_renames.is_empty() || !alias_expr_renames.is_empty()
+    {
         // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.
         for d in &mut merged.defs {
             d.body = rewrite_alias_refs(
                 &d.body,
                 &alias_renames,
                 &param_inst_renames,
-                &empty_expr_renames,
+                &alias_expr_renames,
             );
         }
         for a in &mut merged.assumes {
@@ -1808,7 +1889,7 @@ fn expand_aliased_instances_rec(
                 &a.expr,
                 &alias_renames,
                 &param_inst_renames,
-                &empty_expr_renames,
+                &alias_expr_renames,
             );
         }
     }
@@ -1823,7 +1904,7 @@ fn expand_aliased_instances_rec(
     let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
     let enclosing_aliases: HashSet<String> =
         merged.instances.iter().filter_map(|i| i.alias.clone()).chain(unaliased_aliases).collect();
-    let mut top_declared = collect_top_declared_names(merged);
+    let mut top_declared = collect_top_declared_names(merged, true);
     for (k, v) in &module_declared {
         if all_parent_defs.contains(k) {
             top_declared.insert(k.clone(), v.clone());

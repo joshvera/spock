@@ -799,3 +799,187 @@ fn revision_generated_names_cannot_be_used_directly_in_source() {
         files.rejects(name);
     }
 }
+
+#[test]
+fn recheck_local_constant_substitutions() {
+    // TLC 2.19 rc 0, 1 distinct and 2 generated in all three cases.
+    for (imports, defs, inv) in [
+        ("", "LOCAL K == 10\nINSTANCE Sub", "Val = 11"),
+        ("", "LOCAL K == 10\nINSTANCE Sub WITH K <- 11", "Val = 12"),
+        (", H", "", "Val = 11"),
+    ] {
+        let files = collection_model("bind_constant", imports, defs, inv, "");
+        files
+            .write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nCONSTANT K\nVal == K + 1\n====");
+        files.write("H", "---- MODULE H ----\nLOCAL K == 10\nINSTANCE Sub\n====");
+        check_revision_model(&files, true);
+    }
+}
+
+#[test]
+fn recheck_local_variable_substitutions() {
+    // TLC 2.19 rc 0, 1 distinct and 2 generated for both bindings.
+    for (defs, inv) in [
+        ("LOCAL v == x + 10\nINSTANCE Sub", "Val = 11"),
+        ("LOCAL v == 10\nINSTANCE Sub WITH v <- x", "Val = 1"),
+    ] {
+        let files = collection_model("bind_variable", "", defs, inv, "");
+        files
+            .write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nVARIABLE v\nVal == v + 1\n====");
+        check_revision_model(&files, true);
+    }
+}
+
+#[test]
+fn recheck_local_variable_is_a_fairness_parameter() {
+    // TLC 2.19 rc 0, 3 distinct and 4 generated, Act is disabled.
+    let files = Modules::new("bind_fair");
+    files.write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nVARIABLE v\nAct == v < 0 /\\ v' = v + 1\nSProp == WF_v(Act)\n====");
+    files.write("Wrapper","---- MODULE Wrapper ----\nEXTENDS Integers\nVARIABLE x\nLOCAL v == x\nINSTANCE Sub\nInit == x = 0\nNext == x' = IF x < 2 THEN x + 1 ELSE x\nInv == x = 0 => (x <= 2)\n====");
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nPROPERTY SProp\n",
+    )
+    .unwrap();
+    let result = files.migrate().unwrap();
+    let program = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+    let report = check(
+        &program,
+        &Options { workers: 1, max_memory_bytes: Some(200_000_000), ..Options::exact() },
+    );
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!((report.distinct, report.generated), (3, 4));
+}
+
+#[test]
+fn recheck_set_substitution_ignores_order() {
+    // TLC 2.19 rc 0, 1 distinct and 2 generated.
+    let files = collection_model("set_order", ", H1, H2", "", "Val1 = Val2", "");
+    files.write("Sub", "---- MODULE Sub ----\nCONSTANT s\nVal == s\n====");
+    for (i, items) in [(1, "5,2"), (2, "2,5")] {
+        files.write(&format!("H{i}"),&format!("---- MODULE H{i} ----\nLOCAL INSTANCE Sub WITH s <- {{{items}}}\nVal{i} == Val\n===="));
+    }
+    check_revision_model(&files, true);
+}
+
+#[test]
+fn recheck_mixed_unqualified_instances_cannot_share_different_bindings() {
+    // TLC 2.19 rc 12 for EXTENDS and rc 0 for INSTANCE. HVal is 6, Val is 11.
+    for (imports, defs, inv) in [
+        (", H, Sub", "", "HVal = 11 /\\ Val = 11"),
+        (", H", "CONSTANT c\nINSTANCE Sub", "HVal = 6 /\\ Val = 11"),
+    ] {
+        let files = collection_model("mixed_bindings", imports, defs, inv, "CONSTANT c = 10");
+        files
+            .write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nCONSTANT c\nVal == c + 1\n====");
+        files.write("H", "---- MODULE H ----\nLOCAL INSTANCE Sub WITH c <- 5\nHVal == Val\n====");
+        files.rejects("Sub");
+    }
+}
+
+#[test]
+fn recheck_qualified_number_sets_belong_to_the_instance() {
+    // TLC 2.19 rc 12 for negated Nat membership and rc 0 for Int.
+    for local in ["", "LOCAL "] {
+        for (set, parent, cfg, predicate, ok) in [
+            ("Nat", "MySet == {1,2}", "", "~A!InMySet(5)", false),
+            ("Int", "CONSTANT MySet", "CONSTANT MySet = {1,2}", "A!InMySet(-5)", true),
+        ] {
+            let files = collection_model(
+                "number_sets",
+                "",
+                &format!("{parent}\nA == INSTANCE Sub"),
+                predicate,
+                cfg,
+            );
+            files.write("Sub",&format!("---- MODULE Sub ----\nEXTENDS Integers\n{local}MySet == {set}\nInMySet(t) == t \\in MySet\n===="));
+            check_revision_model(&files, ok);
+        }
+    }
+}
+
+#[test]
+fn recheck_let_instance_cannot_expose_generated_names() {
+    // TLC 2.19 rc 150, both names are undeclared.
+    for name in ["A_Hidden", "A_Val"] {
+        let files = collection_model(
+            "let_names",
+            "",
+            "",
+            &format!("LET A == INSTANCE Sub IN {name} = 1"),
+            "",
+        );
+        files.write("Sub", "---- MODULE Sub ----\nLOCAL Hidden == 1\nVal == Hidden\n====");
+        files.rejects(name);
+    }
+}
+
+#[test]
+fn recheck_root_override_cannot_target_a_generated_name() {
+    // TLC 2.19 rc 151, A_Val does not occur in the specification.
+    let files = collection_model(
+        "root_override",
+        "",
+        "A == INSTANCE Sub\nOverrideOp == 2",
+        "A!Val = 2",
+        "CONSTANT A_Val <- [Wrapper] OverrideOp",
+    );
+    files.write("Sub", "---- MODULE Sub ----\nLOCAL Hidden == 1\nVal == Hidden\n====");
+    files.rejects("A_Val");
+}
+
+#[test]
+fn recheck_alias_arguments_cannot_use_generated_names() {
+    // TLC 2.19 rc 150, A_Val is undeclared.
+    let files = collection_model(
+        "alias_args",
+        "",
+        "A == INSTANCE Sub\nB(k) == INSTANCE Other WITH c <- k",
+        "B(A_Val)!Out = 1",
+        "",
+    );
+    files.write("Sub", "---- MODULE Sub ----\nLOCAL Hidden == 1\nVal == Hidden\n====");
+    files.write("Other", "---- MODULE Other ----\nCONSTANT c\nOut == c\n====");
+    files.rejects("A_Val");
+}
+
+#[test]
+fn recheck_direct_qualified_int_membership_is_symbolic() {
+    // TLC 2.19 rc 0, 1 distinct and 2 generated.
+    let files = collection_model(
+        "direct_int",
+        "",
+        "CONSTANT MySet\nA == INSTANCE Sub",
+        r"(-5) \in A!MySet",
+        "CONSTANT MySet = {1,2}",
+    );
+    files.write(
+        "Sub",
+        "---- MODULE Sub ----\nEXTENDS Integers\nMySet == Int\nInMySet(t) == t \\in MySet\n====",
+    );
+    check_revision_model(&files, true);
+}
+
+#[test]
+fn recheck_identity_substitution_requires_a_shared_declaration() {
+    // TLC 2.19 rc 75 (undefined c) for separate declarations, rc 0 for Common.
+    for shared in [false, true] {
+        let files = collection_model(
+            "identity",
+            ", H, Sub",
+            "",
+            r"HVal = 11 /\ Val = 11",
+            "CONSTANT c = 10",
+        );
+        let declaration =
+            if shared { "EXTENDS Integers, Common" } else { "EXTENDS Integers\nCONSTANT c" };
+        files.write("Common", "---- MODULE Common ----\nCONSTANT c\n====");
+        files.write("Sub", &format!("---- MODULE Sub ----\n{declaration}\nVal == c + 1\n===="));
+        files.write("H",&format!("---- MODULE H ----\n{declaration}\nLOCAL INSTANCE Sub WITH c <- c\nHVal == Val\n===="));
+        if shared {
+            check_revision_model(&files, true);
+        } else {
+            files.rejects("Sub");
+        }
+    }
+}
