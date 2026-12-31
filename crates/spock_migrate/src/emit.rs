@@ -5855,6 +5855,44 @@ impl<'a> Emitter<'a> {
         Some((item, domain, inner))
     }
 
+    // In a positive action guard every successful assignment generates
+    // a successor, even when the bound names never occur in the update.
+    // Sibling domains are evaluated in the enclosing scope, but the body
+    // must see all the fresh names at once.
+    fn action_witnesses(
+        &mut self,
+        bounds: &[QuantBound],
+        scope: &Scope,
+    ) -> Option<(String, Scope)> {
+        if bounds.is_empty() || bounds.iter().any(|bound| {
+            self.empty_binder(std::slice::from_ref(bound))
+                || matches!(&bound.domain.kind, ExprKind::Ident(n) if self.split_vars.contains_key(n) || self.builtin_domain(n))
+                || bound.pats.iter().any(|pat| !matches!(pat, BoundPat::Ident(_)))
+        }) {
+            return None;
+        }
+        let types = bounds
+            .iter()
+            .map(|bound| match self.guess_expr_ty(&bound.domain, scope)? {
+                Ty::Set(elem) => Some(*elem),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut inner = scope.clone();
+        let mut choices = String::new();
+        for (bound, elem) in bounds.iter().zip(types) {
+            let domain = self.emit_set_value(&bound.domain, scope);
+            for pat in &bound.pats {
+                let BoundPat::Ident(var) = pat else { return None };
+                let item = fresh_local_name("guard_witness", &inner);
+                choices.push_str(&format!("let {item} = one_of({domain}); "));
+                inner.locals.insert(var.clone(), item);
+                inner.local_tys.insert(var.clone(), elem.clone());
+            }
+        }
+        Some((choices, inner))
+    }
+
     fn emit_guard_term(&mut self, guard: &Expr, scope: &Scope) -> String {
         // LET preserves action context. Inline nonrecursive value bindings
         // lazily when the body branches, so partial domains stay guarded.
@@ -5877,14 +5915,14 @@ impl<'a> Emitter<'a> {
         // Keep it at the guard's position so an earlier failing guard
         // prevents demand, and later witnesses can still report errors.
         if let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &guard.kind
-            && let Some((item, domain, inner)) = self.guard_witness(bounds, scope)
+            && let Some((choices, inner)) = self.action_witnesses(bounds, scope)
         {
             let test = split_conjuncts(body)
                 .into_iter()
                 .map(|term| self.emit_guard_term(term, &inner))
                 .collect::<Vec<_>>()
                 .join(" ");
-            return format!("let {item} = one_of({domain}); {test}");
+            return format!("{choices}{test}");
         }
         if let Some(statement) = self.universal_witnesses(guard, scope) {
             return statement;

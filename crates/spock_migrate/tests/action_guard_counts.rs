@@ -258,3 +258,11 @@ Next == \/ /\ UNCHANGED x
         assert_eq!((r.distinct, r.generated), (2, 4), "{}", out.code);
     }
 }
+
+#[test]
+fn positive_action_guards_count_each_product_witness() {
+    guard(r"(\E i, j \in {1,2} : i # j)", Some(5));
+    guard(r"(\E i \in {1,2}, j \in {2,3} : i < j)", Some(7));
+    guard(r"((\E i, j \in {1,2} : i # j) = TRUE)", Some(3));
+    guard(r"(\E i, j \in {1,2} : 1 \div (4-i-j) >= 0)", None);
+}
