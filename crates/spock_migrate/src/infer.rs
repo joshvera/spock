@@ -1393,7 +1393,10 @@ fn infer_layout(
             &var_set,
             &mut env,
             &mut solver,
-            cfg.invariants.contains(&def.name)
+            // Field bounds run before user invariants. Bounds from a
+            // later invariant must stay inside that predicate so they
+            // cannot hide an earlier failure or evaluation error.
+            cfg.invariants.first() == Some(&def.name)
                 && (cfg.init.as_deref() != Some(&def.name) || is_type_invariant_name(&def.name)),
         );
     }
