@@ -3682,7 +3682,11 @@ impl<'a> Emitter<'a> {
                                 }
                                 _ => false,
                             };
-                            if tuple_has_bound_var { None } else { unsaid.first().copied() }
+                            if tuple_has_bound_var {
+                                None
+                            } else {
+                                unsaid.first().map(|s| (*s).to_owned())
+                            }
                         }
                     {
                         self.unresolved_expr(format!(
