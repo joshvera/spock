@@ -468,6 +468,8 @@ struct Solver {
     literal_structs: HashSet<String>,
     /// An EXCEPT can replace a field with a value outside its generator.
     updated_fields: HashMap<String, HashSet<String>>,
+    /// Value at the innermost EXCEPT update path, visible as `@` on its RHS.
+    previous_value: Option<Ty>,
     /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
     /// for synthesizing a `TaggedEnum` when they share a string-literal tag field, e.g. EWD998PCal).
     struct_clashes: Vec<(String, String)>,
@@ -490,6 +492,7 @@ impl Solver {
             signed_args: HashMap::new(),
             literal_structs: HashSet::new(),
             updated_fields: HashMap::new(),
+            previous_value: None,
             struct_clashes: Vec::new(),
             value_set_clashes: Vec::new(),
         }
@@ -5298,6 +5301,7 @@ fn infer_expr(
                 .collect();
             Ty::Tuple(ts)
         }
+        ExprKind::PrevFuncVal => solver.previous_value.clone().unwrap_or_else(|| solver.fresh()),
         ExprKind::Except { base, updates } => {
             let bt = infer_expr(base, locals, defs, op_sigs, var_set, env, solver);
             for upd in updates {
@@ -5367,7 +5371,9 @@ fn infer_expr(
                         }
                     }
                 }
+                let outer = solver.previous_value.replace(cur.clone());
                 let vt = infer_expr(&upd.value, locals, defs, op_sigs, var_set, env, solver);
+                solver.previous_value = outer;
                 let unified_v = if matches!(upd.path.last(), Some(ExceptStep::Field(_))) {
                     solver.unify_field(&cur, &vt, env)
                 } else {
