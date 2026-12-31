@@ -7695,6 +7695,20 @@
       "config": "formal/tla/StopTokenNonAtomic.cfg",
       "status": "early-witness",
       "reference": 12
+    },
+    "8c49cb34d1aba49cacc5": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Associate.tla",
+      "config": "formal/tla/Associate.cfg",
+      "status": "controlled-pluscal",
+      "reference": 0
+    },
+    "2b740c8fa33a4574a09c": {
+      "project": "nvidia/stdexec",
+      "module": "formal/tla/Associate.tla",
+      "config": "formal/tla/Spawn.cfg",
+      "status": "controlled-pluscal",
+      "reference": 0
     }
   }
 }
