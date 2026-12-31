@@ -65,6 +65,14 @@ def community_sources(path):
         return {n: jar.read(n) for n in jar.namelist() if re.fullmatch(r"[a-zA-Z0-9_]+\.tla", n)}
 
 
+def closed_graph(path, file_mib):
+    if not 4 <= path.stat().st_size < file_mib << 20:
+        return False
+    with path.open("rb") as source:
+        source.seek(-4, 2)
+        return source.read() in (b"\n}\n}", b"}\n}\n")
+
+
 def collect(name, case, root, exe, dest, seconds, file_mib, library):
     key = sha256(name.encode()).hexdigest()[:16]
     out = dest / key
@@ -95,6 +103,10 @@ def collect(name, case, root, exe, dest, seconds, file_mib, library):
         graph = work / "graph.dot"
         if (rc == 0 and len(summary) == 1 and "Model checking completed. No error" in log
                 and graph.is_file() and not graph.is_symlink()):
+            # The reference may report success despite an interrupted DOT
+            # writer. Require its closing delimiters before storing a graph.
+            if not closed_graph(graph, file_mib):
+                return dict(row, status="partial-file")
             with graph.open("rb") as source, gzip.open(out / "graph.dot.gz", "wb", compresslevel=1) as sink:
                 shutil.copyfileobj(source, sink)
             generated, distinct = map(int, summary[0])

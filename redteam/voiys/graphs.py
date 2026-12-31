@@ -63,7 +63,7 @@ def main():
     refs = {}
     for directory in args.reference:
         for key, row in index(directory).items():
-            if key not in refs or refs[key][1]["status"] != "exported":
+            if key not in refs or row["status"] == "exported":
                 refs[key] = directory / key, row
 
     def run(key):

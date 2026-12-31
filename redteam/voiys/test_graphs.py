@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from graphs import index
-from reference import graph_config, REVISION
+from reference import closed_graph, graph_config, REVISION
 
 
 class GraphTests(unittest.TestCase):
@@ -30,6 +30,16 @@ class GraphTests(unittest.TestCase):
         for unsafe in ['CONSTANTS t = "OPEN', 'NEXT Next (*', '*)']:
             with self.assertRaises(ValueError):
                 graph_config(unsafe)
+
+    def test_reference_success_does_not_override_a_truncated_export(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "states.dot"
+            for contents in (b"", b"12 -> 34", b"header\n}\n", b"x" * (2**20 - 4) + b"}\n}\n"):
+                path.write_bytes(contents)
+                self.assertFalse(closed_graph(path, 1))
+            for suffix in (b"", b"\n"):
+                path.write_bytes(b"header\n}\n}" + suffix)
+                self.assertTrue(closed_graph(path, 1))
 
     def test_ambiguous_or_incomplete_run_cannot_be_compared(self):
         with tempfile.TemporaryDirectory() as root:
