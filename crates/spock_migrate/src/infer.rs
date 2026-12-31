@@ -5769,9 +5769,9 @@ fn infer_expr(
                     && matches!(upd.path[0], ExceptStep::Index(_))
                     && let Ty::Map(mk, old) = solver.resolve(&bt)
                 {
-                    // A map initialized with a string sentinel can later store
-                    // model values. A string and an identically spelled atom
-                    // are distinct TLA+ values, so tag both on the layout retry.
+                    // A map initialized with a string or integer sentinel can
+                    // later store model values. Tag the disjoint domains on
+                    // the layout retry, including identically spelled atoms.
                     if !solver.string_enums
                         && solver.pass > 0
                         && let ExprKind::Ident(name) = &base.kind
@@ -5780,7 +5780,10 @@ fn infer_expr(
                         && !env.typeok_covered_vars.contains(name)
                         && let Ty::Var(id) = &bt
                         && let next = solver.resolve_head(&vt)
-                        && matches!((&*old, &next), (Ty::Str, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str))
+                        && matches!(
+                            (&*old, &next),
+                            (Ty::Str | Ty::Int, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str | Ty::Int)
+                        )
                     {
                         let ty = find_or_create_sum_type(&old, &next, "entry", env);
                         solver.bind(*id, Ty::Map(mk, Box::new(ty)));

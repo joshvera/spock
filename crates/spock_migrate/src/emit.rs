@@ -522,7 +522,7 @@ fn emit_layout(
     let mixed_state = !env.atom_types.is_empty()
         && env.vars.values().any(|ty| {
             matches!(ty, Ty::Str | Ty::Atom(_))
-                || matches!(ty, Ty::Map(_, v) if matches!(&**v, Ty::Str | Ty::Atom(_)))
+                || matches!(ty, Ty::Map(_, v) if matches!(&**v, Ty::Str | Ty::Int | Ty::Atom(_)))
         });
     if !typecheck_errors.is_empty()
         && em.unsupported_errors.is_empty()
@@ -10512,6 +10512,28 @@ impl<'a> Emitter<'a> {
                 _ => None,
             };
             if let Some((sn, is_opt)) = sum_name_opt {
+                // A set literal's guessed element type can come from its first
+                // item alone. For mixed variants retain the complete literal,
+                // including evaluation of the other elements.
+                if !is_opt
+                    && let ExprKind::SetLit(items) = &rhs.kind
+                    && let Some(Ty::Set(et)) = &rty
+                    && self.env.find_sum_variant(&sn, et).is_some()
+                    && items.iter().any(|it| {
+                        self.guess_expr_ty(it, scope).is_some_and(|other| {
+                            !self.same_value_family(&other, et)
+                                && self.env.find_sum_variant(&sn, &other).is_some()
+                        })
+                    })
+                {
+                    let l = self.emit_expr(lhs, scope, None);
+                    let r = self.emit_expr(rhs, scope, Some(&Ty::Set(Box::new(Ty::Sum(sn)))));
+                    return if matches!(op, InfixOp::NotIn) {
+                        format!("!({l} in {r})")
+                    } else {
+                        format!("({l} in {r})")
+                    };
+                }
                 if let Some(Ty::Set(et)) = &rty
                     && !matches!(et.as_ref(), Ty::Sum(_) | Ty::Option(_))
                     && let Some((ctor, _)) = self.env.find_sum_variant(&sn, et)
