@@ -7187,7 +7187,38 @@ impl<'a> Emitter<'a> {
         self.emit_expr(&primed, &successor, expected)
     }
 
+    fn record_as_map(&mut self, expr: &Expr, scope: &Scope, key: &Ty) -> Option<String> {
+        // TLA+ records are functions over their original field names.
+        // A named record compared with a map needs the same representation
+        // as a literal. Evaluate the record once before projecting its fields.
+        if matches!(key, Ty::Str | Ty::Enum(_))
+            && !matches!(expr.kind, ExprKind::RecordLit(_))
+            && let Some(Ty::Struct(name)) = self.guess_expr_ty(expr, scope)
+            && let Some(sd) = self.env.structs.get(&name)
+            && sd.projected_type().is_some()
+        {
+            let local = fresh_local_name("_as_map", scope);
+            let record = self.emit_expr(expr, scope, None);
+            let entries = sd
+                .fields
+                .iter()
+                .map(|(field, _)| {
+                    let label = Expr::new(ExprKind::Str(field.clone()), expr.span);
+                    let k = self.emit_expr(&label, scope, Some(key));
+                    format!("{k} -> {local}.{}", to_snake(field))
+                })
+                .collect::<Vec<_>>();
+            return Some(format!("({{ let {local} = {record}; {{ {} }} }})", entries.join(", ")));
+        }
+        None
+    }
+
     fn emit_expr(&mut self, expr: &Expr, scope: &Scope, expected: Option<&Ty>) -> String {
+        if let Some(Ty::Map(key, _)) = expected
+            && let Some(map) = self.record_as_map(expr, scope, key)
+        {
+            return map;
+        }
         // A finite recursive step can nest a quantifier and several arithmetic
         // nodes per iteration. Keep the large general-purpose match frames
         // off that recursive path, especially in unoptimized builds.
@@ -11161,6 +11192,11 @@ impl<'a> Emitter<'a> {
                 return format!("{ls} {sym} {rs}");
             }
             let unified = match (&lty, &rty) {
+                (Some(Ty::Struct(_)), Some(Ty::Map(k, _)))
+                    if matches!(**k, Ty::Str | Ty::Enum(_)) =>
+                {
+                    rty.clone()
+                }
                 _ if matches!(rhs.kind, ExprKind::TupleLit(_))
                     && one_based_function(lhs).is_some() =>
                 {
@@ -11706,6 +11742,22 @@ impl<'a> Emitter<'a> {
                 return if matches!(op, InfixOp::NotIn) { format!("!{check}") } else { check };
             }
 
+            // A map and a homogeneous record can be the same function.
+            // Construct the entire set rather than discarding record entries
+            // as statically disjoint or short-circuiting their evaluation.
+            if let ExprKind::SetLit(items) = &rhs.kind
+                && let Some(Ty::Map(key, val)) = self.guess_expr_ty(lhs, scope)
+                && matches!(*key, Ty::Str | Ty::Enum(_))
+                && items
+                    .iter()
+                    .any(|item| matches!(self.guess_expr_ty(item, scope), Some(Ty::Struct(_))))
+            {
+                let value = self.emit_expr(lhs, scope, None);
+                let ty = Ty::Set(Box::new(Ty::Map(key, val)));
+                let set = self.emit_expr(rhs, scope, Some(&ty));
+                let neg = if matches!(op, InfixOp::NotIn) { "!" } else { "" };
+                return format!("{neg}(({value}) in {set})");
+            }
             // Heterogeneous `SetLit` membership (e.g. `{A, B} \in {{A, B}, C, {D, E}}` in SimpleMath):
             // only trigger when the set literal's own items mix incompatible value families (NEVER
             // for homogeneous integer/range/enum sets like `i \in {0, 1, 2, 3}` where `i: 0..=7`),
