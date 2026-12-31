@@ -7908,7 +7908,8 @@ impl<'a> Emitter<'a> {
                     };
                     return call;
                 }
-                let b_raw = self.emit_expr(base, scope, None);
+                let projection = lazy_projection(base, args);
+                let b_raw = self.emit_expr(projection.as_ref().unwrap_or(base), scope, None);
                 let b_str = wrap_recv(&b_raw, base);
                 let b_ty = self.guess_expr_ty(base, scope);
                 if args.len() == 1
@@ -7942,7 +7943,25 @@ impl<'a> Emitter<'a> {
                     }
                     return format!("{{ let {rec} = {b_raw}; let {key} = {key_expr}; {body} }}");
                 }
-                if matches!(b_ty, Some(Ty::Seq(_))) && args.len() == 1 {
+                // Emission knows the shape of a tuple literal even when
+                // a component's type is unknown. Singletons use sequences.
+                let literal = match &base.kind {
+                    ExprKind::Postfix(PostfixOp::Prime, inner) => &inner.kind,
+                    kind => kind,
+                };
+                if let ExprKind::TupleLit(items) = literal
+                    && items.len() > 1
+                    && let [arg] = args.as_slice()
+                    && let ExprKind::Int(index) = arg.kind
+                    && index > 0
+                    && index as usize <= items.len()
+                {
+                    return format!("{b_str}.{}", index - 1);
+                }
+                if args.len() == 1
+                    && (matches!(b_ty, Some(Ty::Seq(_)))
+                        || matches!(literal, ExprKind::TupleLit(xs) if xs.len() == 1))
+                {
                     // TLA+ sequences are 1-indexed; Spock sequences are 0-indexed!
                     let idx = self.emit_seq_index(&args[0], scope);
                     return format!("{b_str}[{idx}]");
@@ -15629,6 +15648,75 @@ fn safe_atom_name(name: &str) -> String {
         | "assert" | "assume" | "property" | "invariant" => format!("{name}_v"),
         _ => name.to_string(),
     }
+}
+
+/// TLC keeps functions lazy while evaluating the base of a projection.
+/// It still evaluates their domains and every ordinary record/tuple item.
+/// Restrict this rewrite to literal projections with a single simple binder.
+fn lazy_projection(base: &Expr, args: &[Expr]) -> Option<Expr> {
+    fn rewrite(item: &mut Expr, selected: bool) {
+        if let ExprKind::Prefix(PrefixOp::Domain, function) = &item.kind
+            && let ExprKind::FuncLit { bounds, .. } = &function.kind
+            && let [bound] = bounds.as_slice()
+            && matches!(&bound.pats[..], [BoundPat::Ident(_)])
+        {
+            // Retain static validation of the function body.
+            item.kind = ExprKind::If {
+                cond: Box::new(Expr::new(ExprKind::Bool(true), item.span)),
+                then_br: Box::new(bound.domain.clone()),
+                else_br: Box::new(item.clone()),
+            };
+        } else if !selected
+            && let ExprKind::FuncLit { bounds, .. } = &mut item.kind
+            && let [bound] = bounds.as_mut_slice()
+            && matches!(&bound.pats[..], [BoundPat::Ident(_)])
+        {
+            // An unobserved function must evaluate its domain, but no
+            // applications. A filter with no survivors preserves both.
+            bound.domain = Expr::new(
+                ExprKind::SetFilter {
+                    bound: Box::new(bound.clone()),
+                    filter: Box::new(Expr::new(ExprKind::Bool(false), item.span)),
+                },
+                bound.domain.span,
+            );
+        }
+    }
+
+    let [arg] = args else { return None };
+    let (inner, primed) = match &base.kind {
+        ExprKind::Postfix(PostfixOp::Prime, expr) => (expr.as_ref(), true),
+        _ => (base, false),
+    };
+    let candidate = |e: &Expr| {
+        matches!(e.kind, ExprKind::FuncLit { .. } | ExprKind::Prefix(PrefixOp::Domain, _))
+    };
+    let mut out = match (&inner.kind, &arg.kind) {
+        (ExprKind::TupleLit(items), ExprKind::Int(index))
+            if *index > 0 && (*index as usize) <= items.len() && items.iter().any(candidate) =>
+        {
+            let mut items = items.clone();
+            for (i, item) in items.iter_mut().enumerate() {
+                rewrite(item, i + 1 == *index as usize);
+            }
+            Expr::new(ExprKind::TupleLit(items), inner.span)
+        }
+        (ExprKind::RecordLit(fields), ExprKind::Str(name))
+            if fields.iter().any(|(k, _)| k == name)
+                && fields.iter().any(|(_, e)| candidate(e)) =>
+        {
+            let mut fields = fields.clone();
+            for (k, item) in &mut fields {
+                rewrite(item, k == name);
+            }
+            Expr::new(ExprKind::RecordLit(fields), inner.span)
+        }
+        _ => return None,
+    };
+    if primed {
+        out = Expr::new(ExprKind::Postfix(PostfixOp::Prime, Box::new(out)), base.span);
+    }
+    Some(out)
 }
 
 /// Read free state variables in a primed expression from the successor.
