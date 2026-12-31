@@ -5,6 +5,35 @@
 use super::*;
 
 impl Emitter<'_> {
+    // Counting an alternative eagerly must not expose errors in a later
+    // witness before the current action finishes. A literal test on a
+    // total map at a key in its finite domain cannot fail.
+    fn total_guard_lookup(&self, bounds: &[QuantBound], test: &Expr, scope: &Scope) -> bool {
+        let [bound] = bounds else { return false };
+        let [BoundPat::Ident(name)] = bound.pats.as_slice() else { return false };
+        let ExprKind::Ident(set) = &bound.domain.kind else { return false };
+        let literal =
+            |e: &Expr| matches!(e.kind, ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_));
+        let literal_set =
+            |e: &Expr| matches!(&e.kind, ExprKind::SetLit(xs) if xs.iter().all(literal));
+        let lookup = match &test.kind {
+            ExprKind::Infix(InfixOp::Eq | InfixOp::Neq, a, b) if literal(b) => a,
+            ExprKind::Infix(InfixOp::In, a, b) if literal_set(b) => a,
+            _ => return false,
+        };
+        let ExprKind::FuncApply { base, args } = &lookup.kind else { return false };
+        let ExprKind::Ident(map) = &base.kind else { return false };
+        let [arg] = args.as_slice() else { return false };
+        let Some(Ty::Map(key, _)) = self.env.vars.get(map) else { return false };
+        !scope.locals.contains_key(map)
+            && !scope.locals.contains_key(set)
+            && map != name
+            && self.env.atom_types.contains_key(set)
+            && self.env.total_maps.contains(map)
+            && self.env.set_def_types.get(set) == Some(key.as_ref())
+            && matches!(&arg.kind, ExprKind::Ident(n) if n == name)
+    }
+
     // In an action, every choice of one witness per universal binding
     // generates a successor. Count satisfying witnesses per key, keeping
     // equal counts distinct, and stream the product as a range.
@@ -13,7 +42,19 @@ impl Emitter<'_> {
             ExprKind::Infix(InfixOp::Implies, p, g) => (Some(p), g.as_ref()),
             _ => (None, guard),
         };
-        let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } = &guard.kind else {
+        // Expand only a named universal at the head of this action guard.
+        let named = if let ExprKind::Ident(id) = &guard.kind
+            && matches!(
+                self.defs.get(id.as_str())?.body.kind,
+                ExprKind::Quant { kind: QuantKind::Forall, .. }
+            ) {
+            self.guard_body(guard, scope)
+        } else {
+            None
+        };
+        let ExprKind::Quant { kind: QuantKind::Forall, bounds, body } =
+            &named.as_ref().unwrap_or(guard).kind
+        else {
             return None;
         };
         let [bound] = bounds.as_slice() else { return None };
@@ -30,6 +71,21 @@ impl Emitter<'_> {
         let mut outer = scope.clone();
         let mut local = scope.clone();
         local.locals.insert(name.clone(), to_snake(name));
+        // The independent choice at each key is either the left action
+        // or one of the successful witnesses on the right.
+        let alternatives = split_disjuncts(goal);
+        let (extra, goal) = if let [left, right] = alternatives.as_slice()
+            && premise.is_none()
+            && self.total_guard_lookup(bounds, left, scope)
+            && let ExprKind::Quant { kind: QuantKind::Exists, bounds, body } = &right.kind
+            && self.total_guard_lookup(bounds, body, &local)
+        {
+            (Some(*left), *right)
+        } else if named.is_some() {
+            return None;
+        } else {
+            (None, goal)
+        };
         let expanded = self.guard_body(goal, &local);
         let ExprKind::Quant { kind: QuantKind::Exists, bounds: domains, body: test } =
             &expanded.as_ref().unwrap_or(goal).kind
@@ -85,6 +141,12 @@ impl Emitter<'_> {
             })
             .collect::<Vec<_>>()
             .join(" + ");
+        let count = if let Some(left) = extra {
+            let test = group_condition(self.emit_guard_value(left, &outer));
+            format!("(if {test} {{ 1 }} else {{ 0 }}) + ({count})")
+        } else {
+            count
+        };
         let count = if let Some(p) = premise {
             let cond = group_condition(self.emit_expr(p, &outer, Some(&Ty::Bool)));
             format!("if {cond} {{ {count} }} else {{ 1 }}")

@@ -277,3 +277,49 @@ fn selected_paths_preserve_named_and_product_witnesses() {
     guard(r"(IF FALSE THEN (\E a \in 1..(1 \div 0): TRUE) ELSE Witness(2))", Some(3));
     guard(r"(FALSE => (\E a \in 1..(1 \div 0): TRUE))", Some(3));
 }
+
+#[test]
+fn nested_universal_alternatives_count_each_action_witness_only() {
+    let source = r#"---- MODULE Ready ----
+CONSTANT Nodes
+VARIABLE status
+Ready == \A i \in Nodes : status[i] \in {"prepared"} \/ \E j \in Nodes : status[j] \in {"committed"}
+Overlap == \A i \in Nodes : status[i] = "committed" \/ \E j \in Nodes : status[j] = "committed"
+Init == status = [i \in Nodes |-> "committed"]
+Next == Ready /\ UNCHANGED status
+===="#;
+    for optimize in [true, false] {
+        for (guard, generated) in [
+            // Per key there are two witnesses, plus a third path when
+            // the left arm is also true. Include the initial state.
+            ("Ready", 5),
+            ("Overlap", 10),
+            ("Overlap = TRUE", 2),
+            ("Ready = TRUE", 2),
+            ("IF Ready THEN TRUE ELSE FALSE", 2),
+            ("Ready => TRUE", 2),
+        ] {
+            let output = migrate_str(
+                &source.replace("Next == Ready", &format!("Next == ({guard})")),
+                Some("CONSTANT Nodes = {n1, n2}\nINIT Init\nNEXT Next"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(
+                output.typecheck_errors.is_empty(),
+                "{:?}\n{}",
+                output.typecheck_errors,
+                output.code
+            );
+            let program = spock_types::load("ready.spock", &output.code, None).unwrap();
+            let result = check(&program, &Options::exact());
+            assert_eq!(result.outcome, Outcome::Ok, "{}", output.code);
+            assert_eq!(
+                (result.distinct, result.generated),
+                (1, generated),
+                "{guard}\n{}",
+                output.code
+            );
+        }
+    }
+}
