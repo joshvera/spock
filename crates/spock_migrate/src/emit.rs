@@ -1075,7 +1075,7 @@ impl<'a> Emitter<'a> {
 
     fn compute_skipped_ops(&self) -> HashSet<String> {
         let mut skip = HashSet::new();
-        // Skip type definitions, sentinels, `vars == <<...>>`, `Spec`, ALIAS, SYMMETRY, MC wrappers,
+        // Skip type definitions, sentinels, `vars == <<...>>`, `Spec`, ALIAS, SYMMETRY,
         // and fully-covered TypeOK (when optimizing).
         for k in self.env.set_def_types.keys() {
             skip.insert(k.clone());
@@ -1128,15 +1128,8 @@ impl<'a> Emitter<'a> {
             if d.name == "Alias" || d.name == "Symmetry" {
                 skip.insert(d.name.clone());
             }
-            if d.name.starts_with("MC")
-                && !d.name.contains('_')
-                && !self.cfg.invariants.contains(&d.name)
-                && !self.cfg.properties.contains(&d.name)
-                && !self.cfg.constraints.contains(&d.name)
-                && !self.env.cfg_overrides.values().any(|v| v == &d.name)
-            {
-                skip.insert(d.name.clone());
-            }
+            // MC is only a convention. MCNext and its wrappers can be real
+            // dependencies. Leave them to the reachability walk below.
             // Skip helper ops that prime one of their own parameters (e.g. `Lose(q)` with `q' = ...`),
             // since all call sites are inlined via `inline_primed_arg_calls`.
             if !d.params.is_empty() {
