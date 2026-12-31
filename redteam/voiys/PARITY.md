@@ -1,25 +1,27 @@
 # Independent graph and migration checks
 
-[Spock a0950a6a7](https://github.com/leostera/spock/commit/a0950a6a77de94fe7851bd52c18ae8d52be0062d) imported **11,167 of 11,269** executable configurations from [voiys/tla-corpus bf93a8933](https://github.com/voiys/tla-corpus/tree/bf93a8933c864b8631233b84d83744c3acf5b354). **10,976 (97.40%)** passed all three checks. [The remaining 293 cases](parity-gaps.tsv) are still open on at least one check.
+[Spock 15622346e](https://github.com/leostera/spock/commit/15622346edf733d026112c43488746a8c587b56d) imported **11,184 of 11,269** executable configurations from [voiys/tla-corpus bf93a8933](https://github.com/voiys/tla-corpus/tree/bf93a8933c864b8631233b84d83744c3acf5b354). **11,012 (97.72%)** passed all three checks. [The remaining 257 cases](parity-gaps.tsv) are still open on at least one check.
 
-| Evidence | [Previous run](https://github.com/leostera/spock/blob/05bd62662bb60b41fb8b5b1f5d1ca05192bad3fb/redteam/voiys/PARITY.md) | Current | Change |
+| Evidence | [Previous run](https://github.com/leostera/spock/blob/2db39db7bf4921e36dd08e9cdab5afce7ca0a378/redteam/voiys/PARITY.md) | Current | Change |
 | --- | ---: | ---: | ---: |
-| Imported | 11,144 | 11,167 | +23 |
-| Configured property check | 11,007 | 11,083 | +76 |
-| Exact labelled graph | 10,986 | 11,043 | +57 |
-| Complete matching `spock diff` | 11,040 | 11,065 | +25 |
-| All three checks | 10,868 | 10,976 | +108 |
+| Imported | 11,167 | 11,184 | +17 |
+| Configured property check | 11,083 | 11,117 | +34 |
+| Exact labelled graph | 11,043 | 11,061 | +18 |
+| Complete matching `spock diff` | 11,065 | 11,087 | +22 |
+| All three checks | 10,976 | 11,012 | +36 |
 
-The first unmet check is migration for 102 configurations, the configured verdict for 84 and the remaining graph comparisons for 107. These groups are disjoint.
+The first unmet check is migration for 85 configurations, the configured verdict for 67 and the remaining graph comparisons for 105. These groups are disjoint.
+
+Of the 105 configurations with a matching verdict and an open graph check, 83 reference exports timed out and seven produced no usable graph. Eight matched only the topology, four had different graphs, two comparisons were undecided and one search was incomplete. In `Buffer_gc_bug`, both tools find the configured invariant violation. Exploring past that failure for the full graph reaches an undefined function lookup in the reference.
 
 No previous three-check pass was lost. All 24 negative controls stopped, 16 during import and eight during checking. Three positive pairs appear in two suites. Totals count each pair once. The proof configurations exercise finite executable models and do not certify TLAPS proofs.
 
 | Selection | Pairs | Imported | Blocked |
 | --- | ---: | ---: | ---: |
 | Public sanity | 28 | 28 | 0 |
-| Core | 738 | 641 | 97 |
+| Core | 738 | 656 | 82 |
 | Proof configurations | 10,466 | 10,466 | 0 |
-| Scale | 40 | 35 | 5 |
+| Scale | 40 | 37 | 3 |
 
 ## 1. Check the original configured properties
 
@@ -27,18 +29,20 @@ A single-worker Spock check runs on every successful translation. The pinned TLC
 
 | Outcome | Pairs |
 | --- | ---: |
-| Clean with matching distinct states, generated states and depth | 5,721 |
-| Expected failure with matching counts and depth | 4,888 |
-| Same failure target or deadlock with different search statistics | 474 |
-| Target needs review | 21 |
-| Clean with different search statistics | 31 |
+| Clean with matching distinct states, generated states and depth | 5,745 |
+| Expected failure with matching counts and depth | 4,900 |
+| Same failure target or deadlock with different search statistics | 472 |
+| Target needs review | 20 |
+| Clean with different search statistics | 16 |
 | Early failure with unchecked obligations | 20 |
-| Import diagnostics | 7 |
+| Import diagnostics | 6 |
 | Different first verdict | 4 |
 | No usable exploration | 1 |
-| Import blocked | 102 |
+| Import blocked | 85 |
 
-In 55 induction checks, the candidate invariant also defines the initial states. A successor outside the initial range used to trigger a field-range error before the named predicate could run. The importer now keeps the predicate check, so the reported property can be compared directly with TLC. The remaining 21 target reviews include grouped temporal obligations and locations in source text. A matching failure category alone earns no credit.
+TLC enumerates successful existential witnesses in positive action guards. Spock now retains the witness choices even if several of them reach the same next state. This fixes generated counts in models including Bracha, Tendermint and RaftJointQuorumStep. In DoubleWithdraw, a bound from a later invariant used to hide the first failure. Spock now checks `SingleRefund` first, matching all 940 distinct states and 1,183 generated states through depth nine.
+
+The remaining 20 target reviews include grouped temporal obligations and locations in source text. A matching failure category alone earns no credit.
 
 One example is the RemoteLease mutation `lease-mut-wait-for-old`. The ledger groups `EventuallyHeld` and `EndsHeld`, while Spock reports the first failure. Checking each property separately produced a violation of that same property in Spock, TLC and sTLA+. The original grouped run remains under review.
 
@@ -52,16 +56,17 @@ The graph check requires a bijection preserving every decoded state label, initi
 
 | Graph result | Pairs |
 | --- | ---: |
-| `labelled-isomorphism` | 11,043 |
-| `import` | 102 |
-| `reference-timeout` | 93 |
-| `different-graph` | 13 |
-| `reference-no-graph` | 8 |
-| `topology-only` | 7 |
+| `labelled-isomorphism` | 11,061 |
+| `reference-timeout` | 85 |
+| `import` | 85 |
+| `different-graph` | 14 |
+| `reference-no-graph` | 9 |
+| `topology-only` | 8 |
+| `incomplete` | 3 |
+| `undecided` | 2 |
 | `empty-reference` | 2 |
-| `incomplete` | 1 |
 
-Of the exact labelled matches, 10,976 also clear the automatic property check. The importer preserves tag strings, original payload names and synthetic string atoms. For Moon Paxos and Hermes, the comparator reconstructs each message set only if the declared bucket types and metadata uniquely identify the whole partition. It rejects missing or ambiguous layouts. Matching topology alone earns no labelled credit.
+Of the exact labelled matches, 11,012 also clear the automatic property check. The importer preserves tag strings, original payload names and synthetic string atoms. For Moon Paxos and Hermes, the comparator reconstructs each message set only if the declared bucket types and metadata uniquely identify the whole partition. It rejects missing or ambiguous layouts. Matching topology alone earns no labelled credit.
 
 The [graph adapter](https://github.com/leostera/spock/commit/39baa9e613324f893a1f7b9de9c7d2badaa5dff3) uses the original configuration and compiled constant bindings to recover renamed model values. It checks the generated spelling, rejects collisions and keeps atoms distinct from strings. This resolved nine previously unlabelled comparisons. One of those, `CleanNoSym`, still differs in the configured search statistics.
 
@@ -87,10 +92,12 @@ An additional action constraint selected eight repetitions without changing the 
 
 ## 3. Compare the two imports
 
-`spock diff` reported **11,065** complete identical results. The optimized and plain sources differed in 2,759 of these. The other 8,306 had identical source bytes. Another 89 comparisons were incomplete or empty and 13 produced no usable result. Both layouts share the same TLA+ importer.
+`spock diff` reported **11,087** complete identical results. The optimized and plain sources differed in 2,772 of these. The other 8,315 had identical source bytes. Another 87 comparisons were incomplete or empty and 10 produced no usable result. Both layouts share the same TLA+ importer.
 
 ## Reproduction and limits
 
-See [the runner instructions](README.md). Five concurrent Linux jobs migrated and checked the full corpus with a 240-second per-process limit. The independent graph adapter used a 750,000-state limit. Fresh layout comparisons allowed 500,000 states. Both CircuitBreaker models and LedgerChaining completed at that limit after an earlier cutoff at 130,000. We retained 70 unfinished comparisons at the earlier limit where the independent reference also timed out. They earn no credit. A missing export, empty exploration, timeout or resource failure leaves the corresponding check open.
+See [the runner instructions](README.md). The configured runs used six concurrent Linux jobs, a single checker worker per model and a 240-second process limit. Each graph comparison allows 750,000 states. New layout comparisons allow 575,000 states. Earlier incomplete searches keep their original limits and earn no credit.
 
-The CLI was rebuilt after reducing debug stack use in the arithmetic emitter. The optimized migration and property check were repeated on all pairs. Both emitted programs and migration logs were verified against the inputs to the comparison passes. The graph cache requires identical optimized source and migration log bytes. The layout cache requires matching program hashes on both sides and an unchanged plain migration log. We rechecked all four cases using split message sets after extending the decoder. For RouteLeaseTable we repeated a truncated DOT export with a 1 GiB file limit. The complete graph matched all 234,256 states and 2,555,520 directed edges.
+We regenerated both translations across the corpus. The graph cache requires matching bytes for the optimized program and its migration log. The layout cache requires both program hashes and a matching plain migration log. We retained the same graph checker and engine. A missing export, empty exploration, timeout or resource failure leaves the corresponding check open.
+
+Larger DOT files let us verify five more graphs against the pinned sTLA+ binary. BugNoFence matched at 53,883 states and BullsharkDAG at 139,404. TimeIntegrity matched at 409,461 states and 12,076,167 directed edges. Both PolicyOverlayMerge configurations matched at 498,636 states each. We allowed these exports up to 4 GiB per file. We did not remove model constraints or reductions.
