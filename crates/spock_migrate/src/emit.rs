@@ -4624,7 +4624,7 @@ impl<'a> Emitter<'a> {
         let mut scope = Scope::new(true);
         let mut params = vec!["self".to_string()];
         for (pname, pty) in &sig.params {
-            let sp = to_snake(pname);
+            let sp = fresh_local_name(pname, &scope);
             scope.locals.insert(pname.clone(), sp.clone());
             scope.local_tys.insert(pname.clone(), pty.clone());
             params.push(format!("{sp}: {}", pty.render()));

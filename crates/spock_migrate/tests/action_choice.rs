@@ -87,3 +87,16 @@ fn check_successors(source: &str, states: u64) {
         assert_eq!(report.generated as u64, 1 + states * (states - 1));
     }
 }
+
+#[test]
+fn action_parameters_remain_distinct_after_case_conversion() {
+    let source = r"---- MODULE Scope ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Reserve(S, s) == s \in S /\ x' = s /\ y' = s + 1
+Next == \E t \in 1..3 : Reserve({1,2}, t)
+Good == x = 0 \/ (x <= 2 /\ y = x + 1)
+====";
+    check_successors(source, 3);
+}
