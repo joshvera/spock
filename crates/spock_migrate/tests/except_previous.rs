@@ -62,3 +62,37 @@ First == x.a = 0
         }
     }
 }
+
+#[test]
+fn nested_record_updates_distinguish_a_missing_key_from_an_absent_record() {
+    let source = r"---- MODULE Slots ----
+EXTENDS Naturals
+CONSTANT NIL
+VARIABLE slots
+Init == slots = [i \in 1..1 |-> NIL]
+Load == slots' = [slots EXCEPT ![1] = [value |-> 0]]
+Write == slots' = [slots EXCEPT ![1].value = @ + 1]
+Skip == slots' = [slots EXCEPT ![2].value = @ + 1]
+Next == IF slots[1] = NIL THEN Load ELSE Write
+Zero == slots[1] = NIL \/ slots[1].value = 0
+====";
+    for optimize in [true, false] {
+        for action in ["Next", "Write", "Skip"] {
+            let cfg = format!(
+                "CONSTANT NIL = NIL\nINIT Init\nNEXT {action}\nINVARIANT Zero\nCHECK_DEADLOCK FALSE\n"
+            );
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("slots.spock", &out.code, None).unwrap();
+            let report = check(&p, &Options { workers: 1, ..Options::exact() });
+            match (action, report.outcome) {
+                ("Next", Outcome::InvariantViolated { trace, .. }) => assert_eq!(trace.len(), 3),
+                ("Write", Outcome::Error { .. }) => {}
+                ("Skip", Outcome::Ok) => assert_eq!(report.distinct, 1),
+                (_, other) => panic!("{other:?}\n{}", out.code),
+            }
+        }
+    }
+}

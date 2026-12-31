@@ -14730,6 +14730,20 @@ impl<'a> Emitter<'a> {
         let Some((first, rest)) = path.split_first() else {
             return self.emit_expr(val_expr, scope, base_ty);
         };
+        // A path can descend into an optional record stored at a map key.
+        // Demand the record only after checking the containing key exists.
+        if let Some(Ty::Option(inner)) = base_ty
+            && matches!(inner.as_ref(), Ty::Struct(_))
+        {
+            let record = fresh_local_name("_record", scope);
+            let mut child = scope.clone();
+            child.locals.insert(record.clone(), record.clone());
+            let updated = self.apply_except_path(&record, Some(inner), path, val_expr, &child);
+            let absent = missing_field_value(inner);
+            return format!(
+                "Some(match {base_str} {{ Some({record}) => {updated}, None => {absent} }})"
+            );
+        }
         match first {
             ExceptStep::Index(args)
                 if args.len() == 1
