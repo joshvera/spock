@@ -2821,6 +2821,8 @@ impl<'a> Emitter<'a> {
                 let current = self.emit_view(view, &Scope::new(true));
                 let next = current.replace("self.", "next.");
                 let (join, cmp) = if no_stutter { ("&&", "!=") } else { ("||", "==") };
+                let next = group_compound(view, next);
+                let current = group_compound(view, current);
                 body = format!("({body}) {join} ({next} {cmp} {current})");
             }
         }
@@ -7367,10 +7369,10 @@ impl<'a> Emitter<'a> {
                             prime_scope.locals.insert(tla_v.clone(), format!("after({sp_v})"));
                         }
                         let s = self.emit_expr(inner, &prime_scope, expected);
-                        return s.replace("self.", "next.");
+                        return group_compound(inner, s.replace("self.", "next."));
                     }
                     let s = self.emit_expr(inner, scope, expected);
-                    return s.replace("self.", "next.");
+                    return group_compound(inner, s.replace("self.", "next."));
                 }
                 if let ExprKind::Ident(v) = &inner.kind
                     && !self.var_set.contains(v.as_str())
@@ -7428,7 +7430,8 @@ impl<'a> Emitter<'a> {
                     inner.kind,
                     ExprKind::Ident(_) | ExprKind::Postfix(PostfixOp::Prime, _)
                 ) {
-                    return self.emit_primed_body(inner, scope, expected);
+                    let value = self.emit_primed_body(inner, scope, expected);
+                    return group_compound(inner, value);
                 }
                 self.unresolved_expr("cannot translate this primed expression".into())
             }
@@ -7572,7 +7575,7 @@ impl<'a> Emitter<'a> {
                         } else {
                             s.replace("self.", "next.")
                         };
-                        format!("{next_s} == {s}")
+                        format!("{} == {}", group_compound(rhs, next_s), group_compound(rhs, s))
                     } else if scope.in_state_method
                         && !self.var_set.is_empty()
                         && self.var_set.iter().all(|v| scope.primed_locals.contains_key(*v))
@@ -15878,6 +15881,16 @@ fn wrap_recv(rendered: &str, expr: &Expr) -> String {
 // as the beginning of the arm.
 fn group_condition(guard: String) -> String {
     if guard.contains('{') { format!("({guard})") } else { guard }
+}
+
+// A computed view or primed expression is one operand of the
+// surrounding operator even when it expands to a comparison itself.
+fn group_compound(expr: &Expr, rendered: String) -> String {
+    if matches!(expr.kind, ExprKind::Infix(..) | ExprKind::ConjList(_) | ExprKind::DisjList(_)) {
+        format!("({rendered})")
+    } else {
+        rendered
+    }
 }
 
 fn is_comparison_expr(expr: &Expr) -> bool {
