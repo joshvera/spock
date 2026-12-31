@@ -2545,12 +2545,31 @@ fn discover_named_types(
         // inhabit the same storage. An initial record with a sentinel tag,
         // for example, would be lost in a closed enum of the valid tags.
         // Infer storage from the producers. Check each original arm at use.
-        if solver.join_fields
+        if (solver.join_fields || !solver.string_enums)
             && let Some(fields) = uniform_record_union(&raw_arms)
-            && predicate_domain_only(module, &def.name)
+            && predicate_domain_only(
+                module,
+                &def.name,
+                !defs_by_name.contains_key("Seq")
+                    && !env.cfg_overrides.contains_key("Seq")
+                    && !env.consts.contains_key("Seq")
+                    && !module.variables.iter().any(|v| v == "Seq"),
+            )
         {
             let name = to_pascal(&def.name);
-            let fields = fields.iter().map(|(k, _)| (k.clone(), solver.fresh())).collect();
+            let fields = fields.iter().map(|(k, _)| {
+                // Reading a field as an index can constrain it to the
+                // payload before the constructor sees its absent case.
+                let accepts_none = raw_arms.iter().any(|arm| {
+                    let ExprKind::RecordSet(fs) = &arm.kind else { return false };
+                    fs.iter().any(|(key, domain)| key == k && matches!(
+                        &domain.kind, ExprKind::SetLit(items)
+                        if items.iter().any(|item| matches!(&item.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n)))
+                    ))
+                });
+                let ty = solver.fresh();
+                (k.clone(), if accepts_none {Ty::Option(Box::new(ty))} else {ty})
+            }).collect();
             solver.literal_structs.insert(name.clone());
             env.structs.insert(name.clone(), StructDef { name: name.clone(), fields });
             env.set_def_types.insert(def.name.clone(), Ty::Struct(name));
@@ -2690,8 +2709,8 @@ pub(crate) fn uniform_record_union<'a>(arms: &[&'a Expr]) -> Option<&'a [(String
 
 // Never substitute a storage type for a domain used as a value or
 // enumeration. Only structural checks can unfold the exact predicate.
-fn predicate_domain_only(module: &TlaModule, name: &str) -> bool {
-    fn valid(e: &Expr, name: &str, domain: bool) -> bool {
+fn predicate_domain_only(module: &TlaModule, name: &str, builtin_seq: bool) -> bool {
+    fn valid(e: &Expr, name: &str, domain: bool, builtin_seq: bool) -> bool {
         match &e.kind {
             ExprKind::Ident(n) => return n != name || domain,
             ExprKind::Infix(op @ (InfixOp::In | InfixOp::NotIn | InfixOp::SubsetEq), lhs, rhs) => {
@@ -2699,23 +2718,41 @@ fn predicate_domain_only(module: &TlaModule, name: &str) -> bool {
                 let binding = matches!(op, InfixOp::In)
                     && matches!(lhs.kind, ExprKind::Ident(_))
                     && matches!(rhs.kind, ExprKind::Ident(_));
-                return valid(lhs, name, false)
-                    && valid(rhs, name, !binding && !crate::action::expr_has_prime(lhs));
+                return valid(lhs, name, false, builtin_seq)
+                    && valid(
+                        rhs,
+                        name,
+                        !binding && !crate::action::expr_has_prime(lhs),
+                        builtin_seq,
+                    );
             }
             ExprKind::RecordSet(fs) if domain => {
-                return fs.iter().all(|(_, value)| valid(value, name, true));
+                return fs.iter().all(|(_, value)| valid(value, name, true, builtin_seq));
+            }
+            ExprKind::FuncSet { domain: keys, codomain } if domain => {
+                return valid(keys, name, false, builtin_seq)
+                    && valid(codomain, name, true, builtin_seq);
+            }
+            ExprKind::Apply { callee, args }
+                if domain
+                    && builtin_seq
+                    && matches!(&callee.kind, ExprKind::Ident(f) if f == "Seq" && f != name)
+                    && args.len() == 1 =>
+            {
+                return valid(&args[0], name, true, builtin_seq);
             }
             _ => {}
         }
         let mut ok = true;
         crate::parse::map_expr_children_mut(e, &mut |child| {
-            ok = ok && valid(child, name, false);
+            ok = ok && valid(child, name, false, builtin_seq);
             Expr::new(ExprKind::Bool(false), child.span)
         });
         ok
     }
-    module.defs.iter().all(|d| valid(&d.body, name, false))
-        && module.assumes.iter().all(|a| valid(&a.expr, name, false))
+    module.defs.iter().all(|d| {
+        valid(&d.body, name, false, builtin_seq && !d.params.iter().any(|p| p.name == "Seq"))
+    }) && module.assumes.iter().all(|a| valid(&a.expr, name, false, builtin_seq))
 }
 
 fn try_build_tagged_enum(
@@ -8407,6 +8444,9 @@ mod solver_tests {
     fn a_record_domain_used_for_choices_must_retain_its_exact_values() {
         for (body, predicate) in [
             (r"x.id \in D", true),
+            (r"x \in [Keys -> Seq(D)]", true),
+            (r"x \in [D -> Seq(Keys)]", false),
+            (r"x \in Other(D)", false),
             (r"x \in [id : D]", true),
             (r"x \subseteq D", true),
             (r"x \in D", false),
@@ -8416,7 +8456,7 @@ mod solver_tests {
         ] {
             let src = format!("---- MODULE Domains ----\nVARIABLE x\nTest == {body}\n====");
             let module = crate::parse::parse_tla(&src).unwrap();
-            assert_eq!(super::predicate_domain_only(&module, "D"), predicate, "{body}");
+            assert_eq!(super::predicate_domain_only(&module, "D", true), predicate, "{body}");
         }
     }
 
