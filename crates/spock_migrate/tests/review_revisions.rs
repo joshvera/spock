@@ -224,6 +224,127 @@ Next == x' = x /\ y' = y
 }
 
 #[test]
+fn symmetry_overrides_and_user_permutations_cannot_enlarge_the_group() {
+    // A05: CONSTANT Pick <- BadPick (subset) with violated invariant, TLC 2.19 rc=12.
+    let a05_src = r"---- MODULE M ----
+EXTENDS TLC
+CONSTANT S, a0, a1
+VARIABLE x
+Pick(T) == Permutations(T)
+BadPick(T) == Permutations(T \ {a0})
+Sym == Pick(S)
+Init == x \in S
+Next == x' = x
+Inv == x # a0
+====";
+    let a05_cfg = "CONSTANTS S = {a0, a1, a2, a3} a0 = a0 a1 = a1\nCONSTANT Pick <- BadPick\nINIT Init\nNEXT Next\nSYMMETRY Sym\nINVARIANT Inv\nCHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let out =
+            migrate_str(a05_src, Some(a05_cfg), &MigrateOptions { optimize, ..Default::default() })
+                .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(!out.code.contains("symmetry ="), "{}", out.code);
+        let notices: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("SYMMETRY Sym disabled:"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", out.diagnostics);
+        assert!(notices[0].message.contains("exploring unreduced states"));
+        let p = spock_types::load("m.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(r.unchecked.is_empty());
+        assert_eq!(r.outcome.exit_code(), 12, "{:?}", r.outcome);
+    }
+
+    // A05b: CONSTANT Pick <- BadPick where BadPick(T) == {}, TLC 2.19 rc=0 4/8.
+    let a05b_src = r"---- MODULE M ----
+EXTENDS TLC
+CONSTANT S, a0, a1
+VARIABLE x
+Pick(T) == Permutations(T)
+BadPick(T) == {}
+Sym == Pick(S)
+Init == x \in S
+Next == x' = x
+Inv == TRUE
+====";
+    for cfg in [
+        a05_cfg.to_string(),
+        a05_cfg.replace("CONSTANT Pick <- BadPick", "CONSTANT Pick <- [M] BadPick"),
+    ] {
+        for optimize in [true, false] {
+            let out = migrate_str(
+                a05b_src,
+                Some(&cfg),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(!out.code.contains("symmetry ="), "{cfg}\n{}", out.code);
+            let p = spock_types::load("m.spock", &out.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), (0, 4, 8), "{cfg}");
+        }
+    }
+
+    // Two-parameter wrapper overridden to empty: CONSTANT Pick <- NoSym, TLC 2.19 rc=0 4/8.
+    let two_arg_src = r"---- MODULE M ----
+EXTENDS TLC
+CONSTANT S
+VARIABLE x
+Pick(T, flag) == IF flag THEN Permutations(T) ELSE {}
+NoSym(T, flag) == {}
+Sym == Pick(S, TRUE)
+Init == x \in S
+Next == x' = x
+Inv == TRUE
+====";
+    let two_arg_cfg = "CONSTANT S = {a0, a1, a2, a3}\nCONSTANT Pick <- NoSym\nINIT Init\nNEXT Next\nSYMMETRY Sym\nINVARIANT Inv\nCHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            two_arg_src,
+            Some(two_arg_cfg),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(!out.code.contains("symmetry ="), "{}", out.code);
+        let p = spock_types::load("m.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(r.unchecked.is_empty());
+        assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), (0, 4, 8));
+    }
+
+    // User-defined Permutations(T) == {} without EXTENDS TLC, TLC 2.19 rc=0 4/8.
+    let user_perm_src = r"---- MODULE M ----
+CONSTANT S
+VARIABLE x
+Permutations(T) == {}
+Sym == Permutations(S)
+Init == x \in S
+Next == x' = x
+====";
+    let user_perm_cfg =
+        "CONSTANT S = {a0, a1, a2, a3}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            user_perm_src,
+            Some(user_perm_cfg),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        assert!(!out.code.contains("symmetry ="), "{}", out.code);
+        let p = spock_types::load("m.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(r.unchecked.is_empty());
+        assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), (0, 4, 8));
+    }
+}
+
+#[test]
 fn shared_field_updates_the_active_variant() {
     // A23 variant, TLC 2.19 rc=12.
     verify(

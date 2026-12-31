@@ -12,7 +12,7 @@ mod typeok;
 
 use crate::action::{
     FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, collect_unchanged_vars,
-    detect_inline_subactions, expr_has_prime, extract_symmetry_types, extract_tag_guard,
+    detect_inline_subactions, expr_has_prime, extract_symmetry_types_in_module, extract_tag_guard,
     free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr, unpack_spec,
 };
 use crate::ast::*;
@@ -17611,7 +17611,14 @@ impl<'a> Emitter<'a> {
                 None => self
                     .unsupported_errors
                     .push(format!("unknown SYMMETRY operator `{sym_name}` in .cfg")),
-                Some(def) => match extract_symmetry_types(&def.body, self.env, &self.defs) {
+                Some(def) => match extract_symmetry_types_in_module(
+                    sym_name,
+                    &def.body,
+                    self.module,
+                    self.cfg,
+                    self.env,
+                    &self.defs,
+                ) {
                     Some(syms) if !syms.is_empty() => {
                         out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
                     }
