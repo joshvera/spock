@@ -27,8 +27,6 @@ def instrument(code):
     edits = [
         ("struct State {", "struct State {\n    observed: " + ty + ","),
         ("impl State {", "impl State {\n    fn observe(self) -> Bool { self.x == 0 }"),
-        ('require {\n            let _print_args = (("value",',
-         'let payload = {\n            let _print_args = (("value",'),
         ("_print_args.1\n        };\n        State { " + field + " }",
          "_print_args\n        };\n        require payload.1;\n"
          "        State { " + field + ", observed: payload.0.1 }"),
@@ -38,6 +36,13 @@ def instrument(code):
         if code.count(old) != 1:
             raise ValueError("unexpected or ambiguous PrintT fixture layout")
         code = code.replace(old, new)
+    # Inlined PrintT expressions may wrap across multiple lines after formatting.
+    print_header = re.compile(r'require \{\n            let _print_args = \(\s*\(\s*"value",')
+    if len(print_header.findall(code)) != 1:
+        raise ValueError("unexpected or ambiguous PrintT fixture layout")
+    code = print_header.sub(
+        lambda m: m.group(0).replace("require {", "let payload = {", 1), code, count=1
+    )
     return code
 
 

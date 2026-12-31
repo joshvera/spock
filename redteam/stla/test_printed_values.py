@@ -62,3 +62,32 @@ model probe {
         for changed in (original + original, original.replace("_print_args", "_unused")):
             with self.assertRaises(ValueError):
                 instrument(changed)
+
+    def test_instrument_accepts_wrapped_inlined_print_layout(self):
+        wrapped = '''fn e() -> Int {
+    8
+}
+struct State {
+    x: Int,
+}
+impl State {
+    action init() -> State {
+        let x: Int = 0;
+        require {
+            let _print_args = (
+                (
+                    "value",
+                    8 + 1,
+                ),
+                true,
+            );
+            _print_args.1
+        };
+        State { x }
+    }
+}
+model probe {
+}'''
+        observed = instrument(wrapped)
+        self.assertIn("let payload = {\n            let _print_args = (", observed)
+        self.assertIn("State { x, observed: payload.0.1 }", observed)
