@@ -213,3 +213,24 @@ Bad == Used(Mem)[1] = 4
     run(source, "Good", |o| matches!(o, Outcome::Ok));
     run(source, "Bad", |o| matches!(o, Outcome::InvariantViolated { .. }));
 }
+
+#[test]
+fn local_zero_and_one_functions_are_not_builtin_dyadic_pairs() {
+    let source = r"---- MODULE Partitions ----
+EXTENDS Naturals
+VARIABLE x
+Indices == 1..3
+Zero == [i \in Indices |-> 0]
+One == [i \in Indices |-> 1]
+Init == x = Zero
+Next == x' = One
+Good == x = Zero \/ x = One
+Bad == x[3] = 0
+====";
+    run(source, "Good", |o| matches!(o, Outcome::Ok));
+    run(
+        source,
+        "Bad",
+        |o| matches!(o, Outcome::InvariantViolated { trace,.. } if trace.len() == 2),
+    );
+}

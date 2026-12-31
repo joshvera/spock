@@ -13730,11 +13730,11 @@ impl<'a> Emitter<'a> {
                 if let Some(t) = self.env.set_def_types.get(n) {
                     return Some(Ty::Set(Box::new(t.clone())));
                 }
-                if matches!(n.as_str(), "Zero" | "One") {
-                    return Some(Ty::Tuple(vec![Ty::Int, Ty::Int]));
-                }
                 if let Some(sig) = self.env.ops.get(n) {
                     return Some(sig.ret.clone());
+                }
+                if matches!(n.as_str(), "Zero" | "One") {
+                    return Some(Ty::Tuple(vec![Ty::Int, Ty::Int]));
                 }
                 None
             }
