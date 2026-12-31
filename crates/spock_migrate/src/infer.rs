@@ -7950,6 +7950,11 @@ fn detect_polymorphic_struct_ops(
                 Ty::Struct(s) => Some(format!("S:{s}")),
                 Ty::TaggedEnum(s) => Some(format!("T:{s}")),
                 Ty::Atom(s) => Some(format!("A:{s}")),
+                // A named range is a concrete container element too. Omitting
+                // it here conflates e.g. Set<Node> and Set<Ballot> call sites.
+                Ty::Alias(s) => Some(format!("Alias:{s}")),
+                Ty::Bool => Some("B:Bool".into()),
+                Ty::Str => Some("Str:String".into()),
                 Ty::Enum(s) => Some(format!("E:{s}")),
                 Ty::Int | Ty::Nat | Ty::Range { .. } => Some("I:Int".into()),
                 Ty::Tuple(ts) => Some(format!("Tup:{}", ts.len())),
