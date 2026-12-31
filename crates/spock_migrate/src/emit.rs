@@ -1757,6 +1757,40 @@ impl<'a> Emitter<'a> {
             && !self.cfg.constants.iter().any(|c| c.name == name)
     }
 
+    // Removing a literal prefix or adding the consecutive negatives
+    // immediately below zero gives another integer interval. Restrict this
+    // to literals so a demanded set expression can never disappear.
+    fn shifted_nat_bound(&self, set: &Expr) -> Option<i64> {
+        let ExprKind::Infix(op @ (InfixOp::SetMinus | InfixOp::Cup), base, change) = &set.kind
+        else {
+            return None;
+        };
+        if !matches!(base.kind, ExprKind::NatSet)
+            || self.configured_nat()
+            || !self.builtin_domain("Nat")
+        {
+            return None;
+        }
+        let ExprKind::SetLit(items) = &change.kind else { return None };
+        let ns = items
+            .iter()
+            .map(|item| match &item.kind {
+                ExprKind::Int(n) => Some(*n),
+                ExprKind::Prefix(PrefixOp::Neg, arg) => match arg.kind {
+                    ExprKind::Int(n) => n.checked_neg(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Option<BTreeSet<_>>>()?;
+        let n = ns.len() as i64;
+        match op {
+            InfixOp::SetMinus if ns.iter().copied().eq(0..n) => Some(n),
+            InfixOp::Cup if ns.iter().copied().eq(-n..0) => Some(-n),
+            _ => None,
+        }
+    }
+
     fn is_structural_set_rhs(&self, expr: &Expr, lhs_ty: Option<&Ty>, depth: usize) -> bool {
         if depth > 12 {
             return false;
@@ -1768,6 +1802,7 @@ impl<'a> Emitter<'a> {
         match &expr.kind {
             ExprKind::IntSet | ExprKind::NatSet | ExprKind::StrSet | ExprKind::BoolSet => true,
             ExprKind::SetFilter { bound, .. } if self.integer_filter(bound) => true,
+            _ if self.shifted_nat_bound(expr).is_some() => true,
             ExprKind::Prefix(PrefixOp::Powerset, _) | ExprKind::RecordSet(_) => true,
             ExprKind::Prefix(PrefixOp::Union, inner) => {
                 matches!(&inner.kind, ExprKind::SetLit(items) if !items.is_empty())
@@ -1801,8 +1836,7 @@ impl<'a> Emitter<'a> {
                 {
                     return true;
                 }
-                // Only unfold a 0-arg named set def when its body is structural (e.g.
-                // `Message`, `SignedBlock`, `Ledger`), NOT a concrete constant or `Clock == Nat \ {0}`.
+                // Unfold only zero-argument definitions with structural membership tests.
                 self.defs.get(n.as_str()).is_some_and(|d| {
                     d.params.is_empty() && self.is_structural_set_rhs(&d.body, lhs_ty, depth + 1)
                 })
@@ -2126,6 +2160,10 @@ impl<'a> Emitter<'a> {
                 String::new()
             };
             return format!("({{ let {local}: Int = {lhs_str}; {guard}({predicate}) }})");
+        }
+
+        if let Some(lower) = self.shifted_nat_bound(rhs) {
+            return format!("(({lhs_str}) >= {lower})");
         }
 
         // 1. Primitive infinite / built-in TLA+ sets.
@@ -10150,19 +10188,14 @@ impl<'a> Emitter<'a> {
                 let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
                 return format!("{value} {cmp} 0");
             }
+            if let Some(lower) = self.shifted_nat_bound(rhs) {
+                let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
+                return format!("({value}) {cmp} {lower}");
+            }
             if let ExprKind::Infix(InfixOp::SetMinus, base, sub) = &rhs.kind
                 && matches!(base.kind, ExprKind::NatSet)
             {
                 let value = self.emit_expr(lhs, scope, Some(&Ty::Int));
-                // Removing exactly the prefix 0, 1, ... only moves the lower bound.
-                if let ExprKind::SetLit(xs) = &sub.kind
-                    && xs
-                        .iter()
-                        .enumerate()
-                        .all(|(i, x)| matches!(x.kind, ExprKind::Int(n) if n == i as i64))
-                {
-                    return format!("{value} {cmp} {}", xs.len());
-                }
                 // Both operands are demanded even for a negative candidate.
                 let removed = self.emit_set_value(sub, scope);
                 let pair = fresh_local_name("_nat_diff", scope);
@@ -10170,6 +10203,46 @@ impl<'a> Emitter<'a> {
                     "({{ let {pair} = ({value}, {removed}); {pair}.0 >= 0 && !({pair}.0 in {pair}.1) }})"
                 );
                 return if matches!(op, InfixOp::NotIn) { format!("!{check}") } else { check };
+            }
+        }
+
+        // Construct the candidate and every finite factor before checking
+        // any component. A false first component cannot hide a bad factor.
+        if matches!(op, InfixOp::In | InfixOp::NotIn)
+            && matches!(rhs.kind, ExprKind::Infix(InfixOp::CartProd, _, _))
+            && !self.configured_nat()
+            && self.builtin_domain("Nat")
+            && let Some(Ty::Tuple(types)) = self.guess_expr_ty(lhs, scope)
+        {
+            let mut factors = Vec::new();
+            flatten_cart_prod(rhs, &mut factors);
+            if types.len() == factors.len()
+                && factors.iter().any(|f| matches!(f.kind, ExprKind::NatSet))
+            {
+                let name = fresh_local_name("_product", scope);
+                let candidate = if factors.iter().all(|f| matches!(f.kind, ExprKind::NatSet)) {
+                    name.clone()
+                } else {
+                    format!("{name}.0")
+                };
+                let mut values = vec![self.emit_expr(lhs, scope, Some(&Ty::Tuple(types)))];
+                let mut tests = Vec::new();
+                for (i, factor) in factors.iter().enumerate() {
+                    let part = format!("{candidate}.{i}");
+                    if matches!(factor.kind, ExprKind::NatSet) {
+                        tests.push(format!("{part} >= 0"));
+                    } else {
+                        tests.push(format!("{part} in {name}.{}", values.len()));
+                        values.push(self.emit_set_value(factor, scope));
+                    }
+                }
+                let neg = if matches!(op, InfixOp::NotIn) { "!" } else { "" };
+                let tuple = if values.len() == 1 {
+                    values.remove(0)
+                } else {
+                    format!("({})", values.join(", "))
+                };
+                return format!("{neg}({{ let {name} = {tuple}; {} }})", tests.join(" && "));
             }
         }
 

@@ -245,3 +245,35 @@ Inv == x \in Int",
     let err = migrate_str(&source, Some(&cfg), &Default::default()).unwrap_err();
     assert!(err.contains("Int <- Finite"), "{err}");
 }
+
+#[test]
+fn shifted_nat_sets_and_products_check_only_finite_candidates() {
+    for optimize in [true, false] {
+        for (pred, expected) in [
+            (r"{x} \subseteq (Nat \ {1,0})", true),
+            (r"{0,x} \subseteq (Nat \ {0})", false),
+            (r"-1 \in (Nat \cup {-1})", true),
+            (r"-3 \in (Nat \cup {-1,-2})", false),
+            (r"<<TRUE,x>> \in BOOLEAN \X Nat", true),
+            (r"<<FALSE,x>> \notin {TRUE} \X Nat", true),
+            (r"<<x,-1>> \in Nat \X Nat", false),
+        ] {
+            let body = format!("Init == x = 99\nNext == UNCHANGED x\nInv == {pred}");
+            let r = outcome(&body, CFG, optimize);
+            assert!(
+                matches!(r, Outcome::Ok) && expected
+                    || matches!(r, Outcome::InvariantViolated { .. }) && !expected,
+                "{pred}: {r:?}"
+            );
+        }
+        let body = r"Init == x = 0
+Next == UNCHANGED x
+Inv == <<-1,x>> \in Nat \X {1 \div x}";
+        assert!(matches!(outcome(body, CFG, optimize), Outcome::Error { .. }));
+        let cfg = format!("{CFG}CONSTANT Nat = {{0,2,4}}\n");
+        let body = r"Init == x = 3
+Next == UNCHANGED x
+Inv == x \notin (Nat \cup {-1}) /\ ~({x} \subseteq (Nat \ {0}))";
+        assert!(matches!(outcome(body, &cfg, optimize), Outcome::Ok));
+    }
+}
