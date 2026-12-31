@@ -7223,6 +7223,20 @@ impl<'a> Emitter<'a> {
                         rendered
                     };
                 }
+                // ENABLED on a Boolean state field is the field itself.
+                // (ENABLED b)' reads b in the enclosing successor. Moving
+                // the prime inside ENABLED would start a fresh search for b'.
+                if let ExprKind::Prefix(PrefixOp::Enabled, predicate) = &inner.kind
+                    && let ExprKind::Ident(name) = &predicate.kind
+                    && !scope.locals.contains_key(name)
+                    && matches!(self.env.vars.get(name), Some(Ty::Bool))
+                {
+                    let successor = Expr::new(
+                        ExprKind::Postfix(PostfixOp::Prime, predicate.clone()),
+                        expr.span,
+                    );
+                    return self.emit_expr(&successor, scope, expected);
+                }
                 // General compound primed expr (e.g. `weight[p]'` -> `weight_next[p]`):
                 if !matches!(inner.kind, ExprKind::Ident(_)) {
                     let primed_inner = prime_state_vars(inner, &self.var_set);
