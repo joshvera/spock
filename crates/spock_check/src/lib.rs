@@ -4,7 +4,9 @@
 //! A report's key is the spock build, the lowered program with its spans, and the options that
 //! change the answer. The program is what the engine reads, so the key covers every file the
 //! model was lowered from and nothing else. The worker count isn't in it: the engine reports the
-//! same with any number of workers, violations included (RFD0004).
+//! same with any number of workers, violations included (RFD0004). GPU and CPU share the key for
+//! the same reason: a completed GPU check is that answer, and an ineligible model is not stored
+//! as one.
 //!
 //! The cache never changes an answer: anything missing, corrupt or unreadable is a miss, and
 //! anything unwritable is skipped.
@@ -164,11 +166,90 @@ struct Kept {
     when: SystemTime,
 }
 
+/// Decode a hit before recording its use. A fresh hit needs no merge or second store read.
+fn lookup(store: &Store, key: &Digest) -> Option<(Kept, bool)> {
+    let (bytes, refresh) = store.get_with_refresh(key, RETENTION)?;
+    Some((postcard::from_bytes(bytes).ok()?, refresh))
+}
+
+/// A stored report. `report` is borrowed while encoding so a GPU success can be
+/// kept without cloning the engine's value. The bytes decode as [`Kept`].
+#[derive(Serialize)]
+struct KeptRef<'a> {
+    report: &'a Report,
+    when: SystemTime,
+}
+
+fn cacheable(report: &Report) -> bool {
+    !report.outcome.is_engine_failure() && !report.outcome.is_out_of_memory()
+}
+
+fn encode(report: &Report) -> Option<Vec<u8>> {
+    if !cacheable(report) {
+        return None;
+    }
+    postcard::to_stdvec(&KeptRef { report, when: SystemTime::now() }).ok()
+}
+
+/// Which execution backend produced a cached report (RFD0002).
+///
+/// CPU and GPU cannot share a cache entry: the GPU engine ignores partial-order
+/// reduction (`options.por`), stops at whole-frontier `--max-distinct` boundaries,
+/// and leaves `distinct_by_depth` empty, so its counts and stop messages can differ
+/// from the CPU engine for the same `Program` and `Options`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Backend {
+    Cpu,
+    Gpu,
+}
+
+/// The stored report for this program, options and backend, if `session` has one.
+///
+/// The printed time is the run that first stored it, as for any other hit (RFD0002).
+pub fn cached_in_for(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    session: &Session<'_>,
+) -> Option<Checked> {
+    let key = report_key(session.cache.build, program, options, backend)?;
+    let (kept, refresh) = lookup(&session.snapshot, &key)?;
+    if refresh {
+        session.pending.lock().unwrap_or_else(|e| e.into_inner()).used.push(key);
+    }
+    Some(Checked { report: kept.report, source: Source::Cache { when: kept.when } })
+}
+
+/// The stored CPU report for this program and options, if `session` has one.
+pub fn cached_in(program: &Program, options: &Options, session: &Session<'_>) -> Option<Checked> {
+    cached_in_for(program, options, Backend::Cpu, session)
+}
+
+/// Remember a finished report for `backend` on `session`. Engine failures,
+/// out-of-memory stops and timed searches are not answers and are not stored.
+pub fn remember_for(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+    session: &Session<'_>,
+    report: &Report,
+) {
+    let Some(key) = report_key(session.cache.build, program, options, backend) else { return };
+    let Some(bytes) = encode(report) else { return };
+    session.pending.lock().unwrap_or_else(|e| e.into_inner()).added.push((key, bytes.into()));
+}
+
+/// Remember a finished CPU report on `session`.
+pub fn remember(program: &Program, options: &Options, session: &Session<'_>, report: &Report) {
+    remember_for(program, options, Backend::Cpu, session, report);
+}
+
 /// What a report depends on.
 #[derive(Serialize)]
 struct Key<'a> {
     format: &'static str,
     build: BuildId,
+    backend: Backend,
     program: &'a Program,
     max_distinct: Option<u64>,
     max_generated: Option<u64>,
@@ -181,7 +262,12 @@ struct Key<'a> {
     sleep_after: u64,
 }
 
-fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Digest> {
+fn report_key(
+    build: BuildId,
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> Option<Digest> {
     // Name every option so a new limit or reduction cannot silently reuse
     // an incompatible result. Both single checks and suites use this key.
     let Options {
@@ -206,6 +292,7 @@ fn report_key(build: BuildId, program: &Program, options: &Options) -> Option<Di
     Digest::try_of(&Key {
         format: FORMAT,
         build,
+        backend,
         program,
         max_distinct,
         max_generated,
@@ -225,25 +312,12 @@ pub fn check_in(program: &Program, options: &Options, session: Option<&Session<'
     let Some(session) = session else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    let key = report_key(session.cache.build, program, options);
-    let Some(key) = key else {
-        return Checked { report: spock_engine::check(program, options), source: Source::Checked };
-    };
-    if let Some(kept) =
-        session.snapshot.get(&key).and_then(|bytes| postcard::from_bytes::<Kept>(bytes).ok())
-    {
-        session.pending.lock().unwrap_or_else(|e| e.into_inner()).used.push(key);
-        return Checked { report: kept.report, source: Source::Cache { when: kept.when } };
+    if let Some(hit) = cached_in(program, options, session) {
+        return hit;
     }
     let report = spock_engine::check(program, options);
-    if report.outcome.is_engine_failure() || report.outcome.is_out_of_memory() {
-        return Checked { report, source: Source::Checked };
-    }
-    let kept = Kept { report, when: SystemTime::now() };
-    if let Ok(bytes) = postcard::to_stdvec(&kept) {
-        session.pending.lock().unwrap_or_else(|e| e.into_inner()).added.push((key, bytes.into()));
-    }
-    Checked { report: kept.report, source: Source::Checked }
+    remember(program, options, session, &report);
+    Checked { report, source: Source::Checked }
 }
 
 /// Checks `program` as `spock_engine::check` does, answered from `cache` when it has the report
@@ -252,25 +326,23 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
     let Some(cache) = cache else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
-    let key = report_key(cache.build, program, options);
+    let key = report_key(cache.build, program, options, Backend::Cpu);
     // A program that doesn't serialize can't be keyed: it is checked without the cache.
     let Some(key) = key else {
         return Checked { report: spock_engine::check(program, options), source: Source::Checked };
     };
     let store: Store = cache.dir.read(STORE).unwrap_or_default();
-    if let Some(kept) = store.get(&key).and_then(|bytes| postcard::from_bytes::<Kept>(bytes).ok()) {
-        cache.commit(&Generation { used: vec![key], added: Vec::new() });
+    if let Some((kept, refresh)) = lookup(&store, &key) {
+        if refresh {
+            cache.commit(&Generation { used: vec![key], added: Vec::new() });
+        }
         return Checked { report: kept.report, source: Source::Cache { when: kept.when } };
     }
     drop(store);
     let report = spock_engine::check(program, options);
     // An engine failure or host memory stop is not an answer about the model.
-    if report.outcome.is_engine_failure() || report.outcome.is_out_of_memory() {
-        return Checked { report, source: Source::Checked };
-    }
-    let kept = Kept { report, when: SystemTime::now() };
-    if let Ok(bytes) = postcard::to_stdvec(&kept) {
+    if let Some(bytes) = encode(&report) {
         cache.commit(&Generation { used: Vec::new(), added: vec![(key, bytes.into())] });
     }
-    Checked { report: kept.report, source: Source::Checked }
+    Checked { report, source: Source::Checked }
 }

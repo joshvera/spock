@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 from zipfile import ZipFile
 
+from compare import CONFIRMED, REPLAYED
+from controls import CONTROLS
 from corpus import BASE, cases, read_manifest, verify
 from run import summarize
 from runner import execute, key, populate, relative
@@ -35,13 +37,15 @@ class IndustryInputs(unittest.TestCase):
         with ZipFile(BASE / "oracles.zip") as archive:
             expected = [k + ".log" for k in regressions]
             expected += [k + ".replay.log" for k, r in regressions.items()
-                         if r["status"] == "replayed-witness"]
+                         if r["status"] in REPLAYED]
+            expected += [f"{k}.{control}.log" for k, r in regressions.items()
+                         if r["status"] == "controlled-invariant" for control in CONTROLS]
             self.assertEqual(sorted(archive.namelist()), sorted(expected))
             self.assertIsNone(archive.testzip())
         for ident, row in regressions.items():
             case = index[ident]
             self.assertTrue(manifest[case["project"]]["vendored"])
-            self.assertIn(row["status"], ("clean-match", "witness-match", "replayed-witness"))
+            self.assertIn(row["status"], CONFIRMED)
             for field in ("project", "config", "module"):
                 self.assertEqual(row[field], case[field])
 

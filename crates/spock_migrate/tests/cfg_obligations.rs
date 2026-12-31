@@ -55,10 +55,49 @@ fn invalid_config_cannot_swallow_a_later_obligation() {
         "INIT Init INIT Init NEXT Next",
         "INIT Init NEXT Next SPECIFICATION Spec",
         "INIT Init NEXT Next CHECK_DEADLOCK TRUE CHECK_DEADLOCK FALSE",
-        "INIT Init NEXT Next INVARIANT PROPERTY Good",
     ] {
         assert!(parse_cfg(cfg).is_err(), "accepted malformed input {cfg}");
     }
+}
+
+#[test]
+fn a_commented_out_properties_section_does_not_reject_the_config() {
+    let cfg = parse_cfg(
+        r#"
+SPECIFICATION Spec
+INVARIANT Inv
+PROPERTIES
+    \* temporal properties stay disabled while the constraint is on
+\*  PropertyAllKeysReturned
+CONSTRAINT Limit
+SYMMETRY Symmetry
+"#,
+    )
+    .unwrap();
+    assert!(cfg.properties.is_empty(), "{cfg:?}");
+    assert_eq!(cfg.invariants, ["Inv"]);
+    assert_eq!(cfg.constraints, ["Limit"]);
+    assert_eq!(cfg.symmetry.as_deref(), Some("Symmetry"));
+
+    let src = r#"
+---- MODULE EmptyProps ----
+VARIABLE x
+Init == x = FALSE
+Next == x' = ~x
+Spec == Init /\ [][Next]_x
+Inv == x \/ ~x
+Limit == TRUE
+Symmetry == {}
+====
+"#;
+    let migrated = migrate_str(
+        src,
+        Some("SPECIFICATION Spec\nINVARIANT Inv\nPROPERTIES\n\\* PropertyAllKeysReturned\nCONSTRAINT Limit\n"),
+        &MigrateOptions::default(),
+    )
+    .expect("empty PROPERTIES is a legal TLC section");
+    assert!(migrated.typecheck_errors.is_empty(), "{:?}", migrated.typecheck_errors);
+    assert!(!migrated.code.is_empty());
 }
 
 #[test]
@@ -86,5 +125,65 @@ fn an_invalid_scope_cannot_become_a_global_assignment() {
     for assignment in ["F <- [] G", "F <- [N G", "F = [] 2", "F = [N 2"] {
         let cfg = format!("CONSTANT {assignment} INIT Init NEXT Next");
         assert!(parse_cfg(&cfg).is_err(), "{assignment}");
+    }
+}
+
+#[test]
+fn false_constant_hooks_are_configuration_errors_even_when_aliased() {
+    let src =
+        MODEL.replace("Post == FALSE", "Post == FALSE\nAlias == Post\nOk == TRUE\nBad == x /\\ ~x");
+    for kind in ["INVARIANT", "PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT"] {
+        for hook in ["Post", "Alias"] {
+            let cfg = format!("INIT Init NEXT Next {kind} {hook}");
+            let err = migrate_str(&src, Some(&cfg), &Default::default()).unwrap_err();
+            assert!(err.contains(kind) && err.contains(hook) && err.contains("FALSE"), "{err}");
+        }
+        // True constants and state predicates that happen to be false are
+        // legal. Their meaning belongs to the configured check.
+        for hook in ["Ok", "Bad"] {
+            let cfg = format!("INIT Init NEXT Next {kind} {hook}");
+            migrate_str(&src, Some(&cfg), &Default::default()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn named_theorem_requires_the_configured_specification_as_its_premise() {
+    let source = MODEL.replace(
+        "Post == FALSE",
+        r"Other == Spec
+THEOREM Plain == [](x = FALSE)
+THEOREM Foreign == Other => [](x = FALSE)
+THEOREM T == Spec => [](x = FALSE)",
+    );
+    for config in [
+        "SPECIFICATION Spec INVARIANT T",
+        "SPECIFICATION Spec PROPERTY Plain",
+        "SPECIFICATION Spec PROPERTY Foreign",
+        "INIT Init NEXT Next PROPERTY T",
+    ] {
+        let err = migrate_str(&source, Some(config), &Default::default()).unwrap_err();
+        assert!(err.contains("theorem"), "{config}: {err}");
+    }
+    for optimize in [false, true] {
+        for (next, holds) in [("~x", false), ("x", true)] {
+            let m = migrate_str(
+                &source.replace("~x", next),
+                Some("SPECIFICATION Spec PROPERTY T"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("theorem.spock", &m.code, None).unwrap();
+            let report = spock_engine::check(&p, &spock_engine::Options::exact());
+            if holds {
+                assert!(matches!(report.outcome, spock_engine::Outcome::Ok), "{report:?}");
+            } else {
+                assert!(
+                    matches!(report.outcome, spock_engine::Outcome::InvariantViolated { ref name, ref trace } if name == "State::t" && trace.len() == 2),
+                    "{report:?}"
+                );
+            }
+        }
     }
 }

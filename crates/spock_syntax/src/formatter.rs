@@ -9,7 +9,7 @@ mod trivia;
 use crate::{
     Diagnostic, Span,
     lexer::{Punct, Tok},
-    parse,
+    parser::parse_tokens,
 };
 use pretty::Arena;
 use trivia::Stream;
@@ -21,7 +21,7 @@ use trivia::Stream;
 /// Invalid syntax is rejected before formatting. Uses LF and a final newline for nonempty sources.
 pub fn format(source: &str) -> Result<String, Diagnostic> {
     let stream = Stream::new(source)?;
-    let file = parse(source)?;
+    let file = parse_tokens(&stream.tokens)?;
     if stream.pieces.is_empty() {
         return Ok(String::new());
     }
@@ -32,7 +32,7 @@ pub fn format(source: &str) -> Result<String, Diagnostic> {
     }
     let arena = Arena::new();
     let printer = printer::Printer::new(&arena, &stream, &layout);
-    let mut result = String::new();
+    let mut result = String::with_capacity(source.len() + 1);
     printer
         .document()
         .render_fmt(100, &mut result)
@@ -44,26 +44,31 @@ pub fn format(source: &str) -> Result<String, Diagnostic> {
             "formatting would change tokens, comments or parser-sensitive adjacency; source left unchanged",
         )
     };
-    let rendered = Stream::new(&result).map_err(|_| refused())?;
-    if !stream.same_source(&rendered) || parse(&result).is_err() {
-        return Err(refused());
-    }
-    // Add punctuation only after the whitespace-only layout has passed its identity guard.
-    // Layout marks collections from the AST: a comma inside a block is not a list separator.
-    let punctuated = trailing_commas(&rendered, &layout);
+    // Identical bytes already passed both lexing and parsing above. Still
+    // inspect multiline collections, which can require a trailing comma.
+    let changed;
+    let rendered = if result == source {
+        &stream
+    } else {
+        changed = Stream::new(&result).map_err(|_| refused())?;
+        if !stream.same_source(&changed) || parse_tokens(&changed.tokens).is_err() {
+            return Err(refused());
+        }
+        &changed
+    };
+    let Some(punctuated) = trailing_commas(rendered, &layout) else {
+        return Ok(result);
+    };
     let after = Stream::new(&punctuated).map_err(|_| refused())?;
-    if !same_with_trailing_commas(&rendered, &after) || parse(&punctuated).is_err() {
+    if !same_with_trailing_commas(rendered, &after) || parse_tokens(&after.tokens).is_err() {
         return Err(refused());
     }
-    if punctuated != result {
-        // Measure the commas too. They can push a nested collection past the width limit.
-        // Each round only adds a missing trailing comma to an existing collection.
-        return format(&punctuated);
-    }
-    Ok(punctuated)
+    // Measure the commas too. They can push a nested collection past the width limit.
+    // Each round only adds a missing trailing comma to an existing collection.
+    format(&punctuated)
 }
 
-fn trailing_commas(stream: &Stream<'_>, layout: &layout::Layout) -> String {
+fn trailing_commas(stream: &Stream<'_>, layout: &layout::Layout) -> Option<String> {
     let mut inserts = Vec::new();
     for info in &layout.tokens {
         let Some(container) = info.container else { continue };
@@ -79,6 +84,9 @@ fn trailing_commas(stream: &Stream<'_>, layout: &layout::Layout) -> String {
             inserts.push(last.span.hi as usize);
         }
     }
+    if inserts.is_empty() {
+        return None;
+    }
     inserts.sort_unstable();
     inserts.dedup();
     let mut out = String::with_capacity(stream.source.len() + inserts.len());
@@ -89,7 +97,7 @@ fn trailing_commas(stream: &Stream<'_>, layout: &layout::Layout) -> String {
         at = end;
     }
     out.push_str(&stream.source[at..]);
-    out
+    Some(out)
 }
 
 /// Compare every original lexeme, comment and sensitive edge, ignoring only added trailing

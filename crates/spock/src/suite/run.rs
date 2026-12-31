@@ -10,7 +10,7 @@ use std::{
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
-        Mutex,
+        LazyLock, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -58,6 +58,25 @@ pub(crate) struct ProofSettings {
     pub(crate) dump_smt: bool,
     /// How many steps from `init` to look for each CTI's pre-state; 0 doesn't look.
     pub(crate) triage_depth: usize,
+}
+
+impl ProofSettings {
+    fn options(
+        &self,
+        program: &Program,
+        lane: NonZeroUsize,
+        cache: &CacheSettings,
+    ) -> ProveOptions {
+        ProveOptions {
+            solver: self.solver,
+            timeout: self.timeout,
+            workers: self.solver.default_proof_workers(program, lane.get()),
+            check_vacuity: self.check_vacuity,
+            dump_smt: self.dump_smt,
+            no_cache: !cache.enabled,
+            cache_dir: cache.dir.clone(),
+        }
+    }
 }
 
 impl Default for ProofSettings {
@@ -135,23 +154,28 @@ pub(crate) struct SuiteRun {
 
 /// Runs every case, `observer` hearing of each, and gives their results in discovery order.
 pub(crate) fn run(cases: &[Case], config: &RunConfig, observer: &dyn Observer) -> SuiteRun {
-    let cache = config
-        .cache
-        .enabled
-        .then(|| config.cache.dir.clone().or_else(Cache::default_path))
-        .flatten()
-        .and_then(|path| Cache::open(&path));
-    let cache_session = cache.as_ref().map(Cache::session);
+    // The report cache answers an unchanged check before GPU or CPU exploration.
+    // Metal/PTX archives are a compiler cache and do not replace that result.
+    let cache = LazyLock::new(|| {
+        config
+            .cache
+            .enabled
+            .then(|| config.cache.dir.clone().or_else(Cache::default_path))
+            .flatten()
+            .and_then(|path| Cache::open(&path))
+    });
+    let cache_session = OnceLock::new();
+    let cpu_cache = || cache_session.get_or_init(|| cache.as_ref().map(Cache::session)).as_ref();
     let work = |index, share| {
         let case = &cases[index];
         observer.started(index, case, share);
         let context = Context { index, case, observer };
-        let run = run_case(&context, share, config, cache_session.as_ref());
+        let run = run_case(&context, share, config, cpu_cache);
         observer.finished(index, case, &run);
         run
     };
     let scheduled = schedule(cases.len(), config.budget, &work);
-    if let Some(session) = cache_session {
+    if let Some(Some(session)) = cache_session.into_inner() {
         session.commit();
     }
     let runs = scheduled
@@ -232,11 +256,11 @@ struct Context<'a> {
     observer: &'a dyn Observer,
 }
 
-fn run_case(
+fn run_case<'a>(
     context: &Context<'_>,
     workers: NonZeroUsize,
     config: &RunConfig,
-    cache: Option<&spock_check::Session<'_>>,
+    cache: impl FnOnce() -> Option<&'a spock_check::Session<'a>>,
 ) -> CaseRun {
     let case = context.case;
     let model = match &case.subject {
@@ -294,11 +318,36 @@ fn run_case(
                 auto_symmetry: *auto_symmetry,
                 ..Options::default()
             };
-            // A configured GPU is a preference. An explicit --gpu still exercises it.
-            let use_gpu = *gpu && !(*prefer_cpu_for_tiny && tiny_state_space(&loaded.program));
-            explicit(loaded, &options, cache, use_gpu.then_some(&config.cache))
+            // A configured GPU is a preference. An explicit `--gpu` still exercises it,
+            // while an opt-in `SPOCK_PACKED_CPU` overrides the default GPU preference.
+            let packed_cpu = packed_cpu_mode(*gpu && !*prefer_cpu_for_tiny);
+            let use_gpu = *gpu
+                && packed_cpu.is_none()
+                && !(*prefer_cpu_for_tiny && tiny_state_space(&loaded.program));
+            explicit(loaded, &options, cache, use_gpu.then_some(&config.cache), packed_cpu)
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type PackedCpuMode = spock_engine::packed_cpu::Mode;
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+type PackedCpuMode = ();
+
+fn packed_cpu_mode(explicit_gpu: bool) -> Option<PackedCpuMode> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !explicit_gpu {
+        return match std::env::var("SPOCK_PACKED_CPU").as_deref() {
+            Ok("auto") => Some(spock_engine::packed_cpu::Mode::Auto),
+            Ok("try") => Some(spock_engine::packed_cpu::Mode::Try),
+            Ok("require") => Some(spock_engine::packed_cpu::Mode::Require),
+            _ => None,
+        };
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = explicit_gpu;
+    None
 }
 
 /// The concrete loader accepted an abstract model; it should not, but say so rather than check
@@ -310,48 +359,73 @@ fn unbound_problem(case: &Case) -> FileProblem {
     FileProblem { detail: format!("{}: {message}\n", case.spec), message, location: None }
 }
 
-fn explicit(
+fn explicit<'a>(
     loaded: Loaded,
     options: &Options,
-    cache: Option<&spock_check::Session<'_>>,
+    cache: impl FnOnce() -> Option<&'a spock_check::Session<'a>>,
     gpu: Option<&CacheSettings>,
+    packed_cpu: Option<PackedCpuMode>,
 ) -> CaseRun {
     let mut notes = Vec::new();
+    // Timed searches use this invocation's clock and are never stored. The experimental
+    // packed CPU path must neither consume nor populate the regular result cache. GPU
+    // and CPU use separate cache keys (RFD0002) because GPU ignores `options.por`, stops
+    // at whole-frontier `--max-distinct` boundaries, and leaves `distinct_by_depth` empty.
+    let session =
+        if options.max_duration.is_none() && packed_cpu.is_none() { cache() } else { None };
+    if gpu.is_some()
+        && let Some(hit) = session.and_then(|session| {
+            spock_check::cached_in_for(&loaded.program, options, spock_check::Backend::Gpu, session)
+        })
+    {
+        notes.extend(hit.source.note().map(|note| format!("spock: {note}")));
+        let Loaded { program, expect, .. } = loaded;
+        return CaseRun {
+            actual: Actual::Answered {
+                program: Box::new(program),
+                expect,
+                answer: Answer::Checked { report: hit.report, cached: true },
+            },
+            notes,
+        };
+    }
     let gpu_report =
         gpu.and_then(|settings| check_on_gpu(&loaded.program, options, settings, &mut notes));
-    // The experimental CPU path must neither consume nor populate the regular result cache.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let gpu_report = if gpu.is_none() && std::env::var_os("SPOCK_PACKED_CPU").is_some() {
+    let gpu_report = if let Some(policy) = packed_cpu {
         use spock_engine::packed_cpu;
-        match std::env::var("SPOCK_PACKED_CPU").as_deref() {
-            Ok(mode @ ("auto" | "try" | "require")) => {
-                let policy = match mode {
-                    "auto" => packed_cpu::Mode::Auto,
-                    "try" => packed_cpu::Mode::Try,
-                    _ => packed_cpu::Mode::Require,
-                };
-                let result = packed_cpu::check(&loaded.program, options, policy);
-                Some(match result {
-                    Ok(run) => {
-                        eprintln!("spock: experimental packed CPU, {}", run.detail);
-                        run.report
-                    }
-                    Err(reason) if mode != "require" => {
-                        eprintln!("spock: packed CPU declined ({reason}), using ordinary CPU");
-                        spock_engine::check(&loaded.program, options)
-                    }
-                    Err(reason) => packed_cpu::failure(format!("packed CPU declined: {reason}")),
-                })
+        let result = packed_cpu::check(&loaded.program, options, policy);
+        Some(match result {
+            Ok(run) => {
+                eprintln!("spock: experimental packed CPU, {}", run.detail);
+                run.report
             }
-            _ => gpu_report,
-        }
+            Err(reason) if !matches!(policy, packed_cpu::Mode::Require) => {
+                eprintln!("spock: packed CPU declined ({reason}), using ordinary CPU");
+                spock_engine::check(&loaded.program, options)
+            }
+            Err(reason) => packed_cpu::failure(format!("packed CPU declined: {reason}")),
+        })
     } else {
         gpu_report
     };
     let (report, cached) = match gpu_report {
-        Some(report) => (report, false),
+        Some(report) => {
+            if gpu.is_some()
+                && let Some(session) = session
+            {
+                spock_check::remember_for(
+                    &loaded.program,
+                    options,
+                    spock_check::Backend::Gpu,
+                    session,
+                    &report,
+                );
+            }
+            (report, false)
+        }
         None => {
-            let checked = spock_check::check_in(&loaded.program, options, cache);
+            let checked = spock_check::check_in(&loaded.program, options, session);
             notes.extend(checked.source.note().map(|note| format!("spock: {note}")));
             (checked.report, matches!(checked.source, Source::Cache { .. }))
         }
@@ -425,11 +499,15 @@ fn gpu_check(
             return (Ok(result), Some(pid));
         }
     }
+    let effective = Options {
+        max_memory_bytes: options.max_memory_bytes.or_else(spock_engine::memory::env_max_memory),
+        ..*options
+    };
     let backend = spock_gpu::Backend::Auto;
     let result = match (cache.enabled, cache.dir.as_deref()) {
-        (false, _) => spock_gpu::check_with_cache(program, options, backend, None),
-        (true, Some(dir)) => spock_gpu::check_with_cache(program, options, backend, Some(dir)),
-        (true, None) => spock_gpu::check(program, options, backend),
+        (false, _) => spock_gpu::check_with_cache(program, &effective, backend, None),
+        (true, Some(dir)) => spock_gpu::check_with_cache(program, &effective, backend, Some(dir)),
+        (true, None) => spock_gpu::check(program, &effective, backend),
     };
     (result, None)
 }
@@ -504,15 +582,7 @@ fn prove(
     config: &RunConfig,
     context: &Context<'_>,
 ) -> CaseRun {
-    let options = ProveOptions {
-        solver: settings.solver,
-        timeout: settings.timeout,
-        workers: config.budget.proof_workers(workers, settings.solver, &loaded.program),
-        check_vacuity: settings.check_vacuity,
-        dump_smt: settings.dump_smt,
-        no_cache: !config.cache.enabled,
-        cache_dir: config.cache.dir.clone(),
-    };
+    let options = settings.options(&loaded.program, workers, &config.cache);
     let progress = |event| context.observer.prove_event(context.index, context.case, event);
     let report = spock_smt::prove_with_progress(&loaded.program, &options, &progress);
     let triage = triage(&loaded.program, &report, settings, context);
@@ -565,6 +635,28 @@ mod tests {
             );
             let p = spock_types::load("test.spock", &source, None).unwrap();
             assert_eq!(tiny_state_space(&p), tiny, "{ty}");
+        }
+    }
+
+    #[test]
+    fn capping_a_suite_keeps_one_native_float_session_per_model() {
+        let cache = CacheSettings { enabled: false, dir: None };
+        let mut program = Program::default();
+        program.tys.push(spock_ir::Type::Int);
+        let native = ProofSettings { solver: Solver::Native, ..ProofSettings::default() };
+        let budget = WorkerBudget::from_flag(Some(8)).unwrap();
+        let lanes = budget.lanes(3);
+        assert_eq!(lanes.len(), 3);
+        for &lane in &lanes {
+            assert_eq!(native.options(&program, lane, &cache).workers, lane.get());
+        }
+        program.tys.push(spock_ir::Type::Float(spock_ir::float::FloatType::F64));
+        for lane in lanes.into_iter().chain(budget.lanes(1)) {
+            assert_eq!(native.options(&program, lane, &cache).workers, 1);
+            for solver in [Solver::Z3, Solver::Cvc5] {
+                let external = ProofSettings { solver, ..native.clone() };
+                assert_eq!(external.options(&program, lane, &cache).workers, lane.get());
+            }
         }
     }
 

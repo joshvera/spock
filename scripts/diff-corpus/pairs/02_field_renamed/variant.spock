@@ -1,0 +1,32 @@
+// Variant spec with field `count` renamed to `steps`.
+struct State {
+    steps: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { steps: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.steps < 3;
+        State { steps: self.steps + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.steps == 3;
+        State { steps: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

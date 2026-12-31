@@ -1,0 +1,383 @@
+{
+  "schema_version": 1,
+  "description": "Metamorphic and refactoring fixture pairs for validating `spock diff` against its authoritative CLI and JSON contract.",
+  "pairs": [
+    {
+      "id": "01_identical_noop",
+      "category": "baseline",
+      "description": "Exact copy of a 4-state wrapping counter; sanity baseline with empty structural diff.",
+      "base": "01_identical_noop/base.spock",
+      "variant": "01_identical_noop/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "empty": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["verbatim identical specs"]
+    },
+    {
+      "id": "02_field_renamed",
+      "category": "rename",
+      "description": "Rename State field `count` -> `steps` without changing behaviour.",
+      "base": "02_field_renamed/base.spock",
+      "variant": "02_field_renamed/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical", "bisimilar"],
+      "acceptance_note": "Primary contract expects `identical` under alpha-renaming of state fields; an engine that treats renamed state projections as graph-isomorphic bisimulation may report `bisimilar`.",
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "fields_changed": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["field renamed: count -> steps"]
+    },
+    {
+      "id": "03_type_renamed",
+      "category": "rename",
+      "description": "Rename enum type `Phase` -> `Stage` without changing variants or transitions.",
+      "base": "03_type_renamed/base.spock",
+      "variant": "03_type_renamed/variant.spock",
+      "model": "fsm",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "behaviour": {
+        "a": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": false},
+        "b": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["type renamed: Phase -> Stage"]
+    },
+    {
+      "id": "04_const_renamed",
+      "category": "rename",
+      "description": "Rename constant `LIMIT` -> `MAX_COUNT` with the same value (3).",
+      "base": "04_const_renamed/base.spock",
+      "variant": "04_const_renamed/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "consts_changed": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["const renamed: LIMIT -> MAX_COUNT"]
+    },
+    {
+      "id": "05_action_renamed",
+      "category": "rename",
+      "description": "Rename helper action `tick` -> `advance` without changing transitions.",
+      "base": "05_action_renamed/base.spock",
+      "variant": "05_action_renamed/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "actions_changed": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["action renamed: tick -> advance"]
+    },
+    {
+      "id": "06_arms_reordered",
+      "category": "refactor",
+      "description": "Reorder arms inside `any { ... }` in `next`.",
+      "base": "06_arms_reordered/base.spock",
+      "variant": "06_arms_reordered/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["arms reordered in next"]
+    },
+    {
+      "id": "07_unreachable_arm_added",
+      "category": "refactor",
+      "description": "Add an unreachable arm (`require self.count > 3`) to `next`.",
+      "base": "07_unreachable_arm_added/base.spock",
+      "variant": "07_unreachable_arm_added/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "actions_added_nonempty": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["unreachable arm `never_fires` added"]
+    },
+    {
+      "id": "08_helper_inlined",
+      "category": "refactor",
+      "description": "Inline helper action `step_up` directly into `next`.",
+      "base": "08_helper_inlined/base.spock",
+      "variant": "08_helper_inlined/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "actions_removed_nonempty": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["helper action `step_up` inlined into `next`"]
+    },
+    {
+      "id": "09_action_split",
+      "category": "refactor",
+      "description": "Split `inc` into two disjoint arms (`inc_zero` and `inc_pos`) with identical union of transitions.",
+      "base": "09_action_split/base.spock",
+      "variant": "09_action_split/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "actions_changed": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["action `inc` split into `inc_zero` and `inc_pos`"]
+    },
+    {
+      "id": "10_ghost_field_added",
+      "category": "ghost",
+      "description": "Add a non-interfering `#seen_max: Bool` ghost field to State.",
+      "base": "10_ghost_field_added/base.spock",
+      "variant": "10_ghost_field_added/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "bisimilar",
+      "acceptable_verdicts": ["bisimilar", "identical"],
+      "acceptance_note": "Adding `#seen_max` expands exact state space from 4 to 7 bisimilar states (`bisimilar`, exit 1). If real `spock diff` erases unread `#field` ghost state before comparison via COI, `identical` (exit 0) is also contract-valid.",
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "fields_added_nonempty": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 7, "depth": 7, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["non-interfering ghost field `#seen_max` added; observable transitions bisimilar"]
+    },
+    {
+      "id": "11_guard_weakened",
+      "category": "guard",
+      "description": "Weaken `inc` guard from `count < 3` to `count < 4`, introducing reachable state `count = 4`.",
+      "base": "11_guard_weakened/base.spock",
+      "variant": "11_guard_weakened/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "differs",
+      "acceptable_verdicts": ["differs", "refines_a_b"],
+      "acceptance_note": "Weakening a guard introduces a new reachable state/edge (`count = 4`). A real binary that reports directional trace inclusion may classify strict weakening as `refines_a_b` (exit 2) instead of `differs` (exit 3), with a trace witness on side `b`.",
+      "expected_witness_kind": "trace",
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 5, "depth": 5, "deadlocks": 0, "truncated": false}
+      },
+      "witness": {
+        "kind": "trace",
+        "side": "b",
+        "trace": [
+          "State { count: 0 }",
+          "State { count: 1 }",
+          "State { count: 2 }",
+          "State { count: 3 }",
+          "State { count: 4 }"
+        ]
+      },
+      "notes": ["guard weakened in `inc`: count < 3 -> count < 4"]
+    },
+    {
+      "id": "12_guard_strengthened",
+      "category": "guard",
+      "description": "Strengthen `inc` guard from `count < 3` to `count < 2`, removing reachable state `count = 3`.",
+      "base": "12_guard_strengthened/base.spock",
+      "variant": "12_guard_strengthened/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "differs",
+      "acceptable_verdicts": ["differs", "refines_b_a"],
+      "acceptance_note": "Strengthening a guard removes reachable state `count = 3`. A real binary that reports directional trace inclusion may classify strict strengthening as `refines_b_a` (exit 2) instead of `differs` (exit 3), with a trace witness on side `a`.",
+      "expected_witness_kind": "trace",
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": false}
+      },
+      "witness": {
+        "kind": "trace",
+        "side": "a",
+        "trace": [
+          "State { count: 0 }",
+          "State { count: 1 }",
+          "State { count: 2 }",
+          "State { count: 3 }"
+        ]
+      },
+      "notes": ["guard strengthened in `inc`: count < 3 -> count < 2"]
+    },
+    {
+      "id": "13_guard_diverged",
+      "category": "guard",
+      "description": "Divergent transition change (`0->1->2->0` vs `0->1->3->0`): neither model refines the other.",
+      "base": "13_guard_diverged/base.spock",
+      "variant": "13_guard_diverged/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "differs",
+      "acceptable_verdicts": ["differs"],
+      "expected_witness_kind": "trace",
+      "behaviour": {
+        "a": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": false},
+        "b": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": false}
+      },
+      "witness": {
+        "kind": "trace",
+        "side": "b",
+        "trace": [
+          "State { count: 0 }",
+          "State { count: 1 }",
+          "State { count: 3 }"
+        ]
+      },
+      "notes": ["divergent transitions from count = 1: -> 2 (a) vs -> 3 (b)"]
+    },
+    {
+      "id": "14_invariant_added",
+      "category": "property",
+      "description": "Add a holding invariant `State::non_negative`; structural diff only, behavioral verdict unchanged.",
+      "base": "14_invariant_added/base.spock",
+      "variant": "14_invariant_added/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "properties_added_nonempty": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["invariant added (structural only): State::non_negative"]
+    },
+    {
+      "id": "15_invariant_removed",
+      "category": "property",
+      "description": "Remove a holding invariant `State::within_limit`; structural diff only, behavioral verdict unchanged.",
+      "base": "15_invariant_removed/base.spock",
+      "variant": "15_invariant_removed/variant.spock",
+      "model": "counter",
+      "extra_args": [],
+      "expected_verdict": "identical",
+      "acceptable_verdicts": ["identical"],
+      "expected_witness_kind": null,
+      "expected_structural": {
+        "properties_removed_nonempty": true
+      },
+      "behaviour": {
+        "a": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false},
+        "b": {"states": 4, "depth": 4, "deadlocks": 0, "truncated": false}
+      },
+      "witness": null,
+      "notes": ["invariant removed (structural only): State::within_limit"]
+    },
+    {
+      "id": "16_deadlock_introduced",
+      "category": "deadlock",
+      "description": "Introduce a terminal deadlocking state (`Idle -> Active -> Halted` instead of `Idle -> Active -> Idle`).",
+      "base": "16_deadlock_introduced/base.spock",
+      "variant": "16_deadlock_introduced/variant.spock",
+      "model": "worker",
+      "extra_args": [],
+      "expected_verdict": "differs",
+      "acceptable_verdicts": ["differs"],
+      "expected_witness_kind": "trace",
+      "expected_deadlocks_b_gt_zero": true,
+      "behaviour": {
+        "a": {"states": 2, "depth": 2, "deadlocks": 0, "truncated": false},
+        "b": {"states": 3, "depth": 3, "deadlocks": 1, "truncated": false}
+      },
+      "witness": {
+        "kind": "trace",
+        "side": "b",
+        "trace": [
+          "State { mode: Idle }",
+          "State { mode: Active }",
+          "State { mode: Halted }"
+        ]
+      },
+      "notes": ["deadlock introduced at State { mode: Halted }"]
+    },
+    {
+      "id": "17_max_states_cap",
+      "category": "bound",
+      "description": "8-state vs 7-state counter truncated by `--max-states 3` before divergence -> `unknown` (exit 15).",
+      "base": "17_max_states_cap/base.spock",
+      "variant": "17_max_states_cap/variant.spock",
+      "model": "counter",
+      "extra_args": ["--max-states", "3"],
+      "expected_verdict": "unknown",
+      "acceptable_verdicts": ["unknown"],
+      "expected_witness_kind": null,
+      "expected_truncated": true,
+      "behaviour": {
+        "a": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": true},
+        "b": {"states": 3, "depth": 3, "deadlocks": 0, "truncated": true}
+      },
+      "witness": null,
+      "notes": ["state exploration truncated at --max-states 3; equivalence undecided"]
+    }
+  ]
+}

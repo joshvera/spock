@@ -2,7 +2,7 @@
 
 The [sTLA+ industry table](https://github.com/vjeux/stlaplus/blob/a610e1d4e7740d89213ead9ecfcbe8edff2cb1c6/BENCHMARKS.md) reports 1,336 results across 60 projects. The [methodology](https://github.com/vjeux/stlaplus/releases/tag/v1.0.0) describes selection and exclusions. At this revision neither source specifies the exact configuration list or all source revisions. This is a pinned reconstruction. A candidate is a module paired with a configuration, including fault injections, intentional errors, timeouts and inputs that may not work in sTLA+. Do not divide a Spock result by 1,336.
 
-See the [initial coverage and timing results](RESULTS.md) for the verified cases and remaining gaps.
+See the [current comparison](ROUND6.md) for verified configurations and remaining gaps. The [fifth pass](ROUND5.md) covers DurableHandles and Apalache. The [fourth pass](ROUND4.md) includes the most recent performance results and timing methodology. The [first](RESULTS.md), [second](ROUND2.md) and [third](ROUND3.md) passes are preserved for comparison.
 
 ## Run from the Spock root
 
@@ -45,7 +45,7 @@ python3 "$dir/run.py" --spock target/release/spock --stla "$STLA" \
 
 ## Evidence
 
-Spock migrates the original inputs and checks the result with one worker, no cache, no project defaults, ignored model expectations and exact exploration. sTLA+ runs the original inputs with one worker, seed 1 and fingerprint polynomial 1. Use `--workers 8` to give both tools eight workers instead. Compare only within the same worker budget. Successful checks require matching generated and distinct states and depth, a complete queue, no unchecked obligations, placeholders or diagnostics. This is a regression signal. Matching counts alone cannot prove graph equivalence. A witness needs the same failure class, target where applicable and a supported exact state-by-state comparison. Unsupported traces stay under review.
+Spock migrates the original inputs and checks the result with one worker, no cache, no project defaults, ignored model expectations and exact exploration. `spock check --json` prints the actual report on stdout and any GPU or cache note on stderr as its own JSON line (`kind` is `note`). The runner merges those streams. Comparison reads JSON lines and ignores notes; a second report is still invalid. sTLA+ runs the original inputs with one worker, seed 1 and fingerprint polynomial 1. Use `--workers 8` to give both tools eight workers instead. Compare only within the same worker budget. Successful checks require matching generated and distinct states and depth, a complete queue, no unchecked obligations, placeholders or diagnostics. This is a regression signal. Matching counts alone cannot prove graph equivalence. A witness needs the same failure class, target where applicable and a supported exact state-by-state comparison. Both checkers can stop at the same safety failure before checking liveness. The `early-witness` category requires the full typed failing path, the original temporal setup notice without a temporal verdict, and an exact match between the unchecked list and every configured temporal property in the generated model. The result retains the unchecked names. It confirms only the first failure and is ineligible for timings. Unsupported traces stay under review.
 
 `reference-keys.txt` selects every pair that returned a success, deadlock, invariant violation or temporal violation from sTLA+ 1.12.0 in the screening run. It includes empty searches and failures in the initial state. The full live runner keeps all 419 other candidates available for further testing. A timeout or dependency error leaves support unknown.
 
@@ -53,11 +53,25 @@ Spock migrates the original inputs and checks the result with one worker, no cac
 
 Use `--workers 8` to give both tools eight workers. With `--repeats 3`, each eligible pair has one untimed warm-up and three timed samples. The runner alternates which tool starts first. Wall times include launch, isolation and shutdown. Compare sTLA+ to both checking an already imported model and the sum of Spock migration and checking. Summaries use the median and range, with no timing credit for differing graphs, warnings, negative cases, resource limits or an unstable result. A run with no repetitions is for correctness only.
 
+### Constant invariant advisories
+
+sTLA+ warns when a configured invariant contains no state variables and evaluates to true. The default comparison keeps that case under review. Pass `--check-advisories` to run two further checks on temporary copies. The original warning must be the only one, the model must complete a nonempty search with identical counts and depth, and the importer must have no diagnostics.
+
+The positive control conjoins the original invariant with equality of a state variable to itself. Both tools must finish the same search without warnings. The negative control conjoins it with the opposite comparison. Both tools must fail the new invariant at the same typed initial state. The `controlled-invariant` result retains the original advisory and both control logs. It certifies that the original verdicts agree and both tools detect the injected failure. A constant true invariant imposes no restriction on reachable states. These runs cannot earn timing credit.
+
 ### Alternate invariant witnesses
 
 Pass `--replay-witnesses` to ask sTLA+ to reproduce a different counterexample for the same configured invariant. The runner first preserves the unrestricted result. It then extends the unchanged module and adds a state constraint over the proposed trace. The filter can restrict which states sTLA+ explores. It cannot add an initial state or transition. A filter may omit fields that cannot be rendered safely. The verifier still requires every typed field of every state and the same invariant to match the new reference log.
 
-The separate `replayed-witness` result never earns timing credit. This check cannot validate deadlocks, liveness or successful searches because restricting the states can change those verdicts. Both logs stay in the output directory. The offline regressions store both logs for any replayed case.
+TLC may report an invariant violation on a generated successor even when the state constraint excludes that successor. If the filtered run misses the proposed trace, the runner can retry with the filter conjoined to the original initial condition and the original next-state relation. A primed filter checks the destination. All steps must still satisfy the original action. This retry requires a recognized specification and preserves its fairness clauses. It is available only for invariant failures.
+
+A successful replay gives a `replayed-witness` result. If both searches stopped before checking liveness, the stricter early-witness rules apply to the replay as well. The `replayed-early-invariant` result includes the exact deferred obligations. The state filter alone cannot validate deadlocks, because it could remove the final state's only successor.
+
+### Alternate deadlock witnesses
+
+For simple specifications using `Init` and a tuple of all state variables, the replay option can also check a second deadlock path. A temporary module restricts initial states and intermediate steps to the projected path. Outside the terminal projection it always enables a self-loop. At every state in the terminal projection it checks the entire original transition relation. Thus no earlier state can appear deadlocked due to filtering, and a terminal deadlock has no original successor. Replay still needs the complete typed trace. The temporary configuration changes only the specification name, preserving constants, fairness and checks. The validator rejects overrides, symmetry and user constraints.
+
+These cases report `replayed-deadlock` or `replayed-early-witness` when liveness remains unchecked. The output retains both logs and the generated replay module and configuration. Offline regressions store both logs. Replay cannot certify successful searches or liveness and never earns timing credit.
 
 ### Memory for large runs
 

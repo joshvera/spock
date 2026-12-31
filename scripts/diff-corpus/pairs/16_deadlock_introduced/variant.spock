@@ -1,0 +1,37 @@
+// Variant spec introducing a deadlock: Idle -> Active -> Halted (no outgoing action).
+type Mode =
+    | Idle
+    | Active
+    | Halted
+
+struct State {
+    mode: Mode,
+}
+
+impl State {
+    action init() -> State {
+        State { mode: Idle }
+    }
+
+    action start(self) -> State {
+        require self.mode == Idle;
+        State { mode: Active }
+    }
+
+    action finish(self) -> State {
+        require self.mode == Active;
+        State { mode: Halted }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start(),
+            self.finish(),
+        }
+    }
+}
+
+model worker {
+    init = State::init;
+    next = State::next;
+}

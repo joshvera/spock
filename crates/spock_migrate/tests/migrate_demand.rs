@@ -128,3 +128,55 @@ fn used_assert_in_action_let_still_errors() {
     check_assert_let(r#"LET a == Assert(FALSE, "m") IN a /\ x' = 1 /\ y' = y"#, true);
     check_assert_let(r#"LET a == Assert(FALSE, "m") IN a /\ x = 5 /\ x' = 1 /\ y' = y"#, true);
 }
+#[test]
+fn action_let_follows_choice_through_indirect_calls() {
+    let template = SOURCE
+        .replace(
+            "Pick(S) ==",
+            r"A(d) == CHOOSE i \in d : TRUE
+B(d) == A(d)
+C(d) == B(d)
+D(d) == C(d)
+E(d) == D(d)
+Pick(S) ==",
+        )
+        .replace(r"CHOOSE n \in S : TRUE", "E(S)");
+    verify_source(&template, "0", "1..0", false);
+    verify_source(&template, "plus", "1..0", true);
+}
+
+#[test]
+fn a_choice_already_demanded_by_the_condition_is_shared() {
+    let src = r"---- MODULE StrictRead ----
+EXTENDS Integers
+VARIABLE x
+Pick(n) == CHOOSE y \in {n} : TRUE
+Value(n) ==
+    LET a == Pick(n)
+        b == Pick(a)
+        pos == b > 0
+        bad == CHOOSE y \in {} : y > 0
+    IN IF ~pos THEN bad ELSE b + b
+Init == x = 1
+Next == UNCHANGED x
+Inv == Value(x) = 2
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        for (n, bad) in [(1, false), (0, true)] {
+            let text = src.replace("x = 1", &format!("x = {n}"));
+            let r = migrate_str(&text, Some(cfg), &opts).unwrap();
+            assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+            assert_eq!(r.code.matches("pick(").count(), 3, "{}", r.code);
+            let p = spock_types::load("strict.spock", &r.code, None).unwrap();
+            let result = check(&p, &Options { workers: 1, ..Options::exact() });
+            if bad {
+                assert!(matches!(result.outcome, Outcome::Error { .. }), "{result:?}");
+            } else {
+                assert_eq!(result.outcome, Outcome::Ok);
+                assert_eq!(result.distinct, 1);
+            }
+        }
+    }
+}

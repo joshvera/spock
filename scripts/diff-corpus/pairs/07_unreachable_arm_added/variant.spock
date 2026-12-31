@@ -1,0 +1,38 @@
+// Variant spec with an unreachable arm (`never_fires`) added to `next`.
+struct State {
+    count: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.count < 3;
+        State { count: self.count + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.count == 3;
+        State { count: 0 }
+    }
+
+    action never_fires(self) -> State {
+        require self.count > 3;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+            self.never_fires(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

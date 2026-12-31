@@ -103,3 +103,79 @@ fn guards_do_not_jump_over_partial_expressions() {
     evaluate(init, &format!(r"{expr} /\ x > 0"), true);
     evaluate(init, &format!(r"x > 0 /\ {expr}"), false);
 }
+
+#[test]
+fn primed_disjunctions_switch_to_predicates_only_after_the_last_binding() {
+    evaluate(INIT, r"x' = 0 /\ y' = 0 /\ (x' = 0 \/ 1 \div 0 = 0)", false);
+    evaluate(INIT, r"x' = 0 /\ (x' = 0 \/ 1 \div 0 = 0) /\ y' = 0", true);
+    for (step, generated) in
+        [(r"x' = 0 /\ y' = 0 /\ (x' = 0 \/ TRUE)", 2), (r"x' = 0 /\ (x' = 0 \/ TRUE) /\ y' = 0", 3)]
+    {
+        let src =
+            format!("---- MODULE Count ----\nVARIABLES x,y\nInit == {INIT}\nNext == {step}\n====");
+        for optimize in [false, true] {
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let r = migrate_str(&src, Some("INIT Init NEXT Next"), &opts).unwrap();
+            assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+            let p = spock_types::load("count.spock", &r.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+            assert_eq!(result.generated, generated, "{}", r.code);
+        }
+    }
+}
+
+#[test]
+fn chosen_function_on_a_sequence_domain_can_be_concatenated() {
+    let src = r"---- MODULE ChooseSeq ----
+EXTENDS Naturals, Sequences, FiniteSets
+VARIABLE row
+Init == row = <<0>>
+Next == /\ Len(row) = 1
+        /\ LET l == CHOOSE p \in [1..2 -> {1,2}] : p[1] = 1 /\ p[2] = 2
+           IN row' = row \o l
+Good == Len(row) = 1 \/ (row[2] = 1 /\ row[3] = 2)
+====";
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let r = migrate_str(
+            src,
+            Some("INIT Init NEXT Next INVARIANT Good CHECK_DEADLOCK FALSE"),
+            &opts,
+        )
+        .unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        let p = spock_types::load("row.spock", &r.code, None).unwrap();
+        let result = check(&p, &Options::exact());
+        assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+        assert_eq!(result.distinct, 2);
+    }
+}
+
+#[test]
+fn dynamically_indexed_rows_of_sets_preserve_the_filter() {
+    let src = r"---- MODULE Rows ----
+EXTENDS Naturals
+CONSTANT Graphs
+VARIABLE graph
+Has(g,n) == 1 \in g[n]
+Rows == {g \in {<<{2},a,b>> : a \in {{1},{2}}, b \in SUBSET {1}} : Has(g,2)}
+Init == graph \in Graphs
+Next == UNCHANGED graph
+Good == Has(graph,2) /\ ~Has(graph,1)
+====";
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let r = migrate_str(
+            src,
+            Some("CONSTANT Graphs <- Rows\nINIT Init NEXT Next INVARIANT Good"),
+            &opts,
+        )
+        .unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        let p = spock_types::load("rows.spock", &r.code, None).unwrap();
+        let result = check(&p, &Options::exact());
+        assert_eq!(result.outcome, Outcome::Ok, "{}", r.code);
+        assert_eq!(result.distinct, 2);
+    }
+}

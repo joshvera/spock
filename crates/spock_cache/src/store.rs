@@ -76,12 +76,23 @@ impl Store {
         self.keys.get(key).map(|kept| &*kept.value)
     }
 
+    /// Returns the value and whether a hit needs a new stamp. A run that
+    /// only reads fresh keys can skip merging its hits back into the store.
+    pub fn get_with_refresh(&self, key: &Digest, retention: Retention) -> Option<(&[u8], bool)> {
+        let kept = self.keys.get(key)?;
+        Some((&kept.value, kept.stamp < self.stale_before(retention)))
+    }
+
+    fn stale_before(&self, retention: Retention) -> u32 {
+        self.generation.wrapping_add(1).saturating_sub(retention.slack())
+    }
+
     /// Merges `generation` into the store as its next one, and collects by `retention`.
     /// Returns whether anything changed: whether to write it.
     pub fn commit(&mut self, generation: &Generation, retention: Retention) -> bool {
         let Generation { used, added } = generation;
         let next = self.generation.wrapping_add(1);
-        let stale = next.saturating_sub(retention.slack());
+        let stale = self.stale_before(retention);
         let mut changed = false;
         for (key, value) in added {
             if self.keys.get(key).is_none_or(|kept| kept.value != *value) {
@@ -152,6 +163,19 @@ mod tests {
 
     fn added(keys: impl IntoIterator<Item = Digest>) -> Vec<(Digest, Box<[u8]>)> {
         keys.into_iter().map(|k| (k, Box::default())).collect()
+    }
+
+    #[test]
+    fn refresh_at_lookup_agrees_with_commit_at_the_slack_boundary() {
+        let mut store = store(SLACK + 1, &[(1, 1), (2, 2)]);
+        assert!(store.get_with_refresh(&key(3), RETENTION).is_none());
+        for (n, expected) in [(2, false), (1, true)] {
+            let (_, refresh) = store.get_with_refresh(&key(n), RETENTION).unwrap();
+            assert_eq!(refresh, expected);
+            let hit = Generation { used: vec![key(n)], added: Vec::new() };
+            assert_eq!(store.commit(&hit, RETENTION), refresh);
+            assert!(!store.get_with_refresh(&key(n), RETENTION).unwrap().1);
+        }
     }
 
     #[test]

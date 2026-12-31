@@ -51,6 +51,105 @@ pub struct SplitTagBucket {
     pub fields: Vec<(String, crate::infer::Ty)>,
 }
 
+/// Resolve inline initial bindings before deciding whether the configured
+/// specification supplies a next-state relation. An unrelated Next helper
+/// is not a transition of a specification that selects only an initial set.
+pub(crate) fn prepare_spec(module: &mut TlaModule, cfg: &TlcConfig) -> Result<(), String> {
+    name_inline_init(module, cfg);
+    if !module.variables.is_empty()
+        && let Some(name) = &cfg.specification
+    {
+        let spec = unpack_spec(module, cfg);
+        if spec.next_op.is_none() && spec.next_expr.is_none() {
+            return Err(format!(
+                "SPECIFICATION `{name}` in .cfg has no recognized next-state action"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Give a specification's inline initial bindings the same lowering path as
+/// a named Init. An unrelated operator named Init must not take precedence.
+fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
+    let Some(name) = &cfg.specification else { return };
+    if cfg.init.is_some() {
+        return;
+    }
+    let Some(root) = module.defs.iter().position(|d| &d.name == name) else { return };
+    let mut body = std::borrow::Cow::Borrowed(&module.defs[root].body);
+    let mut seen = HashSet::new();
+    // INSTANCE expansion can leave either a nullary alias or an application
+    // to the concrete state variables of the importing module.
+    loop {
+        let (name, args) = match &body.kind {
+            ExprKind::Ident(n) => (n, &[][..]),
+            ExprKind::Apply { callee, args } => {
+                let ExprKind::Ident(n) = &callee.kind else { return };
+                (n, args.as_slice())
+            }
+            _ => break,
+        };
+        let Some(def) = module.defs.iter().find(|d| d.name == *name) else { return };
+        if !seen.insert(&def.name)
+            || def.params.len() != args.len()
+            || !args
+                .iter()
+                .all(|a| matches!(&a.kind, ExprKind::Ident(n) if module.variables.contains(n)))
+        {
+            return;
+        }
+        let bindings =
+            def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
+        body = std::borrow::Cow::Owned(subst_expr(&def.body, &bindings));
+    }
+
+    let mut state = Vec::new();
+    let mut temporal = Vec::new();
+    let mut has_next = false;
+    for clause in split_conjuncts(&body) {
+        match &clause.kind {
+            ExprKind::Prefix(PrefixOp::Always, inner)
+                if !has_next
+                    && matches!(inner.kind, ExprKind::Stutter { no_stutter: false, .. }) =>
+            {
+                has_next = true;
+                temporal.push(clause.clone());
+            }
+            ExprKind::Fairness { .. } => temporal.push(clause.clone()),
+            ExprKind::Infix(InfixOp::Eq | InfixOp::In, lhs, _)
+                if matches!(&lhs.kind, ExprKind::Ident(n) if module.variables.contains(n))
+                    && !expr_has_prime(clause) =>
+            {
+                state.push(clause.clone())
+            }
+            _ => return,
+        }
+    }
+    if !has_next || state.is_empty() {
+        return;
+    }
+    let mut name = "InlineInit".to_owned();
+    while module.defs.iter().any(|d| d.name == name)
+        || module.variables.contains(&name)
+        || module.constants.iter().any(|c| c.name == name)
+    {
+        name.push('_');
+    }
+    let span = body.span;
+    module.defs.push(OpDef {
+        name: name.clone(),
+        params: vec![],
+        body: Expr::new(ExprKind::ConjList(state), span),
+        is_local: true,
+        is_recursive: false,
+        is_theorem: false,
+        span,
+    });
+    temporal.insert(0, Expr::new(ExprKind::Ident(name), span));
+    module.defs[root].body = Expr::new(ExprKind::ConjList(temporal), span);
+}
+
 /// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
 pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
@@ -75,7 +174,12 @@ pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
             .find(|d| d.params.is_empty() && (d.name == "Init" || d.name.ends_with("Init")))
             .map(|d| d.name.clone());
     }
-    if out.next_op.is_none() {
+    // An explicit behavior needs its own transition. A compound action
+    // already supplies one, but the emitter still needs the name of a
+    // conventional Next helper when lowering e.g. [Next \/ Terminate]_v.
+    if out.next_op.is_none()
+        && (cfg.specification.is_none() || out.next_expr.is_some() || module.variables.is_empty())
+    {
         out.next_op = module
             .defs
             .iter()
@@ -1075,8 +1179,21 @@ pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
                     primed_refs(a, out);
                 }
             }
+            // `res'[r]` primes `res`, not the index `r`. A parameter used only
+            // as that index must not look like `p'`.
+            ExprKind::FuncApply { base, args } => {
+                match &base.kind {
+                    ExprKind::Ident(n) => {
+                        out.insert(n.clone());
+                    }
+                    _ => primed_refs(base, out),
+                }
+                for a in args {
+                    primed_refs(a, out);
+                }
+            }
             _ => {
-                // Compound primed expr like `weight[p]'` or `r.f'`: collect all free idents
+                // Compound primed expr like `r.f'`: collect all free idents
                 // inside `inner` so any referenced state variable is bound as `let v_next = ...`!
                 free_idents(inner, out);
             }
@@ -1195,9 +1312,10 @@ pub fn is_action_expr(expr: &Expr, env: &TypeEnv) -> bool {
         ExprKind::DisjList(xs) | ExprKind::ConjList(xs) => {
             xs.iter().any(|x| is_action_expr(x, env))
         }
-        ExprKind::Infix(InfixOp::Or | InfixOp::And, a, b) => {
+        ExprKind::Infix(InfixOp::Or | InfixOp::And | InfixOp::Implies, a, b) => {
             is_action_expr(a, env) || is_action_expr(b, env)
         }
+        ExprKind::Prefix(PrefixOp::Unchanged, _) => true,
         ExprKind::Let { body, .. } => is_action_expr(body, env),
         ExprKind::If { then_br, else_br, .. } => {
             is_action_expr(then_br, env) || is_action_expr(else_br, env)

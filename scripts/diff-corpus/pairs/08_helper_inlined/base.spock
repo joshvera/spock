@@ -1,0 +1,32 @@
+// Base spec with a helper action `step_up` called from `next`.
+struct State {
+    count: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action step_up(self) -> State {
+        require self.count < 3;
+        State { count: self.count + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.count == 3;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.step_up(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

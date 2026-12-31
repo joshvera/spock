@@ -1,8 +1,14 @@
 //! When `--json` is passed, every non-empty line emitted on stdout AND stderr is valid
 //! single-line JSON (issue #57), so callers that merge stdout and stderr (such as BEAM ports
 //! with `stderr_to_stdout`) can parse the entire stream as JSON lines without losing diagnostics.
+//! Stdout is only actual reports. A `kind: note` line is an advisory (GPU fallback, cache hit)
+//! and is not part of the report.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use serde_json::Value;
 
@@ -80,8 +86,9 @@ fn check_json_emits_only_json_lines_on_cache_hit_and_errors() {
     let dir = tmp.path();
     fs::write(dir.join("counter.spock"), SPEC).unwrap();
 
-    // 1. Fresh run: stdout has report JSON, stderr is empty.
-    let first = spock(dir, &["check", "counter.spock", "--model", "small", "--json"]);
+    // 1. Fresh CPU run: stdout has report JSON, stderr is empty.
+    // Default GPU may write a fallback note; that contract is tested separately.
+    let first = spock(dir, &["check", "counter.spock", "--model", "small", "--json", "--no-gpu"]);
     assert_eq!(first.code, 0, "stderr: {}", first.stderr);
     let (out1, err1) = assert_all_streams_json(&first);
     assert_eq!(out1.len(), 1);
@@ -89,7 +96,7 @@ fn check_json_emits_only_json_lines_on_cache_hit_and_errors() {
     assert!(err1.is_empty(), "unexpected stderr on fresh run: {err1:?}");
 
     // 2. Cached run: stderr cache notice is structured JSON, not raw text!
-    let second = spock(dir, &["check", "counter.spock", "--model", "small", "--json"]);
+    let second = spock(dir, &["check", "counter.spock", "--model", "small", "--json", "--no-gpu"]);
     assert_eq!(second.code, 0, "stderr: {}", second.stderr);
     let (out2, err2) = assert_all_streams_json(&second);
     assert_eq!(out2.len(), 1);
@@ -134,6 +141,85 @@ fn check_json_emits_only_json_lines_on_cache_hit_and_errors() {
     let (_, cfg_err) = assert_all_streams_json(&bad_cfg);
     assert_eq!(cfg_err.len(), 1);
     assert_eq!(cfg_err[0]["kind"], "error");
+}
+
+#[test]
+fn check_json_gpu_note_is_not_part_of_the_report() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    fs::write(dir.join("counter.spock"), SPEC).unwrap();
+    let args = [
+        "check",
+        "counter.spock",
+        "--model",
+        "small",
+        "--gpu",
+        "--json",
+        "--no-cache",
+        "--no-config",
+        "--ignore-expect",
+        "--exact",
+        "--workers",
+        "1",
+    ];
+
+    let separate = spock(dir, &args);
+    assert_eq!(separate.code, 0, "{}", separate.stderr);
+    let (stdout, stderr) = assert_all_streams_json(&separate);
+    assert_eq!(stdout.len(), 1, "stdout is the report only: {stdout:?}");
+    assert_eq!(stdout[0]["outcome"]["kind"], "ok");
+    assert_eq!(stdout[0]["model"], "small");
+    assert!(stdout[0].get("kind").is_none(), "a report has no top-level kind: {stdout:?}");
+    assert!(!stderr.is_empty(), "explicit --gpu writes a note: {}", separate.stderr);
+    assert!(stderr.iter().all(|line| line["kind"] == "note" && line["version"] == 1));
+    let message = stderr[0]["message"].as_str().unwrap_or("");
+    assert!(message.contains("GPU"), "{stderr:?}");
+    assert!(
+        serde_json::from_str::<Value>(&format!("{}{}", separate.stderr, separate.stdout)).is_err()
+    );
+
+    // The industry runner merges stderr into the same pipe as stdout. Notes are
+    // flushed before the report, so the note line comes first and is not one document.
+    let log = dir.join("merged.log");
+    let file = fs::File::create(&log).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_spock"))
+        .current_dir(dir)
+        .env("SPOCK_CACHE_DIR", dir.join("merged-cache"))
+        .env("NO_COLOR", "1")
+        .args(args)
+        .stdout(Stdio::from(file.try_clone().unwrap()))
+        .stderr(Stdio::from(file))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let merged = fs::read_to_string(&log).unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&merged).is_err(),
+        "merged log is not one document: {merged}"
+    );
+    let docs = parse_jsonl("merged", &merged);
+    let notes: Vec<_> = docs
+        .iter()
+        .filter(|doc| doc.get("kind").and_then(|k| k.as_str()) == Some("note"))
+        .collect();
+    let reports: Vec<_> = docs.iter().filter(|doc| doc.get("outcome").is_some()).collect();
+    assert_eq!(notes.len() + reports.len(), docs.len(), "{docs:?}");
+    assert_eq!(reports.len(), 1, "{docs:?}");
+    assert!(!notes.is_empty(), "{docs:?}");
+    assert_eq!(docs[0]["kind"], "note");
+    assert_eq!(reports[0]["outcome"]["kind"], "ok");
+    assert_eq!(reports[0]["distinct"], stdout[0]["distinct"]);
+
+    let cpu = spock(
+        dir,
+        &["check", "counter.spock", "--model", "small", "--json", "--no-gpu", "--no-cache"],
+    );
+    assert_eq!(cpu.code, 0, "{}", cpu.stderr);
+    assert!(!cpu.stderr.contains("GPU"), "--no-gpu must not emit a GPU note: {}", cpu.stderr);
+    let cpu_report: Value = serde_json::from_str(&cpu.stdout).unwrap();
+    assert_eq!(cpu_report["distinct"], stdout[0]["distinct"]);
+    assert_eq!(cpu_report["generated"], stdout[0]["generated"]);
+    assert_eq!(cpu_report["depth"], stdout[0]["depth"]);
 }
 
 #[test]

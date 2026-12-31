@@ -7,6 +7,11 @@ use super::*;
 impl Scope {
     pub(super) fn bind_let(&mut self, def: &OpDef, name: String) {
         self.locals.insert(def.name.clone(), name);
+        // A use of a LET name carries no arithmetic syntax of its own.
+        // Keep its integer type so a later sum-valued field can inject it.
+        if matches!(super::scalar_syntax(&def.body), Some(super::Ty::Int)) {
+            self.local_tys.insert(def.name.clone(), super::Ty::Int);
+        }
         let alias = if self.successor_aliases.is_empty() {
             &def.body
         } else {

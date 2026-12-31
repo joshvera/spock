@@ -1,0 +1,30 @@
+// Variant spec with helper action `step_up` inlined directly into `next`.
+struct State {
+    count: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action reset(self) -> State {
+        require self.count == 3;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            {
+                require self.count < 3;
+                State { count: self.count + 1 }
+            },
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

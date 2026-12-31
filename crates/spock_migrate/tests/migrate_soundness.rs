@@ -65,7 +65,15 @@ Inv == x = 0 \/ IsFiniteSet(ARG)
             assert!(migrated.typecheck_errors.is_empty(), "{arg}: {:?}", migrated.typecheck_errors);
             check_migrated("finite_probe.spock", &migrated.code).outcome
         };
-        for infinite in ["Nat", "Int", "STRING", "SUBSET Nat", "Seq({1})"] {
+        for infinite in [
+            "Nat",
+            "Int",
+            "STRING",
+            "SUBSET Nat",
+            "Seq({1})",
+            r"Nat \X {x}",
+            r"BOOLEAN \X Nat \X (1..2)",
+        ] {
             assert!(
                 matches!(
                     check(infinite),
@@ -75,7 +83,17 @@ Inv == x = 0 \/ IsFiniteSet(ARG)
             );
         }
         assert!(matches!(check(r"{1 \div (1 - x)}"), Outcome::Error { .. }));
-        for finite in ["1..3", "SUBSET BOOLEAN", "Seq({})", "Seq(2..1)"] {
+        assert!(matches!(check(r"{} \X {1 \div (1 - x)}"), Outcome::Error { .. }));
+        for finite in [
+            "1..3",
+            "SUBSET BOOLEAN",
+            "Seq({})",
+            "Seq(2..1)",
+            r"Nat \X {}",
+            r"{} \X Nat",
+            r"Nat \X (2..x)",
+            r"{x} \X BOOLEAN",
+        ] {
             assert_eq!(check(finite), Outcome::Ok, "{finite}");
         }
     }
@@ -2522,5 +2540,233 @@ Good == x = 6
         let m = migrate_str(pure, Some(&format!("{cfg}INVARIANT Good\n")), &opts).unwrap();
         assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
         assert_eq!(check_migrated("pure.spock", &m.code).outcome, Outcome::Ok);
+    }
+}
+
+#[test]
+fn fairness_of_one_conjunct_does_not_freeze_other_fields() {
+    let src = r"---- MODULE Projected ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Advance == x' = 1 - x
+Wait == x' = x
+Next == (Advance \/ Wait) /\ y' = 1 - y
+Spec == Init /\ [][Next]_<<x,y>> /\ FAIR
+Progress == <>(x = 1)
+Impossible == <>(y = 2)
+====";
+    for optimize in [true, false] {
+        for fair in ["WF_x(Advance)", "SF_x(Advance)", "WF_x(Wait)"] {
+            for property in ["Progress", "Impossible"] {
+                let opts = MigrateOptions { optimize, ..Default::default() };
+                let cfg = format!("SPECIFICATION Spec\nPROPERTY {property}");
+                let result = migrate_str(&src.replace("FAIR", fair), Some(&cfg), &opts).unwrap();
+                assert!(
+                    result.typecheck_errors.is_empty(),
+                    "{:?}\n{}",
+                    result.typecheck_errors,
+                    result.code
+                );
+                let r = check_migrated("projected.spock", &result.code);
+                assert!(r.unchecked.is_empty(), "{:?}\n{}", r.outcome, result.code);
+                assert_eq!(r.distinct, 4);
+                if property == "Progress" && fair.contains("Advance") {
+                    assert_eq!(r.outcome, Outcome::Ok, "{fair}\n{}", result.code);
+                } else {
+                    assert!(
+                        matches!(r.outcome, Outcome::TemporalViolated { .. }),
+                        "{fair} {property} {:?}\n{}",
+                        r.outcome,
+                        result.code
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_filters_test_the_candidate_without_enumerating_the_codomain() {
+    let source = r"---- MODULE Capacities ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Cap == [i \in {1, 2} |-> i + x]
+Inv == PRED
+====";
+    for (predicate, expected) in [
+        (r"Cap \in [{1, 2} -> {n \in Nat : n > 0}]", "ok"),
+        (r"Cap \in [{1, 2} -> {n \in Nat : n < 3}]", "violation"),
+        (r"x - 1 \in {i \in Int : i <= 0}", "ok"),
+        (r"-1 \notin {n \in Nat : 1 \div (x - x) = 0}", "ok"),
+        (r"x \in {n \in Nat : 1 \div (1 - n) = 1}", "error"),
+        (r"(1 \div (1 - x)) \in {n \in Int : TRUE}", "error"),
+    ] {
+        for optimize in [false, true] {
+            let opts = MigrateOptions { optimize, ..Default::default() };
+            let m = migrate_str(
+                &source.replace("PRED", predicate),
+                Some("INIT Init NEXT Next INVARIANT Inv"),
+                &opts,
+            )
+            .unwrap();
+            assert!(
+                m.typecheck_errors.is_empty(),
+                "{predicate}: {:?}\n{}",
+                m.typecheck_errors,
+                m.code
+            );
+            let result = check_migrated("filter.spock", &m.code);
+            match result.outcome {
+                Outcome::Ok if expected == "ok" => assert_eq!(result.distinct, 2),
+                Outcome::Error { trace, .. } if expected == "error" => assert_eq!(trace.len(), 2),
+                Outcome::InvariantViolated { trace, .. } if expected == "violation" => {
+                    assert_eq!(trace.len(), 2)
+                }
+                other => panic!("{predicate}: {other:?}\n{}", m.code),
+            }
+        }
+    }
+}
+
+#[test]
+fn undirected_paths_use_only_edges_between_two_nodes() {
+    for (nodes, edges, ok, loop_free, connected) in [
+        ("1..2", "{{1}, {1,2}}", true, false, true),
+        ("1..3", "{{1,2}, {2,3}}", true, true, true),
+        ("1..3", "{{1,2}}", true, true, false),
+        ("1..3", "{{1,2,3}}", false, false, false),
+        ("1..1", "{{1}}", true, false, true),
+        ("1..0", "{{1}}", false, false, false),
+    ] {
+        let src = format!(
+            r"---- MODULE Reach ----
+EXTENDS Integers, UndirectedGraphs
+VARIABLE n
+Init == n = 0
+Next == n' = 1 - n
+G == [node |-> {nodes}, edge |-> {edges}]
+Inv == n = 0 \/ (/\ IsUndirectedGraph(G) = {ok}
+                  /\ IsLoopFreeUndirectedGraph(G) = {loop_free}
+                  /\ IsStronglyConnected(G) = {connected})
+====",
+            ok = if ok { "TRUE" } else { "FALSE" },
+            loop_free = if loop_free { "TRUE" } else { "FALSE" },
+            connected = if connected { "TRUE" } else { "FALSE" }
+        );
+        let m = migrate_str(&src, Some("INIT Init NEXT Next INVARIANT Inv"), &Default::default())
+            .unwrap();
+        assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+        let report = check_migrated("reach.spock", &m.code);
+        assert_eq!(report.outcome, Outcome::Ok, "{}", m.code);
+    }
+}
+
+#[test]
+fn function_override_keeps_the_first_binding_for_each_key() {
+    // sTLA+ values.txt/value-434. Checking the graph alone cannot detect a
+    // changed value in PrintT, so force the lookup into an invariant.
+    let tla = r"
+---- MODULE OverrideProbe ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv == PRED
+====
+";
+    for optimize in [true, false] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let run = |pred: &str| {
+            let input = tla.replace("PRED", pred);
+            let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+            let migrated = migrate_str(&input, Some(cfg), &options).unwrap();
+            assert!(
+                migrated.typecheck_errors.is_empty(),
+                "{pred}: {:?}\n{}",
+                migrated.typecheck_errors,
+                migrated.code
+            );
+            check_migrated("override_probe.spock", &migrated.code).outcome
+        };
+        for rhs in ["(1 :> 3)", r"[i \in 1..2 |-> 3]"] {
+            let key = format!("((1 :> 2) @@ {rhs})[1]");
+            assert_eq!(run(&format!("{key} = 2")), Outcome::Ok);
+            assert!(
+                matches!(run(&format!("{key} = 3")), Outcome::InvariantViolated { trace, .. } if trace.len() == 1)
+            );
+        }
+        for pred in [
+            r"((1 :> 2) @@ [i \in 1..2 |-> 3])[2] = 3",
+            "((1 :> 2) @@ (2 :> 3) @@ (1 :> 4))[1] = 2",
+            "((x :> 2) @@ (1 :> 3))[1] = IF x = 1 THEN 2 ELSE 3",
+            r"\A k \in 1..2 : ((k :> k) @@ (k :> 0))[k] = k",
+        ] {
+            assert_eq!(run(pred), Outcome::Ok, "{pred}");
+        }
+        // Constructing the shadowed entry must still demand its value.
+        assert!(matches!(run(r"((1 :> 2) @@ (1 :> (1 \div x)))[1] = 2"), Outcome::Error { .. }));
+    }
+}
+
+#[test]
+fn configured_function_override_resolves_equal_computed_keys() {
+    let tla = r"
+---- MODULE ConfiguredOverride ----
+EXTENDS Integers, TLC
+VARIABLE x
+CONSTANT F
+Default == (1 :> 2) @@ ((2 - 1) :> 3) @@ (2 :> 4)
+Init == x = 0
+Next == x' = 1 - x
+Inv == F[1] = 2 /\ F[2] = 4
+Wrong == F[1] = 3
+====
+";
+    for optimize in [false, true] {
+        let options = MigrateOptions { optimize, ..Default::default() };
+        let check = |name: &str| {
+            let cfg = format!("INIT Init\nNEXT Next\nCONSTANT F <- Default\nINVARIANT {name}\n");
+            let migrated = migrate_str(tla, Some(&cfg), &options).unwrap();
+            assert!(migrated.typecheck_errors.is_empty(), "{}", migrated.code);
+            check_migrated("configured_override.spock", &migrated.code).outcome
+        };
+        assert_eq!(check("Inv"), Outcome::Ok);
+        assert!(
+            matches!(check("Wrong"), Outcome::InvariantViolated { trace, .. } if trace.len() == 1)
+        );
+    }
+}
+
+#[test]
+fn configured_map_preserves_literals_only_for_distinct_atoms() {
+    let tla = r"
+---- MODULE Assigned ----
+EXTENDS Integers, TLC
+VARIABLE x
+CONSTANTS CLIENT, F, c1, c2
+Clients == {c1, c2}
+Assignment == c1 :> 1 @@ c2 :> 2
+Init == x \in CLIENT
+Next == UNCHANGED x
+Inv == F[x] = IF x = c1 THEN 1 ELSE 2
+====
+";
+    let cfg = "CONSTANTS c1 = c1 c2 = c2 CLIENT <- Clients F <- Assignment\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for repeat in [false, true] {
+        let src = if repeat { tla.replace("c2 :> 2", "c1 :> 3 @@ c2 :> 2") } else { tla.into() };
+        let result = migrate_str(&src, Some(cfg), &MigrateOptions::default()).unwrap();
+        assert!(result.typecheck_errors.is_empty(), "{}", result.code);
+        assert_eq!(
+            result.code.contains("const F = {c1 -> 1, c2 -> 2};"),
+            !repeat,
+            "{}",
+            result.code
+        );
+        let report = check_migrated("assigned.spock", &result.code);
+        assert_eq!(report.outcome, Outcome::Ok);
+        assert_eq!(report.distinct, 2);
     }
 }

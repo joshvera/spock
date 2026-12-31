@@ -1,7 +1,8 @@
 //! Suite reporting (RFD0021). The reporter sees completions but never changes their grading.
 //! Full output shows every actual report, including expected counterexamples. Quiet output
-//! shows completion marks, then unexpected details. JSON is one actual report per model, as
-//! JSON lines in discovery order.
+//! shows completion marks, then unexpected details. JSON stdout is one actual report per
+//! model, as JSON lines in discovery order. Notes and diagnostics are separate JSON lines
+//! on stderr. A caller that merges the streams must parse JSON lines and ignore `kind: note`.
 
 use std::{
     io::{self, Write},
@@ -125,7 +126,9 @@ impl Reporter {
         }
         // Notes are model-scoped and are emitted under the same lock as the result.
         // Quiet stays quiet; its unexpected reports below carry the authoritative detail.
-        // JsonLines emits structured JSON lines on stderr so merged stdout/stderr stays valid JSONL.
+        // JsonLines emits structured JSON lines on stderr. They are not part of the
+        // report. Flush them before the report is written so a merged pipe shows notes
+        // first and the stream stays valid JSONL.
         match self.presentation.output {
             Output::Quiet => {}
             Output::Full => {
@@ -161,6 +164,11 @@ impl Reporter {
                         state.error = Some(error);
                         break;
                     }
+                }
+                if state.error.is_none()
+                    && let Err(error) = err.flush()
+                {
+                    state.error = Some(error);
                 }
             }
         }

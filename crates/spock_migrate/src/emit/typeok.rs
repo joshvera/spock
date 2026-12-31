@@ -310,8 +310,10 @@ impl<'a> Emitter<'a> {
         }
 
         match &set.kind {
-            ExprKind::IntSet if ty.is_int_like() => return Some(Check::Yes),
-            ExprKind::NatSet if ty.is_int_like() => {
+            ExprKind::IntSet if ty.is_int_like() && !self.configured_int() => {
+                return Some(Check::Yes);
+            }
+            ExprKind::NatSet if ty.is_int_like() && !self.configured_nat() => {
                 let nonnegative =
                     matches!(ty, Ty::Nat) || self.ty_range(ty).is_some_and(|(lo, _)| lo >= 0);
                 return Some(if nonnegative {
@@ -653,6 +655,14 @@ impl<'a> Emitter<'a> {
         let set = self.resolve_set(set);
         match &set.kind {
             ExprKind::Ident(n) => match self.cfg_value(n)? {
+                CfgVal::Set(items) => items.iter().map(cfg_lit).collect(),
+                _ => None,
+            },
+            ExprKind::NatSet => match self.cfg_value("Nat")? {
+                CfgVal::Set(items) => items.iter().map(cfg_lit).collect(),
+                _ => None,
+            },
+            ExprKind::IntSet => match self.cfg_value("Int")? {
                 CfgVal::Set(items) => items.iter().map(cfg_lit).collect(),
                 _ => None,
             },

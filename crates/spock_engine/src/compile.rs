@@ -85,6 +85,16 @@ enum Bind {
     MapCall(FnId, Src),
 }
 
+/// A projection whose inputs are already in registers. Only reads of immutable
+/// values qualify, never the slots of a successor under construction.
+#[derive(Clone, Copy, PartialEq)]
+enum Projection {
+    Current(u32),
+    Field(Reg, u32),
+    Get(Reg, Reg),
+    Index(Reg, Reg),
+}
+
 /// The locals of the body being compiled, by id.
 #[derive(Clone)]
 struct Scope {
@@ -92,6 +102,8 @@ struct Scope {
     /// The depth of each local: the level of the deepest loop of the action being compiled
     /// whose iterations can change its value, 0 for none, `UNKNOWN` when not worked out.
     depths: Vec<u32>,
+    /// Successful reads dominating this part of a conditional expression.
+    projections: Vec<(Projection, Reg)>,
 }
 
 /// The depth of a local whose value may change anywhere.
@@ -99,7 +111,28 @@ const UNKNOWN: u32 = u32::MAX;
 
 impl Scope {
     fn new(n: usize) -> Scope {
-        Scope { locals: vec![None; n], depths: vec![UNKNOWN; n] }
+        Scope { locals: vec![None; n], depths: vec![UNKNOWN; n], projections: Vec::new() }
+    }
+
+    /// The straight-line prefix of a condition has run on *every* way into
+    /// either arm. Reuse those reads in that arm. Stop at the first unrelated
+    /// instruction, in particular before any jump around a short-circuit RHS.
+    /// Bound both the scan and the lookup cost for long chains of conditions.
+    fn remember_prefix(&mut self, code: &[Inst]) {
+        for &inst in code.iter().take(8 - self.projections.len()) {
+            let (read, dst) = match inst {
+                Inst::LoadCur { dst, var } => (Projection::Current(var), dst),
+                Inst::Field { dst, src, index } => (Projection::Field(src, index), dst),
+                Inst::Op2 { op: Op2::Get, dst, a, b } => (Projection::Get(a, b), dst),
+                Inst::Op2 { op: Op2::Index, dst, a, b } => (Projection::Index(a, b), dst),
+                _ => break,
+            };
+            self.projections.push((read, dst));
+        }
+    }
+
+    fn projected(&self, read: Projection) -> Option<Reg> {
+        self.projections.iter().find(|(r, _)| *r == read).map(|&(_, dst)| dst)
     }
 
     fn set(&mut self, id: LocalId, bind: Bind) {
@@ -526,6 +559,17 @@ enum Write {
     Done,
 }
 
+/// The only observations of an otherwise unused successor in a filtered `enabled`.
+#[derive(Clone, Copy)]
+enum SuccessorTest {
+    /// A non-stuttering step.
+    Changes,
+    /// A step to the given state, including a stutter.
+    Reaches(Src),
+    /// A non-stuttering step to `next`.
+    Taken,
+}
+
 /// Where a step's yields go.
 #[derive(Clone, Copy)]
 enum Yield {
@@ -534,7 +578,7 @@ enum Yield {
     /// Into `reg`, then into the rest of the calling action, the subroutine at `at`.
     Cont { reg: Reg, at: Label },
     /// For `enabled`: set `reg` to true, unwind to `mark` and jump to `done`.
-    Flag { reg: Reg, mark: Reg, done: Label },
+    Flag { reg: Reg, mark: Reg, done: Label, test: Option<SuccessorTest> },
 }
 
 /// Configuration for optional IR and lowering rewrites in [`compile`].
@@ -974,14 +1018,22 @@ pub(crate) fn sleep_sets(
     Some(SleepSets { code: c.code, entry, dep, can_sleep })
 }
 
+/// Subroutines on the current state can read its slots directly. Calls on
+/// ordinary state values still pass every parameter in a register.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Subroutine {
+    function: FnId,
+    current: bool,
+}
+
 struct Compiler<'p, 'h, 's> {
     p: &'p Program,
     heap: &'h mut Heap<'s>,
     code: Code,
     consts: Vec<Word>,
     /// Recursive functions with code, or code to come: their index in `code.functions`.
-    fns: HashMap<FnId, u32>,
-    pending: Vec<FnId>,
+    fns: HashMap<Subroutine, u32>,
+    pending: Vec<Subroutine>,
     type_values: HashMap<Ty, Word>,
     masks: HashMap<Vec<u32>, u32>,
     /// The register that holds each constant word, in `code.consts`.
@@ -1833,11 +1885,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             if !self.in_const {
                 self.start_unrolling();
             }
-            let func = &p.fns[f.index()];
+            let func = &p.fns[f.function.index()];
             let index = self.fns[&f] as usize;
             let (regs, iters, builders) = (self.code.regs, self.code.iters, self.code.builders);
             let mut scope = Scope::new(func.locals.len());
-            let params: Vec<Reg> = (0..func.params)
+            if f.current {
+                scope.set(LocalId(0), Bind::State(Src::Cur));
+            }
+            let params: Vec<Reg> = (u32::from(f.current)..func.params)
                 .map(|i| {
                     let r = self.reg();
                     scope.set(LocalId(i), Bind::Reg(r));
@@ -1887,7 +1942,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             // guard coverage), once we reach a step proved total (cannot stop) and error-free,
             // it is guaranteed to yield a successor without executing its post-commit body.
             if self.rewrites
-                && let Yield::Flag { reg, mark, done } = y
+                && let Yield::Flag { reg, mark, done, test: None } = y
                 && self.p.step_is_total(s)
                 && !self.hoist.step_can_fail(s)
             {
@@ -2006,9 +2061,18 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 })
             }
             Step::Any(branches) => {
+                // A successor search tries each branch in order. Reuse the
+                // immutable reads before the first jump of an earlier branch,
+                // even if its guard failed. Never carry them past this choice.
+                let outer = scope.projections.len();
                 for b in branches {
+                    let start = self.code.insts.len();
                     self.step(b, scope, y)?;
+                    if matches!(y, Yield::Emit) && !self.splits && self.arms.is_none() {
+                        scope.remember_prefix(&self.code.insts[start..]);
+                    }
                 }
+                scope.projections.truncate(outer);
                 Ok(())
             }
             Step::Match { scrutinee, arms } => {
@@ -2244,7 +2308,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         };
         let names = on_self && self.actions.last().is_some_and(|f| f.names);
         let frame = Frame { action, args: binds, names };
-        if tail {
+        let forward = if tail {
+            Some(y)
+        } else if let Yield::Flag { reg, mark, done, test: None } = y {
+            self.successor_test(local, then, scope).map(|test| Yield::Flag {
+                reg,
+                mark,
+                done,
+                test: Some(test),
+            })
+        } else {
+            None
+        };
+        if let Some(y) = forward {
+            // Inlined tail actions share their caller's registers and current
+            // state. Projections refer to registers, independent of local IDs.
+            inner.projections.clone_from(&scope.projections);
             self.actions.push(frame);
             let body = self.body(action);
             self.step(&body, &mut inner, y)?;
@@ -2264,6 +2343,59 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.step(&body, &mut inner, Yield::Cont { reg, at: rest })?;
         self.actions.pop();
         Ok(())
+    }
+
+    /// The guards generated for `steps_to` and fairness only observe the
+    /// successor through equality. Match the actual bindings, never the name
+    /// of an action or parameter. A custom `changes` view needs its full call.
+    fn successor_test(&self, local: LocalId, step: &Step, scope: &Scope) -> Option<SuccessorTest> {
+        // next_fields can write a slotted map into the next state. A probe
+        // must leave both states intact, including inside another action.
+        if !self.code.layout.domains.is_empty() {
+            return None;
+        }
+        let Step::If { cond, then, otherwise } = step else { return None };
+        let Step::Yield(value) = &**then else { return None };
+        let bound = |e: &Expr| matches!(e.kind, ExprKind::Local(l) if l == local);
+        if !matches!(**otherwise, Step::Stop)
+            || !bound(value)
+            || *self.p.ty(value.ty) != Type::Def(self.p.state)
+        {
+            return None;
+        }
+        let against = |e: &Expr, op| {
+            let ExprKind::Binary(actual, a, b) = &e.kind else { return None };
+            if *actual != op || bound(a) == bound(b) {
+                return None;
+            }
+            self.state_of(if bound(a) { b } else { a }, scope)
+        };
+        match &cond.kind {
+            ExprKind::Binary(BinOp::And, eq, ne)
+                if against(eq, BinOp::Eq) == Some(Src::Next)
+                    && against(ne, BinOp::Ne) == Some(Src::Cur) =>
+            {
+                Some(SuccessorTest::Taken)
+            }
+            _ if against(cond, BinOp::Ne) == Some(Src::Cur) => Some(SuccessorTest::Changes),
+            _ => against(cond, BinOp::Eq).map(SuccessorTest::Reaches),
+        }
+    }
+
+    /// Branch on any different field. All expressions making the successor
+    /// have already run, including overwritten writes and later failing fields.
+    fn different_fields(&mut self, fields: &[Write], other: Src, different: Label) {
+        for (i, field) in fields.iter().enumerate() {
+            let x = match field {
+                Write::Copy if other == Src::Cur => continue,
+                Write::Copy => self.load_field(Src::Cur, i as u32),
+                Write::Reg(r) => *r,
+                Write::MapAt { .. } | Write::Done => unreachable!("no slotted maps in a probe"),
+            };
+            let y = self.load_field(other, i as u32);
+            let eq = self.op2(Op2::Eq, x, y);
+            self.emit(Inst::Test { cond: eq, when: false, to: different });
+        }
     }
 
     fn yield_state(&mut self, e: &Expr, scope: &mut Scope, y: Yield) -> R<()> {
@@ -2317,25 +2449,42 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.emit(Inst::Move { dst: reg, src: v });
                 self.emit(Inst::Call { to: at });
             }
-            Yield::Flag { reg, mark, done } => {
-                // enabled discards the successor. Copying an unbuilt state would
-                // mark every field as read. Direct field replacements cannot fail,
-                // but their values can, so evaluate them all in order. Indexed paths
-                // still need the full update for bounds checks.
-                if self.rewrites
+            Yield::Flag { reg, mark, done, test } => {
+                let reject = self.label();
+                if let Some(test) = test {
+                    let fields = self.next_fields(e, scope)?;
+                    match test {
+                        SuccessorTest::Reaches(src) => self.different_fields(&fields, src, reject),
+                        SuccessorTest::Changes | SuccessorTest::Taken => {
+                            if matches!(test, SuccessorTest::Taken) {
+                                self.different_fields(&fields, Src::Next, reject);
+                            }
+                            let changed = self.label();
+                            self.different_fields(&fields, Src::Cur, changed);
+                            self.emit(Inst::Jump { to: reject });
+                            self.place(changed);
+                        }
+                    }
+                } else if self.rewrites
                     && let ExprKind::Update { base, updates } = &e.kind
                     && self.state_of(base, scope).is_some()
                     && updates.iter().all(|(p, _)| matches!(p.as_slice(), [PathStep::Field(_)]))
                 {
+                    // enabled discards the successor. Copying an unbuilt state would
+                    // mark every field as read. Direct field replacements cannot fail,
+                    // but their values can, so evaluate them all in order. Indexed paths
+                    // still need the full update for bounds checks.
                     for (_, value) in updates {
                         self.expr(value, scope)?;
                     }
                 } else {
+                    // An error computing the successor is still an error in enabled.
                     self.expr(e, scope)?;
                 }
                 self.emit(Inst::Const { dst: reg, w: Word::TRUE });
                 self.emit(Inst::StackReset { src: mark });
                 self.emit(Inst::Jump { to: done });
+                self.place(reject);
             }
         }
         self.span = saved;
@@ -2663,13 +2812,17 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
-    /// Builds an unbuilt state, because the code uses it as a value.
-    fn build_state(&mut self, src: Src) -> Reg {
+    /// Materialize a state once, taking any replacement fields from registers.
+    fn build_state(&mut self, src: Src, replacements: &[Option<Reg>]) -> Reg {
         let n = self.p.state_fields().len();
         let b = self.builder();
         self.emit(Inst::BuildStart { b });
         for i in 0..n as u32 {
-            let r = self.load_field(src, i);
+            let r = replacements
+                .get(i as usize)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| self.load_field(src, i));
             self.emit(Inst::BuildPush { b, src: r });
         }
         let dst = self.reg();
@@ -2707,7 +2860,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn chain(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
         // Each `if` passed: its register, the label after it, and its span.
         let mut ifs = Vec::new();
-        let outer = self.shared_len();
+        let outer_shared = self.shared_len();
+        let outer_proj = scope.projections.len();
         let mut e = e;
         while matches!(e.kind, ExprKind::Let { .. } | ExprKind::If { .. }) {
             // As `expr` sets it for each expression it compiles. Neither is a literal.
@@ -2720,7 +2874,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     e = body;
                 }
                 ExprKind::If { cond, then, otherwise } => {
+                    let start = self.code.insts.len();
                     let c = self.expr(cond, scope)?;
+                    scope.remember_prefix(&self.code.insts[start..]);
                     if let Some(cond) = self.known(c).and_then(Word::as_bool) {
                         e = if cond { then } else { otherwise };
                         continue;
@@ -2741,14 +2897,25 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             }
         }
         let mut value = self.expr(e, scope)?;
-        self.unshare(outer);
+        self.unshare(outer_shared);
         for (dst, end, span) in ifs.into_iter().rev() {
             self.span = span;
             self.emit(Inst::Move { dst, src: value });
             self.place(end);
             value = dst;
         }
+        scope.projections.truncate(outer_proj);
         Ok(value)
+    }
+
+    fn project_field(&mut self, base: &Expr, index: u32, scope: &mut Scope) -> R<Reg> {
+        let src = self.expr(base, scope)?;
+        if let Some(r) = scope.projected(Projection::Field(src, index)) {
+            return Ok(r);
+        }
+        let dst = self.reg();
+        self.emit(Inst::Field { dst, src, index });
+        Ok(dst)
     }
 
     fn expr_kind(&mut self, e: &Expr, scope: &mut Scope) -> R<Reg> {
@@ -2787,7 +2954,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Const(id) => self.konst(self.consts[id.index()]),
             ExprKind::Local(l) => match self.bound(scope, *l)? {
                 Bind::Reg(r) => r,
-                Bind::State(src) => self.build_state(src),
+                Bind::State(src) => self.build_state(src, &[]),
                 Bind::StateField(src, i) => self.load_field(src, i),
                 Bind::MapAt { keys, vals, idx } => {
                     let dst = self.reg();
@@ -2797,20 +2964,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 Bind::MapCall(f, src) => self.memoized(MemoKey::State(f, src)),
             },
             ExprKind::Field(base, i) => match self.state_of(base, scope) {
-                Some(src) => self.load_field(src, *i),
-                None => {
-                    let src = self.expr(base, scope)?;
-                    let dst = self.reg();
-                    self.emit(Inst::Field { dst, src, index: *i });
-                    dst
+                Some(src) => {
+                    if src == Src::Cur
+                        && self.code.layout.fields[*i as usize].keys.is_none()
+                        && let Some(r) = scope.projected(Projection::Current(
+                            self.code.layout.fields[*i as usize].slot,
+                        ))
+                    {
+                        return Ok(r);
+                    }
+                    self.load_field(src, *i)
                 }
+                None => self.project_field(base, *i, scope)?,
             },
-            ExprKind::Component(base, i) => {
-                let src = self.expr(base, scope)?;
-                let dst = self.reg();
-                self.emit(Inst::Field { dst, src, index: *i });
-                dst
-            }
+            ExprKind::Component(base, i) => self.project_field(base, *i, scope)?,
+
             ExprKind::Index(base, key)
                 if let Some((src, field)) = self.map_field_of(base, scope) =>
             {
@@ -2830,9 +2998,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     _ => return Err(self.error("indexing a value that isn't a map or a sequence")),
                 };
                 let (b, k) = (self.expr(base, scope)?, self.expr(key, scope)?);
-                match self.fold_get(base.ty, b, k) {
-                    Some(r) => r,
-                    None => self.op2(op, b, k),
+                if let Some(r) = self.fold_get(base.ty, b, k) {
+                    r
+                } else {
+                    let read = match op {
+                        Op2::Get => Projection::Get(b, k),
+                        _ => Projection::Index(b, k),
+                    };
+                    scope.projected(read).unwrap_or_else(|| self.op2(op, b, k))
                 }
             }
             ExprKind::Unary(op, a) => {
@@ -2905,6 +3078,29 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 let dst = self.reg();
                 self.emit(Inst::BuildFinish { b, dst, kind: Build::Map });
                 dst
+            }
+            ExprKind::Update { base, updates }
+                if self.state_of(base, scope) == Some(Src::Cur)
+                    && *p.ty(base.ty) == Type::Def(p.state)
+                    && updates.iter().all(|(path, _)| {
+                        matches!(path.first(), Some(PathStep::Field(i)) if (*i as usize) < p.state_fields().len())
+                    }) =>
+            {
+                // A bound successor (including a fairness probe) needs only the
+                // final tuple. Each path edits the previous version of its field,
+                // while its keys and values still read the unchanged state.
+                let mut fields = vec![None; p.state_fields().len()];
+                for (path, value) in updates {
+                    let Some((PathStep::Field(i), rest)) = path.split_first() else { unreachable!() };
+                    let slot = &mut fields[*i as usize];
+                    *slot = Some(if rest.is_empty() {
+                        self.expr(value, scope)?
+                    } else {
+                        let current = slot.unwrap_or_else(|| self.load_field(Src::Cur, *i));
+                        self.update_path(current, p.state_fields()[*i as usize].ty, rest, value, scope)?
+                    });
+                }
+                self.build_state(Src::Cur, &fields)
             }
             ExprKind::Update { base, updates } => {
                 let mut v = self.expr(base, scope)?;
@@ -3274,7 +3470,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             left = a;
         }
         let span = self.span;
+        let outer = scope.projections.len();
+        let start = self.code.insts.len();
         let mut x = self.expr(left, scope)?;
+        scope.remember_prefix(&self.code.insts[start..]);
         for (at, then) in levels.into_iter().rev() {
             self.span = at;
             x = match then {
@@ -3320,6 +3519,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 }
             };
         }
+        scope.projections.truncate(outer);
         self.span = span;
         Ok(x)
     }
@@ -3435,6 +3635,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Compiles `(a1..ak) == (b1..bk)` (or `e == (b1..bk)` / `(a1..ak) == e`) without
     /// constructing and interning temporary tuples.
     fn try_tuple_eq(&mut self, ne: bool, a: &Expr, b: &Expr, scope: &mut Scope) -> R<Option<Reg>> {
+        // Both states already exist as fields. Comparing them need not build
+        // and intern two tuples per edge (in particular for fairness of next).
+        // load_field also records the reads and reconstructs a slotted map.
+        if let (Some(lhs), Some(rhs)) = (self.state_of(a, scope), self.state_of(b, scope)) {
+            let result = self.fresh(Word::bool(ne));
+            let different = self.label();
+            for i in 0..self.p.state_fields().len() as u32 {
+                let x = self.load_field(lhs, i);
+                let y = self.load_field(rhs, i);
+                let eq = self.op2(Op2::Eq, x, y);
+                self.emit(Inst::Test { cond: eq, when: false, to: different });
+            }
+            self.emit(Inst::Const { dst: result, w: Word::bool(!ne) });
+            self.place(different);
+            return Ok(Some(result));
+        }
         fn fields_of(e: &Expr) -> Option<&[Expr]> {
             match &e.kind {
                 ExprKind::Tuple(fs) | ExprKind::Struct(_, fs) if !fs.is_empty() => Some(fs),
@@ -4416,7 +4632,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let locals = sub.clone();
             let mut recursion = |c: &mut Self| {
                 let regs = c.bound_args(&locals, args.len())?;
-                let func = c.function_index(f);
+                let func = c.function_index(Subroutine { function: f, current: false });
                 let start = c.code.args.len() as u32;
                 c.code.args.extend(regs);
                 let dst = c.reg();
@@ -4486,7 +4702,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let end = self.label();
             self.emit(Inst::Jump { to: end });
             self.place(fallback);
-            let func_idx = self.function_index(f);
+            let func_idx = self.function_index(Subroutine { function: f, current: false });
             let start = self.code.args.len() as u32;
             self.code.args.extend(arg_regs);
             self.emit(Inst::CallFn { func: func_idx, args: start, dst: acc });
@@ -4633,8 +4849,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return Ok(res);
         }
         if func.recursive || self.inlined >= MAX_INLINED {
+            // A recursive method need not allocate and intern a tuple for its
+            // receiver on every call. The VM's current state is immutable for
+            // the entire entry, including recursive calls. A recursive call on
+            // a *different* state selects the ordinary subroutine instead.
+            let current = func.recursive
+                && self.arms.is_none()
+                && args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
+            if current && let Some(reads) = &mut self.reads {
+                // The subroutine is compiled later. Conservatively retain the
+                // same dependency on the full state as building the tuple.
+                *reads = Fields::ALL;
+            }
+            let args = &args[usize::from(current)..];
             let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
-            let func = self.function_index(f);
+            let func = self.function_index(Subroutine { function: f, current });
             let start = self.code.args.len() as u32;
             self.code.args.extend(regs);
             let dst = self.reg();
@@ -4854,12 +5083,32 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 _ => !has_call(e, f),
             }
         }
-        if args.iter().any(|a| self.state_of(a, scope).is_some()) {
+        // A tail loop may read the current state directly, including on its
+        // first invocation from an entry. Avoid a frame just to reach the loop.
+        let current = args.first().and_then(|a| self.state_of(a, scope)) == Some(Src::Cur);
+        if args[usize::from(current)..].iter().any(|a| self.state_of(a, scope).is_some()) {
             return Ok(None);
         }
         let func = &self.p.fns[f.index()];
         if !has_call(&func.body, f) || !only_tail_calls(&func.body, f, args.len()) {
             return Ok(None);
+        }
+        if current {
+            let mut forwarded = true;
+            func.body.visit(&mut |e| {
+                if let ExprKind::Call(callee, actual) = &e.kind {
+                    if *callee == f {
+                        forwarded &= matches!(actual[0].kind, ExprKind::Local(LocalId(0)));
+                    } else if !self.in_fn && self.reaches_recursive(*callee) {
+                        // Keep the original frame around nested recursion so
+                        // its call-depth limit and demanded errors are unchanged.
+                        forwarded = false;
+                    }
+                }
+            });
+            if !forwarded {
+                return Ok(None);
+            }
         }
         let seq_acc_idx = args.iter().enumerate().find_map(|(i, a)| {
             if matches!(&a.kind, ExprKind::Seq(xs) if xs.is_empty())
@@ -4874,17 +5123,22 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         let mut param_regs = Vec::with_capacity(args.len());
         let mut sub = Scope::new(func.locals.len());
         for (i, a) in args.iter().enumerate() {
+            if i == 0 && current {
+                sub.set(LocalId(0), Bind::State(Src::Cur));
+                param_regs.push(None);
+                continue;
+            }
             if let Some((acc_idx, b)) = seq_acc
                 && i == acc_idx
             {
                 self.emit(Inst::BuildStart { b });
-                param_regs.push(0);
+                param_regs.push(None);
                 continue;
             }
             let init_r = self.expr(a, scope)?;
             let p_reg = self.reg();
             self.emit(Inst::Move { dst: p_reg, src: init_r });
-            param_regs.push(p_reg);
+            param_regs.push(Some(p_reg));
             sub.set(LocalId(i as u32), Bind::Reg(p_reg));
         }
         let dst = self.reg();
@@ -4944,7 +5198,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         &mut self,
         e: &Expr,
         f: FnId,
-        param_regs: &[Reg],
+        param_regs: &[Option<Reg>],
         seq_acc: Option<(usize, u32)>,
         top: Label,
         done: Label,
@@ -4953,24 +5207,33 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     ) -> R<()> {
         match &e.kind {
             ExprKind::Call(cf, cargs) if *cf == f => {
-                let mut next_vals = Vec::with_capacity(cargs.len());
+                let mut moves = Vec::with_capacity(cargs.len());
+                let mut overwritten = std::collections::HashSet::new();
                 for (i, ca) in cargs.iter().enumerate() {
                     if let Some((acc_idx, b)) = seq_acc
                         && i == acc_idx
                     {
                         self.emit_seq_acc_update(ca, b, scope)?;
-                        next_vals.push(0);
-                    } else {
-                        next_vals.push(self.expr(ca, scope)?);
-                    }
-                }
-                for (i, (&p, v)) in param_regs.iter().zip(next_vals).enumerate() {
-                    if seq_acc.is_some_and(|(acc_idx, _)| i == acc_idx) {
                         continue;
                     }
-                    if p != v {
-                        self.emit(Inst::Move { dst: p, src: v });
+                    let Some(dst) = param_regs[i] else { continue };
+                    let mut src = self.expr(ca, scope)?;
+                    if dst == src {
+                        continue;
                     }
+                    // Parameters change simultaneously. The value of a bare parameter
+                    // can still live in its own register, as in f(b, a). Save it
+                    // before the preceding move to that register takes effect.
+                    if overwritten.contains(&src) {
+                        let saved = self.reg();
+                        self.emit(Inst::Move { dst: saved, src });
+                        src = saved;
+                    }
+                    moves.push((dst, src));
+                    overwritten.insert(dst);
+                }
+                for (dst, src) in moves {
+                    self.emit(Inst::Move { dst, src });
                 }
                 self.emit(Inst::Jump { to: top });
                 Ok(())
@@ -5042,7 +5305,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     }
 
     /// The index of a subroutine function's code, which is compiled after the entries.
-    fn function_index(&mut self, f: FnId) -> u32 {
+    fn function_index(&mut self, f: Subroutine) -> u32 {
         if let Some(i) = self.fns.get(&f) {
             return *i;
         }
@@ -5078,7 +5341,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.emit(Inst::StackMark { dst: mark });
         self.actions.push(Frame { action, args: Vec::new(), names: false });
         let body = self.body(action);
-        self.step(&body, &mut inner, Yield::Flag { reg, mark, done })?;
+        self.step(&body, &mut inner, Yield::Flag { reg, mark, done, test: None })?;
         self.actions.pop();
         self.place(done);
         Ok(reg)
@@ -6048,6 +6311,185 @@ mod tests {
                 Inst::BuildFinish { .. } | Inst::Op2 { op: Op2::Range | Op2::RangeExcl, .. }
             )
         })
+    }
+
+    #[test]
+    fn comparing_state_parameters_does_not_intern_tuples() {
+        let source = r#"
+            struct State { first: Int, last: Int }
+            impl State {
+                action init() -> State { Self { first: 0, last: 0 } }
+                action next(self) -> State { Self { ..self, last: 1 - self.last } }
+                fn differs(self, next: State) -> Bool { self != next }
+                fn equal(self, next: State) -> Bool { next == self }
+            }
+            model m {
+                init = State::init;
+                next = State::next;
+                step_properties = [State::differs, State::equal];
+            }
+        "#;
+        let program = spock_types::load("compare.spock", source, None).unwrap();
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+        assert!(
+            !compiled
+                .code
+                .insts
+                .iter()
+                .any(|inst| { matches!(inst, Inst::BuildFinish { kind: Build::Tuple, .. }) })
+        );
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            assert!(
+                matches!(report.outcome, crate::Outcome::PropertyViolated { name, .. } if name.ends_with("equal"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_bound_state_update_keeps_prior_writes_and_evaluates_overwritten_values() {
+        for (changes, expected) in [
+            ("b: self.a, a: self.b", Some("s.a == 1 && s.b == 0 && s.table[1] == 7")),
+            (
+                "table: self.table.update(2, 3).update(1, self.table[2]).update(2, 9),
+                 xs: self.xs.update(0, 4).update(1, self.xs[0])",
+                Some("s.table[1] == 6 && s.table[2] == 9 && s.xs[0] == 4 && s.xs[1] == 5"),
+            ),
+            ("b: 1 / self.a, a: self.table[self.a]", None),
+            ("table: self.table.update(2, 1 / self.a).update(2, 9), a: self.table[self.a]", None),
+        ] {
+            let predicate = expected.unwrap_or("s.a == 0");
+            let source = format!(
+                r#"
+                struct State {{ a: Int, b: Int, table: Map<Int, Int>, xs: Seq<Int> }}
+                impl State {{
+                    action init() -> State {{
+                        State {{ a: 0, b: 1, table: {{1 -> 7, 2 -> 6}}, xs: [5, 8] }}
+                    }}
+                    action next(self) -> State {{ self }}
+                    fn ok(self) -> Bool {{
+                        let s = Self {{ ..self, {changes} }};
+                        {predicate}
+                    }}
+                }}
+                model m {{ init = State::init; next = State::next; invariants = [State::ok]; }}
+                "#
+            );
+            let program = spock_types::load("bound.spock", &source, None).unwrap();
+            let store = Store::new(12, 1);
+            let mut heap = Heap::new(store.writer(0));
+            let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+            assert!(!compiled.code.insts.iter().any(|i| matches!(i, Inst::SetField { .. })));
+            for backend in [Backend::Vm, Backend::MachineCode] {
+                let options = crate::Options { workers: 1, ..crate::Options::exact() };
+                let report = crate::check_on(&program, &options, backend);
+                if expected.is_some() {
+                    assert_eq!(report.outcome, crate::Outcome::Ok);
+                } else {
+                    assert!(
+                        matches!(&report.outcome, crate::Outcome::Error { message, .. } if message.contains("division by zero"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tail_loop_on_the_current_state_needs_no_initial_call_frame() {
+        let source = r#"
+            struct State { steps: Int, target: Int }
+            impl State {
+                action init() -> State { State { steps: 3, target: 1 } }
+                action next(self) -> State { self }
+                fn follow(self, p: Int, n: Int) -> Int {
+                    if n == 0 { p } else { self.follow(self.target - p, n - 1) }
+                }
+                fn ok(self) -> Bool {
+                    all p in 0..=1 { self.follow(p, self.steps) == self.target - p }
+                }
+            }
+            model m { init = State::init; next = State::next; invariants = [State::ok]; }
+        "#;
+        let program = spock_types::load("loop.spock", source, None).unwrap();
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+        assert!(!compiled.code.insts.iter().any(|i| matches!(i, Inst::CallFn { .. })));
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            assert_eq!(report.outcome, crate::Outcome::Ok);
+        }
+    }
+
+    #[test]
+    fn action_guards_share_a_successful_read_per_iteration() {
+        let source = r#"
+            struct Row { phase: Int }
+            struct State { rows: Map<Int, Row>, seen: Int }
+            impl State {
+                action init() -> State {
+                    State { rows: { 1 -> Row { phase: 0 }, 2 -> Row { phase: 1 } }, seen: 0 }
+                }
+                action left(self, p: Int) -> State {
+                    require self.rows[p].phase == 0;
+                    Self { ..self, seen: p }
+                }
+                action right(self, p: Int) -> State {
+                    require self.rows[p].phase == 1;
+                    Self { ..self, seen: p + 2 }
+                }
+                action next(self) -> State {
+                    any p in 1..=2 { any { self.left(p), self.right(p) } }
+                }
+                fn ok(self) -> Bool { self.seen in {0, 1, 4} }
+            }
+            model m { init = State::init; next = State::next; invariants = [State::ok]; }
+        "#;
+        let program = spock_types::load("guards.spock", source, None).unwrap();
+        let store = Store::new(12, 1);
+        let mut heap = Heap::new(store.writer(0));
+        let compiled = compile(&program, &[], &[], &mut heap, Backend::Vm).unwrap();
+        let gets =
+            compiled.code.insts.iter().filter(|i| matches!(i, Inst::Op2 { op: Op2::Get, .. }));
+        assert_eq!(gets.count(), 1);
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            assert_eq!(report.outcome, crate::Outcome::Ok);
+            assert_eq!((report.distinct, report.generated), (3, 7));
+        }
+    }
+
+    #[test]
+    fn action_guards_cannot_reuse_a_conditional_or_nested_read() {
+        let source = r#"
+            struct State { rows: Map<Int, Int>, ready: Bool }
+            impl State {
+                action init() -> State { State { rows: { 1 -> 0 }, ready: false } }
+                action first(self, p: Int) -> State {
+                    require self.ready;
+                    any { self.read(p), self.read(p) }
+                }
+                action read(self, p: Int) -> State { require self.rows[p] == 0; self }
+                action next(self) -> State {
+                    any p in 1..=2 { any { self.first(p), self.read(p) } }
+                }
+            }
+            model m { init = State::init; next = State::next; }
+        "#;
+        let program = spock_types::load("guards.spock", source, None).unwrap();
+        for backend in [Backend::Vm, Backend::MachineCode] {
+            let options = crate::Options { workers: 1, ..crate::Options::exact() };
+            let report = crate::check_on(&program, &options, backend);
+            let crate::Outcome::Error { message, .. } = report.outcome else {
+                panic!("{:?}", report.outcome);
+            };
+            assert!(message.contains("key isn't in the map"), "{message}");
+        }
     }
 
     #[test]

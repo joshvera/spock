@@ -148,9 +148,12 @@ impl Search<'_> {
             self.params.n_active_edges = edges;
             let verts = self.params.n_verts;
             self.launch("live_scc_init_round", verts)?;
-            self.propagate("live_scc_fwd_edges", "live_scc_fwd_stutter", edges, 6)?;
+            // On large active lists a redundant sweep costs more than a
+            // control read. Reconsider after each round of edge compaction.
+            let batch = if edges >= 1 << 18 { 1 } else { 6 };
+            self.propagate("live_scc_fwd_edges", "live_scc_fwd_stutter", edges, batch)?;
             self.launch("live_scc_mark_roots", verts)?;
-            self.propagate("live_scc_bwd_edges", "live_scc_bwd_stutter", edges, 6)?;
+            self.propagate("live_scc_bwd_edges", "live_scc_bwd_stutter", edges, batch)?;
 
             // Retire finished components. If a strong fairness clause has
             // enabled vertices but no internal witness, prune those vertices

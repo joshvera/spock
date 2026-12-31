@@ -10,7 +10,14 @@ use serde::Deserialize;
 pub(crate) const NAME: &str = "spock.toml";
 
 pub(crate) const STARTER: &str = "\
-# Defaults for `spock` and `spock check`. CLI flags override these values.
+# Project defaults for `spock` and `spock check`. CLI flags override these values.
+#
+# Next steps after `spock init`:
+#   1. Write a spec under ./spec, for example spec/counter.spock
+#   2. Run `spock` to check every model under ./spec, or `spock check spec/counter.spock`
+#   3. Run `spock skill` for the coding-agent guide, or `spock --help` for every command
+#
+# Every setting below is optional; delete a line to use the built-in default.
 [check]
 # Stop with an error (not a proof) after finding this many distinct states.
 # max_distinct = 1_000_000
@@ -36,11 +43,21 @@ struct Project {
     check: CheckDefaults,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CheckDefaults {
     pub(crate) max_distinct: Option<u64>,
     gpu: bool,
+}
+
+impl Default for CheckDefaults {
+    /// Deliberate fork difference from upstream: keep GPU opt-in by default until GPU
+    /// liveness (`metal_live`) no longer hangs on large liveness models (such as
+    /// `coffee_can three_thousand_beans` and `bcast_folklore four`). Pass `--gpu` or set
+    /// `gpu = true` in `spock.toml` to enable GPU checking.
+    fn default() -> Self {
+        Self { max_distinct: None, gpu: false }
+    }
 }
 
 impl CheckDefaults {
@@ -138,6 +155,15 @@ mod tests {
         );
         // Zero has the same meaning as --max-distinct 0, not an unlimited search.
         assert_eq!(parse("[check]\nmax_distinct = 0").unwrap().max_distinct, Some(0));
+    }
+
+    #[test]
+    fn gpu_is_disabled_by_default_and_only_an_explicit_true_turns_it_on() {
+        assert!(!CheckDefaults::default().gpu);
+        assert!(!parse("").unwrap().gpu);
+        assert!(!parse("[check]\nmax_distinct = 1").unwrap().gpu);
+        assert!(!parse(STARTER).unwrap().gpu);
+        assert!(parse("[check]\ngpu = true").unwrap().gpu);
     }
 
     #[test]

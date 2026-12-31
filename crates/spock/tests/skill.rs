@@ -114,7 +114,10 @@ fn each_command_in_the_skill_prints_what_it_shows() {
         }
         for (command, shown) in commands {
             let Some(args) = command.strip_prefix("spock ") else {
-                assert_eq!(command, "cargo install --locked spock-cli");
+                assert!(
+                    command == "npm install -g spock-cli"
+                        || command == "cargo install --locked spock-cli"
+                );
                 continue;
             };
             let args: Vec<&str> = args.split_whitespace().collect();

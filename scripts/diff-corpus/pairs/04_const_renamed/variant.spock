@@ -1,0 +1,34 @@
+// Variant spec with const `LIMIT` renamed to `MAX_COUNT`.
+const MAX_COUNT: Int = 3;
+
+struct State {
+    count: 0..=4,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.count < MAX_COUNT;
+        State { count: self.count + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.count == MAX_COUNT;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

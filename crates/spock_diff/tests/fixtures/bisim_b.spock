@@ -1,0 +1,24 @@
+// Adds an auxiliary bit `aux` that flips nondeterministically without affecting `x`.
+// 4 states vs 2 states (not isomorphic), but observably bisimilar on `x`!
+struct State {
+    x: 0..=1,
+    aux: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { x: 0, aux: false }
+    }
+
+    action next(self) -> State {
+        any {
+            State { x: 1 - self.x, aux: false },
+            State { x: 1 - self.x, aux: true },
+        }
+    }
+}
+
+model toggle {
+    init = State::init;
+    next = State::next;
+}

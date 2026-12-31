@@ -2,6 +2,7 @@
 //! wanted, is a loop that keeps the count or the best so far, and builds no set; and one that
 //! reads nothing but its own binders and constants is worked out once, when compiling. Each
 //! gives the value, and the error, the set it no longer builds gave, on both backends.
+//! A set fold must also preserve the intermediate results and error order of the recursion.
 
 mod common;
 

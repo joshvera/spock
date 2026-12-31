@@ -101,7 +101,7 @@ pub(super) fn register(io: &mut IoHandler, activity: Arc<AtomicU64>) {
     io.add_sync_method("cuda.check", move |params: jsonrpc_core::Params| {
         let Frame { request } = params.parse()?;
         activity.store(super::server::epoch_ms(), Ordering::Relaxed);
-        let reply = supervisor.exchange(&request);
+        let reply = supervisor.exchange(request);
         activity.store(super::server::epoch_ms(), Ordering::Relaxed);
         reply
             .map(Value::String)

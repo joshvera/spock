@@ -7,7 +7,9 @@ config it was ported from.
 The corpus deliberately lives in plural `specs/`; the CLI's project default is singular
 `./spec`. Select this corpus explicitly, for example `spock check specs/ --filter hanoi`.
 Use the 0.21.0 CLI with the `v0.21.0` corpus. For a 0.13.0 binary,
-use the `v0.13.0` files instead; see the [migration guide](../docs/migration.md).
+use the `v0.13.0` files instead; see the [migration guide](../docs/migration.md). For CLI
+setup, language syntax, or porting TLA+ specs, see [install.md](../docs/install.md),
+[syntax.md](../docs/syntax.md), and [migrate_from_tla.md](../docs/migrate_from_tla.md).
 
 Check and prove now share selectors and expectation grading. For raw outcomes (including
 12/13 on expected counterexamples), use `spock check FILE --model NAME --ignore-expect`.

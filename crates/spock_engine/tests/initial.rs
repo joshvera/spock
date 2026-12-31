@@ -194,3 +194,66 @@ fn timed_out_search_never_passes_an_incomplete_graph() {
         }
     }
 }
+
+#[test]
+fn direct_gpu_seed_keeps_the_packing_budget_and_checks_initial_invariants() {
+    use spock_engine::{Options, RawScalar, RawSeedResult, seed_with};
+
+    let program = |x: i64| {
+        load(
+            &format!(
+                "struct State {{ x: Int }}
+                 impl State {{
+                     action init() -> State {{ State {{ x: {x} }} }}
+                     action next(self) -> State {{ self }}
+                     fn safe(self) -> Bool {{ self.x == 42 }}
+                 }}
+                 model m {{ init = State::init; next = State::next; invariants = [State::safe]; }}"
+            ),
+            "m",
+        )
+    };
+    let (valid, invalid) = (program(42), program(43));
+    for workers in [1, 4] {
+        let options = Options { workers, ..Options::exact() };
+        seed_with(&valid, &options, |result| {
+            let RawSeedResult::Ready(raw) = result else { panic!("missing initial state") };
+            assert_eq!(raw.workers(), if cfg!(target_family = "wasm") { 1 } else { workers });
+            assert_eq!((raw.len(), raw.init_generated()), (1, 1));
+            assert_eq!(raw.scalar_field(0, 0), RawScalar::Int(42));
+        });
+        seed_with(&invalid, &options, |result| {
+            let RawSeedResult::Done(report) = result else { panic!("missed initial violation") };
+            assert!(matches!(report.outcome, Outcome::InvariantViolated { .. }));
+        });
+    }
+}
+
+#[test]
+fn gpu_integer_scan_checks_the_prefix_and_every_remaining_state() {
+    use spock_engine::{Options, RawSeedResult, seed_with};
+
+    let program = load(
+        "struct State { x: Int, y: Int }
+         impl State {
+             action init() -> State {
+                 let x = one_of(0..4097);
+                 State { x, y: if x == 64 { -1 } else { 0 } }
+             }
+             action next(self) -> State { self }
+         }
+         model m { init = State::init; next = State::next; }",
+        "m",
+    );
+    for workers in [1, 4] {
+        let options = Options { workers, ..Options::exact() };
+        seed_with(&program, &options, |result| {
+            let RawSeedResult::Ready(raw) = result else { panic!("missing initial states") };
+            assert_eq!(raw.len(), 4097);
+            assert!(raw.all_ints_in_range(-1, 4096));
+            assert!(!raw.all_ints_in_range(-1, 7));
+            assert!(!raw.all_ints_in_range(0, 4096));
+            assert!(!raw.all_ints_in_range(-1, 4095));
+        });
+    }
+}

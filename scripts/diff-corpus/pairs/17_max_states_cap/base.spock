@@ -1,0 +1,32 @@
+// Base spec: 8-state counter (0..=7) used to test `--max-states 3` truncation -> unknown.
+struct State {
+    count: 0..=7,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action inc(self) -> State {
+        require self.count < 7;
+        State { count: self.count + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.count == 7;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

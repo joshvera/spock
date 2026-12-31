@@ -1,3 +1,12 @@
+> **Spock documentation hub:** This file keeps version-to-version upgrade notes for `.spock`
+> specifications and CLI behavior. For the progressive-disclosure guides, start with:
+> [install.md](install.md) (install & quick start) ·
+> [syntax.md](syntax.md) (exhaustive syntax reference) ·
+> [migrate_from_tla.md](migrate_from_tla.md) (migrating from TLA+) ·
+> [migrate_from_quint.md](migrate_from_quint.md) (migrating from Quint) ·
+> [daemon.md](daemon.md) (daemon upkeep) ·
+> [bug_hunting.md](bug_hunting.md) (spec-driven bug hunting).
+
 # Moving from 0.16.0 to 0.17.0
 
 This section covers upgrading `.spock` specifications from **0.16.0** to **0.17.0**.
@@ -266,3 +275,65 @@ real implementations against a model, and pass independently observed post-state
 match does not prove all executions, liveness or complete capture. The
 [ecosystem plugins](../plugins/README.md) cover Go, pytest, Jest, Vitest, Ruby, Elixir,
 Erlang, Gleam, Kotlin, C# and Swift. See [trace validation](rfds/RFD0008-trace-validation.md).
+
+## Spock 0.14.0 at a glance
+
+Summary of the features and compatibility boundaries shipped in **0.14.0** (keep the CLI
+and specs at the same release):
+
+- **`exists` and `any`.** `exists x: T { .. }` is the Boolean "there is" quantifier. `any`
+  only chooses steps in actions; 0.14.0 rejects it in a `Bool` expression. One binder can
+  list several arms: `any p: Proc { self.a(p), self.b(p) }` takes either step for each `p`,
+  from the same state. 0.13.0 has no `exists` and writes the Boolean question with `any`.
+- **`Nat`.** `0, 1, 2, …`, including zero. `+`, `*`, `/` and `%` of two naturals give a
+  `Nat`; subtraction and negation give an `Int`. An `Int` crossing into a `Nat` (or
+  `.to_nat()`) is checked: a negative value is an error, never clamped or wrapped.
+  `spock check` keeps a `Nat` in a checked signed 64-bit integer, so overflow is an error;
+  `spock prove` and `--symbolic` treat it as unbounded. Enumerate a finite range or set,
+  not all of `Nat`. `spock check --gpu` declines specs that use `Nat`, which then need the
+  CPU check.
+- **Rooted `use`.** Rooted imports resolve under one source root for the whole check,
+  whichever file the `use` is in: `--root DIR` if given, else the entry file's nearest
+  ancestor directory named `spec`, else the entry file's own directory. Items take the last
+  segment's prefix, `ledger::Account`, or an alias. Absolute paths, `..`, symlinks that
+  escape the root and import cycles are errors; shared dependencies are fine. In 0.13.0,
+  `use name;` reads `name.spock` next to the importing file.
+- **One suite for `check` and `prove`.** Each takes files or directories (by default
+  `./spec`, recursively), an exact `--model NAME` across files, a substring `--filter`, and
+  one total `--workers N` budget (else `SPOCK_WORKERS`, else one per core). Bare `spock` is
+  `spock check` with the same arguments; in 0.14.0 `spock test` was removed in favor of
+  `spock check`. Each model is graded against its `expect`, `ok` by default: exit 0 means
+  every model matched, 1 that one gave an unexpected answer, 15 unknown or incomplete solver
+  work and 150 errors or an empty selection. Unknown and unchecked results, errors, and
+  proofs with no obligations never match. Full output prints every report, including
+  counterexamples a model expects; `--quiet` prints `.` or `E` per model, then the
+  unexpected details and a summary. `--ignore-expect` gives raw actual-outcome exits (12 for
+  a violated invariant, and so on), for debugging and oracle comparisons. `spock check --json`
+  and `spock prove --json` print one report per model as JSON lines, with `expected`,
+  `expectation_matched` and `passed`. In 0.13.0, `check` and `prove` exit with the raw
+  outcome codes and bare `spock` tests the current directory.
+- **Proof progress.** `spock prove` shows each model's phase and elapsed time on stderr and,
+  once its obligations are planned, how many have finished. It counts obligations, never
+  states; `--quiet` and `--json` turn it off. A counterexample to induction may start in an
+  unreachable state. A consecution CTI never matches `expect = invariant(..)`, even when
+  triage reaches its pre-state (`spock prove` exits 15). A matching initiation failure is a
+  reachable violation; a finite `spock check` can also exhibit one.
+- **`spock fmt`.** Formats specs and helper libraries (by default `./spec`);
+  `spock fmt --check` exits 1 if any would change. `spock fmt -` formats stdin. Comments are
+  preserved; variants are vertical, small `if` expressions stay compact, record updates with
+  fields and multi-element model property lists are multiline. Invalid syntax prevents batch
+  writes; formatting is not a model check.
+- **`spock init` and project defaults.** `spock init [DIR]` creates a commented `spock.toml`
+  without overwriting. Set `[check].max_distinct` to cap exploration and `[check].gpu = true`
+  to try GPU with CPU fallback. Bare `spock` and `spock check` load the nearest config up to
+  the Git root. Explicit flags override each field; `--config FILE` selects one file and
+  `--no-config` opts out. Unknown keys are errors. Other commands do not load this config,
+  and it does not relocate `./spec` or imports.
+- **Authoring tools.** `spock lsp` supplies compiler diagnostics, hover, inlay types,
+  formatting, symbols and definitions without model checking or proving. The Neovim plugin
+  lives in [`editors/spock.nvim`](../editors/spock.nvim). Tree-sitter and regex highlighting
+  work without the CLI. The repository's VS Code extension is not on the Marketplace.
+- **Ten test-runner demos.** In 0.14.0, the integration examples covered Go, pytest, Jest,
+  Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift as unpublished examples, not new
+  integration packages; each checks independently observed implementation state with
+  `spock trace`.

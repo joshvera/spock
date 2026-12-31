@@ -7,7 +7,6 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerBudget {
     total: NonZeroUsize,
-    automatic: bool,
 }
 
 impl WorkerBudget {
@@ -21,7 +20,6 @@ impl WorkerBudget {
             Ok(value) => Self::from_environment(&value),
             Err(std::env::VarError::NotPresent) => Ok(WorkerBudget {
                 total: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-                automatic: true,
             }),
             Err(_) => {
                 Err("SPOCK_WORKERS must be a positive integer; set it or pass --workers N"
@@ -39,7 +37,7 @@ impl WorkerBudget {
         usize::try_from(workers)
             .ok()
             .and_then(NonZeroUsize::new)
-            .map(|total| WorkerBudget { total, automatic: false })
+            .map(|total| WorkerBudget { total })
             .ok_or_else(|| {
                 "--workers must be a positive integer that fits this platform".to_owned()
             })
@@ -47,16 +45,7 @@ impl WorkerBudget {
 
     #[cfg(test)]
     pub(crate) fn new(total: NonZeroUsize) -> WorkerBudget {
-        WorkerBudget { total, automatic: false }
-    }
-
-    pub(crate) fn proof_workers(
-        self,
-        lane: NonZeroUsize,
-        solver: spock_smt::Solver,
-        program: &spock_ir::Program,
-    ) -> usize {
-        if self.automatic { solver.default_proof_workers(program, lane.get()) } else { lane.get() }
+        WorkerBudget { total }
     }
 
     /// The share of each execution lane for `cases` cases: min(budget, cases) lanes whose
@@ -88,24 +77,10 @@ mod tests {
     }
 
     #[test]
-    fn only_automatic_native_float_proofs_use_one_session() {
-        use spock_smt::Solver;
-        let total = NonZeroUsize::new(32).unwrap();
-        let lane = NonZeroUsize::new(16).unwrap();
-        let automatic = WorkerBudget { total, automatic: true };
-        let mut program = spock_ir::Program::default();
-        program.tys.push(spock_ir::Type::Int);
-        assert_eq!(automatic.proof_workers(lane, Solver::Native, &program), 16);
-        program.tys.push(spock_ir::Type::Float(spock_ir::float::FloatType::F64));
-        assert_eq!(automatic.proof_workers(lane, Solver::Native, &program), 1);
-        assert_eq!(automatic.proof_workers(lane, Solver::Z3, &program), 16);
-        assert_eq!(automatic.proof_workers(lane, Solver::Cvc5, &program), 16);
-        for requested in [
-            WorkerBudget::from_flag(Some(32)).unwrap(),
-            WorkerBudget::from_environment("32").unwrap(),
-        ] {
-            assert_eq!(requested.proof_workers(lane, Solver::Native, &program), 16);
-        }
+    fn flag_and_environment_set_the_same_ceiling_as_a_default_budget() {
+        let four = WorkerBudget::new(NonZeroUsize::new(4).unwrap());
+        assert_eq!(WorkerBudget::from_flag(Some(4)).unwrap(), four);
+        assert_eq!(WorkerBudget::from_environment("4").unwrap(), four);
     }
 
     #[test]

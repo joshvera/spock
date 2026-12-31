@@ -921,3 +921,145 @@ fn direct_labels_distinguish_step_ends_and_never_hide_partial_entries() {
     assert!(matches!(report.outcome, Outcome::Error { ref message, .. }
         if message == "evaluating partial: division by zero"));
 }
+
+#[test]
+fn exported_liveness_preserves_sibling_binder_slots() {
+    use spock_engine::{Options, RawSeedResult, seed_with};
+
+    let readers = load(include_str!("../../../specs/readers_writers.spock"), "three");
+    let opts = Options { workers: 1, ..Options::exact() };
+    seed_with(&readers, &opts, |seed| {
+        let RawSeedResult::Ready(raw) = seed else { panic!("expected an initial state") };
+        let plan = raw.live_plan().unwrap();
+        for predicates in [&plan.states, &plan.steps] {
+            for actor in 1..=3 {
+                assert!(
+                    predicates.iter().any(|p| p.args == [Value::Bool(false), Value::Int(actor)])
+                );
+            }
+        }
+    });
+
+    let source = r#"
+        struct State { x: Int }
+        impl State {
+            action init() -> State { Self { x: 0 } }
+            action put(self, i: Int) -> State { Self { x: i } }
+            action next(self) -> State { any i: 0..=1 { self.put(i) } }
+            fn fair() -> Fairness {
+                [all i in 0..=1 { weakly_fair(fn(s: State) { s.put(i) }) },
+                 weakly_fair(State::next)]
+            }
+            fn visits() -> Temporal {
+                (all i in 0..=1 { always(eventually(fn(s: State) { s.x == i })) })
+                && (all j in 0..=1 { always(eventually(fn(s: State) { s.x == j })) })
+            }
+        }
+        model m {
+            init = State::init;
+            next = State::next;
+            properties = [State::visits];
+            fairness = State::fair;
+        }
+    "#;
+    let p = load(source, "m");
+    seed_with(&p, &opts, |seed| {
+        let RawSeedResult::Ready(raw) = seed else { panic!("expected an initial state") };
+        let plan = raw.live_plan().unwrap();
+        assert!(plan.steps.iter().any(|p| p.args.is_empty()));
+        assert!(plan.states.iter().any(|p| p.args == [Value::Int(0), Value::Bool(false)]));
+        for (pred, states) in
+            plan.states.iter().map(|p| (p, 1)).chain(plan.steps.iter().map(|p| (p, 2)))
+        {
+            let f = &raw.lowered_program().fns[pred.f.index()];
+            assert_eq!(pred.args.len() + states, f.params as usize);
+        }
+    });
+    assert_eq!(check_both(&p).outcome, Outcome::Ok);
+}
+
+#[test]
+fn fair_successors_and_steps_to_compare_copied_fields_and_handle_stutters() {
+    let source = r#"
+        struct State { x: Int, y: Int }
+        impl State {
+            action init() -> State { Self { x: 0, y: 0 } }
+            action stay(self) -> State { Self { ..self, x: self.x } }
+            action flip(self) -> State { Self { ..self, x: 1 - self.x } }
+            action maybe_flip(self) -> State { any { self.stay(), self.flip() } }
+            action next(self) -> State {
+                any { self.flip(), Self { x: 1 - self.x, y: 1 - self.y } }
+            }
+            fn targets(self, next: State) -> Bool {
+                steps_to(self.stay(), self) &&
+                (steps_to(self.maybe_flip(), next) == (self.y == next.y))
+            }
+            fn off_diagonal() -> Temporal { eventually(fn(s: State) { s.x != s.y }) }
+            fn impossible() -> Temporal { eventually(fn(s: State) { s.x == 2 }) }
+        }
+        model flip {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::targets];
+            fairness = [weakly_fair(State::maybe_flip)];
+            properties = [State::off_diagonal];
+        }
+        model stationary { ..flip; fairness = [weakly_fair(State::stay)]; }
+        model cycle { ..flip; properties = [State::impossible]; }
+    "#;
+    let run = |model| check_both(&load(source, model));
+
+    // On the diagonal only flip leaves it. The other edge agrees on x but
+    // changes the copied y, so it cannot discharge fairness for maybe_flip.
+    let report = run("flip");
+    assert_eq!(report.distinct, 4);
+    assert_eq!(report.outcome, Outcome::Ok);
+    // stay reaches self for steps_to, but has no changing step for fairness.
+    assert!(matches!(
+        run("stationary").outcome,
+        Outcome::TemporalViolated { ending: Ending::Stutters, .. }
+    ));
+    // The second branch of maybe_flip supplies a genuine fair cycle.
+    assert!(matches!(
+        run("cycle").outcome,
+        Outcome::TemporalViolated { ending: Ending::Back { .. }, .. }
+    ));
+}
+
+#[test]
+fn successor_probes_evaluate_all_fields_but_stop_after_a_matching_arm() {
+    let source = r#"
+        struct State { x: Int, y: Int }
+        impl State {
+            action init() -> State { Self { x: 0, y: 0 } }
+            action next(self) -> State { Self { ..self, x: 1 - self.x } }
+            action partial(self) -> State { Self { ..self, x: 2, y: 1 / self.y } }
+            action ordered(self) -> State { any { self.next(), self.partial() } }
+            fn reaches(self, next: State) -> Bool { steps_to(self.ordered(), next) }
+            fn misses(self, next: State) -> Bool { !steps_to(self.partial(), next) }
+            fn impossible() -> Temporal { eventually(fn(s: State) { s.x == 2 }) }
+        }
+        model first {
+            init = State::init;
+            next = State::next;
+            step_properties = [State::reaches];
+            fairness = [weakly_fair(State::ordered)];
+            properties = [State::impossible];
+        }
+        model target_error { ..first; step_properties = [State::misses]; }
+        model change_error { ..first; fairness = [weakly_fair(State::partial)]; }
+    "#;
+    let run = |model| check_both(&load(source, model));
+    assert!(matches!(
+        run("first").outcome,
+        Outcome::TemporalViolated { ending: Ending::Back { .. }, .. }
+    ));
+    // x alone decides both comparisons, but evaluating y still fails.
+    for model in ["target_error", "change_error"] {
+        let report = run(model);
+        let Outcome::Error { message, .. } = report.outcome else {
+            panic!("{model}: {:?}", report.outcome);
+        };
+        assert!(message.contains("division by zero"), "{model}: {message}");
+    }
+}

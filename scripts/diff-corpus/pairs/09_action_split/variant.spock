@@ -1,0 +1,38 @@
+// Variant spec with `inc` split into two disjoint arms (`inc_zero` and `inc_pos`).
+struct State {
+    count: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+
+    action inc_zero(self) -> State {
+        require self.count == 0;
+        State { count: 1 }
+    }
+
+    action inc_pos(self) -> State {
+        require self.count > 0 && self.count < 3;
+        State { count: self.count + 1 }
+    }
+
+    action reset(self) -> State {
+        require self.count == 3;
+        State { count: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc_zero(),
+            self.inc_pos(),
+            self.reset(),
+        }
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+}

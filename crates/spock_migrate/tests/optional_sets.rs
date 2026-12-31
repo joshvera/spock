@@ -1,0 +1,73 @@
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, migrate_str};
+
+fn check_both(source: &str) {
+    for optimize in [true, false] {
+        let run = |invariant| {
+            let cfg = format!(
+                "CONSTANTS Clients = {{c1,c2}} Nil = Nil\n\
+                 INIT Init\nNEXT Next\nINVARIANT {invariant}\n"
+            );
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            assert!(m.diagnostics.is_empty(), "{:?}", m.diagnostics);
+            let p = spock_types::load("optional.spock", &m.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            r
+        };
+        let good = run("Good");
+        assert_eq!(good.outcome, Outcome::Ok);
+        assert_eq!(good.distinct, 3);
+        assert!(
+            matches!(run("Bad").outcome, Outcome::InvariantViolated { trace, .. } if trace.len() == 2)
+        );
+    }
+}
+
+#[test]
+fn a_local_case_uses_an_optional_result_even_if_only_other_is_absent() {
+    check_both(
+        r"---- MODULE MixedCase ----
+CONSTANTS Clients, Nil
+VARIABLE current
+TypeOK == current \in Clients \cup {Nil}
+Init == current = Nil
+Next == current' \in Clients
+Good == \A c \in Clients:
+            LET owner == CASE c = current -> c [] OTHER -> Nil
+                chosen == IF c = current THEN c ELSE owner
+                asked == CASE c = current -> {c} [] OTHER -> {current}
+            IN /\ ((chosen = Nil) <=> (current # c))
+               /\ current \in asked
+Bad == \A c \in Clients:
+            LET owner == CASE c = current -> c [] OTHER -> Nil
+            IN owner = Nil
+====",
+    );
+}
+
+#[test]
+fn mixed_set_operators_retain_the_sentinel_only_when_present() {
+    check_both(
+        r"---- MODULE Mixed ----
+EXTENDS FiniteSets
+CONSTANTS Clients, Nil
+VARIABLE current
+TypeOK == current \in Clients \cup {Nil}
+Init == current = Nil
+Next == current' \in Clients
+Optional == {current}
+Good == /\ (current \in Clients) <=> (current # Nil)
+        /\ Cardinality(Clients \cup Optional \cup Optional) = (IF current = Nil THEN 3 ELSE 2)
+        /\ Cardinality(Optional \cup Clients) = (IF current = Nil THEN 3 ELSE 2)
+        /\ Cardinality(Clients \cap Optional) = (IF current = Nil THEN 0 ELSE 1)
+        /\ Cardinality(Optional \cap Clients) = (IF current = Nil THEN 0 ELSE 1)
+        /\ Cardinality(Clients \ Optional) = (IF current = Nil THEN 2 ELSE 1)
+        /\ Cardinality(Optional \ Clients) = (IF current = Nil THEN 1 ELSE 0)
+Bad == (Clients \cap Optional) = {}
+====",
+    );
+}

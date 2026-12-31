@@ -68,6 +68,9 @@ pub struct Cti {
     pub pre: Option<DecodedState>,
     /// Post-state (or initial state for initiation), with action + args when a step ran.
     pub post: Option<DecodedState>,
+    /// Explanation when `pre` and/or `post` could not be decoded into 64-bit Spock values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_error: Option<String>,
 }
 
 /// A failed proof obligation with its decoded counterexample.
@@ -327,7 +330,7 @@ fn prove_smt_body(
                                     action: None,
                                     target: contract.label(program),
                                     target_span: Some(span),
-                                    cti: Cti { pre: None, post: None },
+                                    cti: Cti { pre: None, post: None, decode_error: None },
                                     smt: session.transcript().map(str::to_owned),
                                 }],
                             },
@@ -411,7 +414,7 @@ fn prove_smt_body(
                             action: None,
                             target: "assumptions".to_owned(),
                             target_span: None,
-                            cti: Cti { pre: None, post: None },
+                            cti: Cti { pre: None, post: None, decode_error: None },
                             smt: None,
                         }],
                     },
@@ -726,7 +729,7 @@ fn witness_result(
             action: None,
             target: function.map_or("init", |(name, _)| name).to_owned(),
             target_span: function.map(|(_, span)| span),
-            cti: Cti { pre: None, post: None },
+            cti: Cti { pre: None, post: None, decode_error: None },
             smt: None,
         }),
         Ok(CheckSat::Unknown(reason)) => VcResult::Unknown(UnknownObligation {
@@ -3303,24 +3306,39 @@ fn finish_task(
             if task.has_pre || task.has_post {
                 scope.decoding_cti();
             }
+            let mut decode_errors = Vec::new();
             let pre = if task.has_pre {
-                decode_state_with_card(enc, session, "s_cur", None, &[], abstract_card).ok()
+                match decode_state_with_card(enc, session, "s_cur", None, &[], abstract_card) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        decode_errors.push(format!("pre-state: {err}"));
+                        None
+                    }
+                }
             } else {
                 None
             };
             let post = if task.has_post {
-                decode_state_with_card(
+                match decode_state_with_card(
                     enc,
                     session,
                     "s_next",
                     task.action,
                     &task.step_args,
                     abstract_card,
-                )
-                .ok()
+                ) {
+                    Ok(state) => Some(state),
+                    Err(err) => {
+                        let label = if task.has_pre { "post-state" } else { "initial state" };
+                        decode_errors.push(format!("{label}: {err}"));
+                        None
+                    }
+                }
             } else {
                 None
             };
+            let decode_error =
+                if decode_errors.is_empty() { None } else { Some(decode_errors.join("; ")) };
             // Universal function VCs have no state trace. Report their actual
             // input model when available, keeping the target stable for grading.
             let mut label = task.label.clone();
@@ -3349,7 +3367,7 @@ fn finish_task(
                 action: task.action,
                 target: task.target.clone(),
                 target_span: task.target_span,
-                cti: Cti { pre, post },
+                cti: Cti { pre, post, decode_error },
                 smt: session.transcript().map(str::to_owned),
             })
         }

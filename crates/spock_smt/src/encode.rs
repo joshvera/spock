@@ -1,6 +1,8 @@
 //! Translation of `spock_ir::Program` into typed SMT-LIB2 declarations, predicates, and
 //! branch transitions (RFD0009).
 
+mod scalar;
+
 use crate::source::Source;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1096,6 +1098,7 @@ impl<'p> Encoder<'p> {
     }
 
     fn define_consts(&mut self) -> Result<(), EncodeError> {
+        let has_rationals = self.p.tys.contains(&Type::Rational);
         for i in 0..self.p.consts.len() {
             let c = &self.p.consts[i];
             if let Some(value) = &c.value {
@@ -1105,7 +1108,34 @@ impl<'p> Encoder<'p> {
                 } else {
                     EvalCheckMode::ConstConcrete
                 };
-                let val = ctx.expr(value)?;
+                // Fold the complete closed expression before lowering to Real.
+                // A demanded intermediate overflow is an error even when a later
+                // operation would cancel it or discard the result.
+                let val = if has_rationals && ctx.eval_mode == EvalCheckMode::ConstConcrete {
+                    match scalar::definition(ctx.enc.p, value) {
+                        Ok(literal) => literal,
+                        Err(scalar::Failure::Overflow(span)) => {
+                            // Preserve the order of checks for preceding constants.
+                            // There is no value to assert for a failed definition.
+                            self.const_checks.push(ConstCheck {
+                                contract: None,
+                                name: c.name.clone(),
+                                message: format!(
+                                    "evaluating the constant {}: rational overflow",
+                                    c.name
+                                ),
+                                smt: "false".to_owned(),
+                                span,
+                                preamble_end: self.preamble.len(),
+                                uncertain_order: false,
+                            });
+                            continue;
+                        }
+                        Err(scalar::Failure::Unknown) => ctx.expr(value)?,
+                    }
+                } else {
+                    ctx.expr(value)?
+                };
                 let skolems = ctx.skolems;
                 let axioms = ctx.axioms;
                 let choose_defined = ctx.choose_defined;
@@ -4606,6 +4636,24 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
     }
 
     fn expr_inner(&mut self, e: &Expr) -> Result<String, EncodeError> {
+        // A non-scalar constant (e.g. a sequence) may still contain
+        // closed scalar calls. Fold before inlining loses their arguments.
+        if self.eval_mode == EvalCheckMode::ConstConcrete
+            && matches!(
+                self.enc.p.tys[e.ty.index()],
+                Type::Rational | Type::Int | Type::Bool | Type::Nat | Type::Range { .. }
+            )
+            && matches!(
+                &e.kind,
+                ExprKind::Call(..)
+                    | ExprKind::Let { .. }
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. }
+            )
+            && let Ok(literal) = scalar::definition(self.enc.p, e)
+        {
+            return Ok(literal);
+        }
         match &e.kind {
             ExprKind::Bool(b) => Ok(b.to_string()),
             ExprKind::BitVec(bv) => Ok(smt_bitvec(*bv)),
@@ -6698,61 +6746,25 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
         span: Span,
     ) -> Result<String, EncodeError> {
         use spock_ir::RationalOp as RO;
-        fn eval_const_int(p: &Program, e: &Expr) -> Option<i64> {
-            match &e.kind {
-                ExprKind::Int(n) => Some(*n),
-                ExprKind::Unary(spock_ir::UnOp::Neg, x) => eval_const_int(p, x)?.checked_neg(),
-                ExprKind::Const(cid) => {
-                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_int(p, v))
-                }
-                _ => None,
-            }
-        }
-        fn eval_const_rat(p: &Program, e: &Expr) -> Option<spock_ir::Rational> {
-            match &e.kind {
-                ExprKind::Rational(r) => Some(*r),
-                ExprKind::Const(cid) => {
-                    p.consts[cid.index()].value.as_ref().and_then(|v| eval_const_rat(p, v))
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::FromInt), xs) if xs.len() == 1 => {
-                    Some(spock_ir::Rational::from_i64(eval_const_int(p, &xs[0])?))
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::New), xs) if xs.len() == 2 => {
-                    let n = eval_const_int(p, &xs[0])?;
-                    let d = eval_const_int(p, &xs[1])?;
-                    spock_ir::Rational::new(n as i128, d as i128)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Neg), xs) if xs.len() == 1 => {
-                    eval_const_rat(p, &xs[0])?.checked_neg()
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Abs), xs) if xs.len() == 1 => {
-                    eval_const_rat(p, &xs[0])?.abs()
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Add), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_add(eval_const_rat(p, &xs[1])?)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Sub), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_sub(eval_const_rat(p, &xs[1])?)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Mul), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_mul(eval_const_rat(p, &xs[1])?)
-                }
-                ExprKind::Builtin(Builtin::Rational(RO::Div), xs) if xs.len() == 2 => {
-                    eval_const_rat(p, &xs[0])?.checked_div(eval_const_rat(p, &xs[1])?)
-                }
-                _ => None,
-            }
-        }
-        let is_const_rat = |e: &Expr| eval_const_rat(self.enc.p, e);
-        let emit_rat_overflow = |this: &mut Self| {
-            if this.eval_mode == EvalCheckMode::ConstConcrete {
-                this.emit_eval_check("rational overflow", "false".to_owned());
-            }
+        let p = self.enc.p;
+        let eval_const_int = |e: &Expr| scalar::eval(p, e).and_then(scalar::Scalar::int).ok();
+        let const_rat = |e: &Expr| scalar::eval(p, e).and_then(scalar::Scalar::rat).ok();
+        let concrete = self.eval_mode == EvalCheckMode::ConstConcrete;
+        // The whole-definition fold can stop at a choice or an unsupported
+        // expression. Never silently drop the bounds check when lowering its
+        // subexpressions. Keep failures guarded by the same path as the op.
+        let check_bounds = |this: &mut Self, fits: Option<bool>| {
+            let reason = match fits {
+                Some(true) => return,
+                Some(false) => "rational overflow",
+                None => "SMT cannot establish 64-bit Rational bounds in this concrete constant",
+            };
+            this.emit_eval_check(reason, "false".to_owned());
         };
         match op {
             RO::New => {
                 // Keep SMT inside linear LIRA and total (no variable divisor / div-by-zero).
-                let Some(d) = eval_const_int(self.enc.p, &args[1]) else {
+                let Some(d) = eval_const_int(&args[1]) else {
                     return Err(EncodeError::new(
                         "SMT requires a constant nonzero denominator in Rational::new",
                         Some(span),
@@ -6761,12 +6773,18 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 if d == 0 {
                     return Err(EncodeError::new("division by zero in Rational::new", Some(span)));
                 }
-                if let Some(n) = eval_const_int(self.enc.p, &args[0])
-                    && spock_ir::Rational::new(n as i128, d as i128).is_none()
-                {
-                    emit_rat_overflow(self);
-                }
                 let a = self.expr(&args[0])?;
+                // Reduction precedes sign normalization. An odd numerator
+                // cannot reduce MIN as denominator; MIN as numerator
+                // overflows on a sign flip only with an odd denominator.
+                if concrete && d == i64::MIN {
+                    self.emit_eval_check("rational overflow", format!("(= (mod {a} 2) 0)"));
+                } else if concrete && d < 0 && d % 2 != 0 {
+                    self.emit_eval_check(
+                        "rational overflow",
+                        format!("(not (= {a} (- 9223372036854775808)))"),
+                    );
+                }
                 Ok(format!("(/ (to_real {a}) {})", smt_real_int(d)))
             }
             RO::FromInt => {
@@ -6774,14 +6792,14 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 Ok(format!("(to_real {a})"))
             }
             RO::Add | RO::Sub => {
-                if let (Some(ra), Some(rb)) = (is_const_rat(&args[0]), is_const_rat(&args[1])) {
-                    let res = if op == RO::Add { ra.checked_add(rb) } else { ra.checked_sub(rb) };
-                    if res.is_none() {
-                        emit_rat_overflow(self);
-                    }
-                }
                 let a = self.expr(&args[0])?;
                 let b = self.expr(&args[1])?;
+                if concrete {
+                    let fits = const_rat(&args[0]).zip(const_rat(&args[1])).map(|(x, y)| {
+                        if op == RO::Add { x.checked_add(y) } else { x.checked_sub(y) }.is_some()
+                    });
+                    check_bounds(self, fits);
+                }
                 let sym = if op == RO::Add { "+" } else { "-" };
                 Ok(format!("({sym} {a} {b})"))
             }
@@ -6789,25 +6807,31 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                 // Soundness guard: Q and R are elementarily equivalent for linear arithmetic,
                 // but diverge for nonlinear constraints (e.g. x * x == 2). Require at least one
                 // constant operand so the encoded formula stays strictly inside linear LIRA.
-                let ra = is_const_rat(&args[0]);
-                let rb = is_const_rat(&args[1]);
+                let ra = const_rat(&args[0]);
+                let rb = const_rat(&args[1]);
                 if ra.is_none() && rb.is_none() {
                     return Err(EncodeError::new(
                         "nonlinear Rational multiplication is not supported in SMT (to preserve soundness between Q and R)",
                         Some(span),
                     ));
                 }
-                if let (Some(ra), Some(rb)) = (ra, rb)
-                    && ra.checked_mul(rb).is_none()
-                {
-                    emit_rat_overflow(self);
+                // Feed the solver a literal coefficient even when the source
+                // wrapped it in a helper call or a local binding.
+                let a = match ra {
+                    Some(q) => smt_rational(q),
+                    None => self.expr(&args[0])?,
+                };
+                let b = match rb {
+                    Some(q) => smt_rational(q),
+                    None => self.expr(&args[1])?,
+                };
+                if concrete {
+                    check_bounds(self, ra.zip(rb).map(|(x, y)| x.checked_mul(y).is_some()));
                 }
-                let a = self.expr(&args[0])?;
-                let b = self.expr(&args[1])?;
                 Ok(format!("(* {a} {b})"))
             }
             RO::Div => {
-                let Some(rhs) = is_const_rat(&args[1]) else {
+                let Some(rhs) = const_rat(&args[1]) else {
                     return Err(EncodeError::new(
                         "SMT requires a constant nonzero divisor for Rational division",
                         Some(span),
@@ -6819,31 +6843,24 @@ impl<'a, 'p> ExprCtx<'a, 'p> {
                         Some(span),
                     ));
                 }
-                if let Some(ra) = is_const_rat(&args[0])
-                    && ra.checked_div(rhs).is_none()
-                {
-                    emit_rat_overflow(self);
-                }
                 let a = self.expr(&args[0])?;
-                let b = self.expr(&args[1])?;
-                Ok(format!("(/ {a} {b})"))
+                if concrete {
+                    check_bounds(self, const_rat(&args[0]).map(|x| x.checked_div(rhs).is_some()));
+                }
+                Ok(format!("(/ {a} {})", smt_rational(rhs)))
             }
             RO::Neg => {
-                if let Some(ra) = is_const_rat(&args[0])
-                    && ra.checked_neg().is_none()
-                {
-                    emit_rat_overflow(self);
-                }
                 let a = self.expr(&args[0])?;
+                if concrete {
+                    check_bounds(self, const_rat(&args[0]).map(|x| x.checked_neg().is_some()));
+                }
                 Ok(format!("(- {a})"))
             }
             RO::Abs => {
-                if let Some(ra) = is_const_rat(&args[0])
-                    && ra.abs().is_none()
-                {
-                    emit_rat_overflow(self);
-                }
                 let a = self.expr(&args[0])?;
+                if concrete {
+                    check_bounds(self, const_rat(&args[0]).map(|x| x.abs().is_some()));
+                }
                 Ok(format!("(ite (< {a} 0.0) (- {a}) {a})"))
             }
             RO::Lt | RO::Le | RO::Gt | RO::Ge => {

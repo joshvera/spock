@@ -4,7 +4,7 @@ import * as entrypoint from './src/worker.ts' with { type: 'cf-worker' };
 
 /**
  * The spock website, served only on spock.leostera.dev: the page, the playground at /try, the
- * installation guide at /install.md, and the rest from static assets.
+ * Markdown guides at /install.md and sibling /*.md routes, and the rest from static assets.
  */
 export default defineConfig(({ mode }) => {
   const local = mode === 'development';
@@ -16,7 +16,21 @@ export default defineConfig(({ mode }) => {
       entrypoint,
       assets: {
         notFoundHandling: 'none',
-        runWorkerFirst: ['/', '/install.md', '/llms.txt', '/try', '/try/', '/book', '/book/*'],
+        runWorkerFirst: [
+          '/',
+          '/install.md',
+          '/syntax.md',
+          '/migrate_from_tla.md',
+          '/migrate_from_quint.md',
+          '/daemon.md',
+          '/bug_hunting.md',
+          '/migration.md',
+          '/llms.txt',
+          '/try',
+          '/try/',
+          '/book',
+          '/book/*',
+        ],
       },
       domains: local ? [] : ['spock.leostera.dev'],
       workersDev: false,

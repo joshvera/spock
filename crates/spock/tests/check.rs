@@ -332,12 +332,21 @@ fn a_second_run_is_answered_from_the_cache_with_the_same_output() {
     let args = ["check", "specs/two_phase.spock", "--cache-dir", location];
     let first = spock(&args);
     let second = spock(&args);
+    // Default checking runs on CPU; a second default run and an explicit `--no-gpu`
+    // run both hit the CPU report cache.
     assert_eq!((second.code, &second.stdout), (first.code, &first.stdout));
     assert!(!first.stderr.contains("answered from the cache"), "{}", first.stderr);
     assert!(
         second.stderr.starts_with("spock: answered from the cache (checked "),
         "{}",
         second.stderr
+    );
+    let cpu = spock(&[&args[..], &["--no-gpu"]].concat());
+    assert_eq!((cpu.code, &cpu.stdout), (first.code, &first.stdout));
+    assert!(
+        cpu.stderr.starts_with("spock: answered from the cache (checked "),
+        "default CPU and --no-gpu share the CPU report key: {}",
+        cpu.stderr
     );
     // The cached run prints the first run's time; a fresh run takes its own.
     let untimed = |stdout: &str| stdout.split(" generated in ").next().unwrap().to_string();
@@ -440,6 +449,20 @@ fn check_gpu_matches_cpu_and_falls_back_when_ineligible() {
 }
 
 #[test]
+fn a_timed_cpu_check_does_not_open_the_report_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reports");
+    let args =
+        ["check", "specs/two_phase.spock", "--no-gpu", "--cache-dir", path.to_str().unwrap()];
+    let timed = spock(&[&args[..], &["--max-seconds", "30"]].concat());
+    assert_eq!(timed.code, 0, "{}", timed.stderr);
+    assert!(!path.exists());
+    let plain = spock(&args);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(path.join("v1/store").is_file());
+}
+
+#[test]
 fn explicit_wall_time_limits_are_distinct_from_symbolic_timeouts() {
     let model = "specs/two_phase.spock";
     let bad = spock(&["check", model, "--timeout", "2"]);
@@ -460,4 +483,75 @@ fn explicit_wall_time_limits_are_distinct_from_symbolic_timeouts() {
         assert_eq!(report["distinct"], 0);
     }
     assert_eq!(json(&["check", model]).0, 0);
+}
+
+#[test]
+fn cpu_and_gpu_never_poison_each_others_cache_with_por_or_max_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("por_cache.spock");
+    std::fs::write(
+        &spec,
+        "struct State { a: 0..=15, b: 0..=15, done_b: Bool }
+impl State {
+    action init() -> State { State { a: 0, b: 0, done_b: false } }
+    action step_a(self) -> State { require self.a < 15; Self { ..self, a: self.a + 1 } }
+    action step_b(self) -> State { require self.b < 15; Self { ..self, b: self.b + 1 } }
+    action finish_b(self) -> State { require self.b == 15 && !self.done_b; Self { ..self, done_b: true } }
+    action next(self) -> State { any { self.step_a(), self.step_b(), self.finish_b() } }
+    fn ok(self) -> Bool { self.a <= 15 && (!self.done_b || self.a <= 15) }
+}
+model m { init = State::init; next = State::next; invariants = [State::ok]; deadlock = false; }
+",
+    )
+    .unwrap();
+    let spec_s = spec.to_str().unwrap();
+    let strip_time = |mut v: serde_json::Value| {
+        v.as_object_mut().unwrap().remove("seconds");
+        v
+    };
+    let run_json = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_spock"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .env("SPOCK_CACHE_DIR", cache())
+            .args(["check", spec_s, "--json", "--no-config", "--workers", "1", "--ignore-expect"])
+            .args(extra)
+            .output()
+            .expect("spock runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let report: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid json ({e}): {stdout}\nstderr:\n{stderr}"));
+        (output.status.code().unwrap_or(-1), strip_time(report), stderr)
+    };
+
+    for limit in [&[][..], &["--max-distinct", "159"][..]] {
+        let (cpu_code, cpu_fresh, _) = run_json(&[&["--no-gpu", "--no-cache"], limit].concat());
+        let (gpu_code, gpu_fresh, _) = run_json(&[&["--gpu", "--no-cache"], limit].concat());
+
+        // Order 1: CPU first, then GPU, then CPU again, then GPU again.
+        let cache_a = dir.path().join(format!("cache_a_{}", limit.len()));
+        let ca = cache_a.to_str().unwrap();
+        let (c1_code, c1, _) = run_json(&[&["--no-gpu", "--cache-dir", ca], limit].concat());
+        let (g1_code, g1, g1_err) = run_json(&[&["--gpu", "--cache-dir", ca], limit].concat());
+        let (c2_code, c2, c2_err) = run_json(&[&["--no-gpu", "--cache-dir", ca], limit].concat());
+        let (g2_code, g2, _) = run_json(&[&["--gpu", "--cache-dir", ca], limit].concat());
+        assert_eq!((c1_code, &c1), (cpu_code, &cpu_fresh));
+        assert_eq!((g1_code, &g1), (gpu_code, &gpu_fresh), "stderr: {g1_err}");
+        assert_eq!((c2_code, &c2), (cpu_code, &cpu_fresh));
+        assert!(c2_err.contains("answered from the cache"), "{c2_err}");
+        assert_eq!((g2_code, &g2), (gpu_code, &gpu_fresh));
+
+        // Order 2: GPU first, then CPU, then GPU again, then CPU again.
+        let cache_b = dir.path().join(format!("cache_b_{}", limit.len()));
+        let cb = cache_b.to_str().unwrap();
+        let (g1_code, g1, _) = run_json(&[&["--gpu", "--cache-dir", cb], limit].concat());
+        let (c1_code, c1, c1_err) = run_json(&[&["--no-gpu", "--cache-dir", cb], limit].concat());
+        let (g2_code, g2, _) = run_json(&[&["--gpu", "--cache-dir", cb], limit].concat());
+        let (c2_code, c2, c2_err) = run_json(&[&["--no-gpu", "--cache-dir", cb], limit].concat());
+        assert_eq!((g1_code, &g1), (gpu_code, &gpu_fresh));
+        assert_eq!((c1_code, &c1), (cpu_code, &cpu_fresh), "stderr: {c1_err}");
+        assert_eq!((g2_code, &g2), (gpu_code, &gpu_fresh));
+        assert_eq!((c2_code, &c2), (cpu_code, &cpu_fresh));
+        assert!(c2_err.contains("answered from the cache"), "{c2_err}");
+    }
 }

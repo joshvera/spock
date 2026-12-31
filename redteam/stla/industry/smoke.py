@@ -7,11 +7,12 @@ from pathlib import Path
 import tempfile
 from zipfile import ZipFile
 
-from compare import classify
+from compare import CONFIRMED, REPLAYED, classify
 from witness_constants import constant_extension
+from controls import check_advisory, CONTROLS
 from corpus import BASE, cases, read_manifest, stage
 from runner import execute, key
-from replay import confirmed
+from replay import confirmed, replay_status
 
 
 def main():
@@ -50,18 +51,24 @@ def main():
                     source=(root / case["project"] / case["module"]).read_text(errors="replace"),
                     extension=constant_extension(case, root),
                 )
-                result = classify(
-                    oracle["reference"], oracles.read(k + ".log").decode(), rc, log, **model,
-                )
+                reference = oracles.read(k + ".log").decode()
+                result = classify(oracle["reference"], reference, rc, log, **model)
                 status = result["status"]
-                if oracle["status"] == "replayed-witness" and confirmed(
-                    result, 12, oracles.read(k + ".replay.log").decode(), rc, log, **model,
+                if oracle["status"] in REPLAYED and confirmed(
+                    result, REPLAYED[oracle["status"]], oracles.read(k + ".replay.log").decode(), rc, log, **model,
                 ):
-                    status = "replayed-witness"
+                    status = replay_status(result)
+                if oracle["status"] == "controlled-invariant":
+                    captured = {
+                        name: oracles.read(f"{k}.{name}.log").decode() for name in CONTROLS
+                    }
+                    if check_advisory(
+                        case, root, exe, timeout, result, reference, model,
+                        captured=captured, spock_gib=8 if opts.extended else 4,
+                    ):
+                        status = "controlled-invariant"
                 output = log
-            if status != oracle["status"] or status not in (
-                "clean-match", "witness-match", "replayed-witness",
-            ):
+            if status != oracle["status"] or status not in CONFIRMED:
                 print(case["project"], case["config"], status, output[:450])
                 counts["failed"] += 1
             else:

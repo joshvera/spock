@@ -19,6 +19,7 @@ struct Digit {
 #[derive(Default)]
 pub(super) struct Repeats {
     attempted: bool,
+    pub(super) adjacent: bool,
     digits: Vec<Digit>,
     bits: Vec<u64>,
 }
@@ -68,6 +69,10 @@ impl Repeats {
                 self.digits = digits;
             }
         }
+        // A packed state can fit a single word even when its rectangle
+        // would require an impractically large bitmap.
+        self.adjacent =
+            self.bits.is_empty() && shared.packer.as_ref().is_some_and(|p| p.packed_words == 1);
     }
 
     /// Each worker claims parents in increasing BFS order and visits each
@@ -134,7 +139,7 @@ mod tests {
     fn rank_is_injective_and_extreme_outliers_are_misses() {
         let (digits, words) = plan(&[(0, 2), (7, 7), (u64::MAX - 23, u64::MAX)]).unwrap();
         assert_eq!(words, 2);
-        let mut seen = Repeats { attempted: true, bits: vec![0; words], digits };
+        let mut seen = Repeats { bits: vec![0; words], digits, ..Repeats::default() };
         for pass in [false, true] {
             for i in 0..3 {
                 for j in 0..24 {

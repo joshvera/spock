@@ -1,8 +1,8 @@
 """Ask sTLA+ to reproduce a different finite safety counterexample.
 
-Restrict the state search to projections of the proposed path. This cannot
-create an Init or Next step. Never use the restricted run for deadlocks,
-temporal properties, graph counts, performance or a claim of success.
+Use a state or step filter for invariants and a separate wrapper that
+preserves deadlocks. Never use replay for temporal properties, graph
+counts, performance or a claim of success.
 """
 import json
 from pathlib import Path
@@ -10,11 +10,13 @@ import re
 import tempfile
 
 if __package__:
-    from .compare import _field_name, _snake, _unique, classify
+    from .deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
+    from .compare import _field_name, _snake, _unique, classify, load_check
     from .witness_values import Schema, enum_labels, from_json
     from .runner import invoke, populate
 else:
-    from compare import _field_name, _snake, _unique, classify
+    from deadlock_replay import CONFIG, DeadlockPath, parse_spec, wrapper
+    from compare import _field_name, _snake, _unique, classify, load_check
     from witness_values import Schema, enum_labels, from_json
     from runner import invoke, populate
 
@@ -52,6 +54,9 @@ def _typed_literal(value, ty, labels):
     kind = ty[0]
     if kind in ("Bool", "Int", "Nat", "String"):
         return _literal(value, {})
+    if kind in ("mixed", "shapes"):
+        constructor, payload = next(iter(value.items()))
+        return _typed_literal(payload["val"], ty[1][constructor], labels)
     if kind == "enum":
         # Constructor names need not have the spelling of the original strings.
         return _literal(json.loads(ty[1][value]), {})
@@ -75,7 +80,7 @@ def _typed_literal(value, ty, labels):
     return None
 
 
-def _project(name, value, ty, labels):
+def _project(name, value, ty, labels, schema):
     from_json(value, ty)  # Validate the exact JSON shape before rendering it.
     if ty[0] != "Map":
         text = _typed_literal(value, ty, labels)
@@ -85,6 +90,24 @@ def _project(name, value, ty, labels):
     keys, checks = [], []
     for key, item in value:
         k = _typed_literal(key, ty[1], labels)
+        # A bare model value is a usable TLA+ identifier only when
+        # configured as its own constant, not just a domain element.
+        if ty[1][0] == "atom" and re.fullmatch(IDENT, key):
+            try:
+                schema.require_identity(key)
+            except ValueError:
+                # Anonymous model values cannot appear as identifiers.
+                # Project the set of record payloads, then require the
+                # complete key/value association in the replayed trace.
+                if ty[2][0] != "record" or name == "SpockReplayKey":
+                    return None
+                parts = [_typed_literal(v, ty[2], labels) for _, v in value]
+                if not all(parts):
+                    return None
+                payloads = ", ".join(dict.fromkeys(parts))
+                return (rf"({{{name}[SpockReplayKey] : SpockReplayKey \in DOMAIN {name}}}"
+                        f" = {{{payloads}}})")
+            k = key
         v = _typed_literal(item, ty[2], labels)
         if k is None or v is None:
             return None
@@ -94,20 +117,34 @@ def _project(name, value, ty, labels):
     return "(" + " /\\ ".join([domain, *checks]) + ")"
 
 
-def projection(result, check, reference, *, code="", migration="", config="", source="", extension=""):
-    if (result.get("status") != "same-failure-class-review"
-            or result.get("kind") != "invariant" or not result.get("target_match")
-            or result.get("witness_review") not in ("state-value", "length")):
+def replay_status(result):
+    if not result.get("target_match") or result.get("witness_review") not in ("state-value", "length"):
         return None
+    if result.get("status") == "same-failure-class-review":
+        return {"invariant": "replayed-witness", "deadlock": "replayed-deadlock"}.get(result.get("kind"))
+    if result.get("status") == "unchecked" and result.get("unchecked"):
+        return {
+            "deadlock": "replayed-early-witness", "invariant": "replayed-early-invariant",
+        }.get(result.get("kind"))
+    return None
+
+
+def projection(result, check, reference, *, code="", migration="", config="", source="", extension=""):
+    if not replay_status(result):
+        return None
+    deadlock = result.get("kind") == "deadlock"
     fields = None
     try:
-        report = json.loads(check, object_pairs_hook=_unique)
+        report = load_check(check)
         if code:
             enums = enum_labels(migration, code, _unique)
-            fields = Schema(code, enums, config, source, migration, _snake).fields("State")
+            schema = Schema(code, enums, config, source, migration, _snake)
+            fields = schema.fields("State")
     except (ValueError, RecursionError):
         return None
     if not isinstance(report, dict) or not isinstance(report.get("trace"), list):
+        return None
+    if deadlock and (not fields or report.get("outcome") != {"kind": "deadlock"}):
         return None
     if not 1 <= len(report["trace"]) <= 64:
         return None
@@ -122,7 +159,7 @@ def projection(result, check, reference, *, code="", migration="", config="", so
         for v in sorted(names.keys() & state.keys()):
             if fields is not None:
                 try:
-                    clause = _project(names[v], state[v], fields[v], labels)
+                    clause = _project(names[v], state[v], fields[v], labels, schema)
                 except (ValueError, KeyError, RecursionError):
                     return None
                 if clause is not None:
@@ -135,11 +172,28 @@ def projection(result, check, reference, *, code="", migration="", config="", so
             return None
         states.append("(" + " /\\ ".join(parts) + ")")
     path = "\n  \\/ ".join(dict.fromkeys(states))
-    return path if len(path) <= 131072 else None
+    if len(path) > 131072:
+        return None
+    return DeadlockPath(path, states[-1]) if deadlock else path
 
 
-def replay(case, root, stla, seconds, predicate, dest):
-    """Keep the original module and configuration intact, adding only a filter."""
+def invariant_wrapper(source, config, predicate):
+    """Conjoin a filter to original actions without introducing any edge."""
+    parsed = parse_spec(source, config, invariant=True)
+    if parsed is None or not isinstance(predicate, str):
+        return None
+    actions, fairness = parsed
+    body = (
+        f"SpockWitnessFilter ==\n  \\/ {predicate}\n"
+        "SpockWitnessInit == Init /\\ SpockWitnessFilter\n"
+        f"SpockWitnessStep == ({actions}) /\\ SpockWitnessFilter'\n"
+        f"SpockWitnessSpec == SpockWitnessInit /\\ [][SpockWitnessStep]_vars{fairness}\n"
+    )
+    return body, CONFIG.sub(r"\1SpockWitnessSpec", config)
+
+
+def replay(case, root, stla, seconds, predicate, dest, *, filter_steps=False):
+    """Create the wrapper in a fresh directory with the pinned original inputs."""
     name = Path(case["module"]).stem
     if not re.fullmatch(IDENT, name):
         return None
@@ -152,8 +206,18 @@ def replay(case, root, stla, seconds, predicate, dest):
         if any(re.search(r"\b(?:SpockWitnessReplay|SpockWitnessFilter|TLCGet|TLCSet|RandomElement)\b",
                          f.read_text(errors="replace")) for f in work.iterdir()):
             return None
-        module = f"---- MODULE {MODULE} ----\nEXTENDS {name}\n{PREDICATE} ==\n  \\/ {predicate}\n====\n"
-        cfg = f"{config}\nCONSTRAINT {PREDICATE}\n"
+        module = f"---- MODULE {MODULE} ----\nEXTENDS {name}\n"
+        if isinstance(predicate, DeadlockPath) or filter_steps:
+            source = (work / Path(case["module"]).name).read_text()
+            wrap = invariant_wrapper if filter_steps else wrapper
+            wrapped = wrap(source, config, predicate)
+            if wrapped is None:
+                return None
+            body, cfg = wrapped
+            module += body + "====\n"
+        else:
+            module += f"{PREDICATE} ==\n  \\/ {predicate}\n====\n"
+            cfg = f"{config}\nCONSTRAINT {PREDICATE}\n"
         for ext, text in [("tla", module), ("cfg", cfg)]:
             path = work / f"{MODULE}.{ext}"
             if path.exists():
@@ -168,11 +232,20 @@ def replay(case, root, stla, seconds, predicate, dest):
 
 
 def confirmed(original, replay_exit, replay_log, check_exit, check, **model):
-    if (original.get("status") != "same-failure-class-review"
-            or original.get("kind") != "invariant" or not original.get("target_match")
-            or original.get("witness_review") not in ("state-value", "length")
-            or replay_exit != 12 or check_exit != 12):
+    status = replay_status(original)
+    if not status:
+        return False
+    if status in ("replayed-witness", "replayed-early-invariant"):
+        if replay_exit != 12 or check_exit != 12:
+            return False
+    elif (
+        replay_exit != 11 or check_exit != 11
+        or replay_log.splitlines().count(f"Semantic processing of module {MODULE}") != 1
+        or parse_spec(model.get("source", ""), model.get("config", "")) is None
+    ):
         return False
     second = classify(replay_exit, replay_log, check_exit, check, **model)
-    return (second["status"] == "witness-match"
+    expected = "early-witness" if original.get("unchecked") else "witness-match"
+    return (second["status"] == expected
+            and second.get("unchecked") == original.get("unchecked")
             and second.get("ref_target") == original.get("ref_target"))

@@ -1,5 +1,7 @@
 # Spock and the sTLA+ industrial models
 
+> This is the first report. See the [second pass](ROUND2.md) for current counts and the correction to the Hello result.
+
 Spock matched **223 of 1,295** module and configuration pairs with a reference verdict on this reconstruction. The previous build matched 132. Every earlier match survived. The gap is largest in translation and in the comparison of failure traces. Spock was faster on 60 of 126 clean searches with one worker. It was faster on one of the 19 largest searches.
 
 ## Scope and reproducibility

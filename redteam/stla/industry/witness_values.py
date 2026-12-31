@@ -4,17 +4,21 @@ TLC prints a function as a tuple or record when its domain permits it.
 Spock reports maps as lists of pairs and sets, sequences and tuples as lists.
 Only the field type tells us where order matters and where keys must be unique.
 """
+from collections import Counter
 import json
 import re
 
 if __package__:
-    from .witness_constants import atom_unions, conditional_fields, configuration_text, message_shapes, named_literal
+    from .pluscal_frames import DEFAULT, frames
+    from .witness_constants import _module_body, atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 else:
-    from witness_constants import atom_unions, conditional_fields, configuration_text, message_shapes, named_literal
+    from pluscal_frames import DEFAULT, frames
+    from witness_constants import _module_body, atom_unions, conditional_fields, configuration_text, domain_only_member, message_shapes, named_literal
 
 
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
-RANGE = r"[-+\w ]+\.\.=?[-+\w ]+"
+BOUND = rf"(?:{IDENT}|\d+)"
+RANGE = rf"[+-]?{BOUND} *\.\.=? *[+-]?{BOUND}(?: *[-+*] *{BOUND})*"
 STRING = r'"[^"\\\x00-\x1f]*"'
 INTEGER = r"-?(?:0|[1-9][0-9]*)"
 
@@ -116,9 +120,11 @@ def enum_labels(migration, code, unique_object):
 
 
 class Schema:
-    def __init__(self, code, labels, config, source="", migration="", snake=None):
+    def __init__(self, code, labels, config, source="", migration="", snake=None, extension="", finite=None):
         self.snake = snake
         self.source = source
+        self.extension = extension
+        self.finite = finite
         self.migration = migration
         self.labels = labels
         self.config = configuration_text(config)
@@ -127,6 +133,9 @@ class Schema:
         self.active = set()
         self.actions = {}
         self.conditions = None
+        self.mixed = {}
+        self.frames = None
+        self.domains = {}
 
     def valid_transition(self, action, args):
         # Multiple source branches can lower to one action. Verify its name,
@@ -187,6 +196,15 @@ class Schema:
         return fields
 
     def atoms(self, name):
+        # Each schema belongs to one import and configuration. Reuse only
+        # successful proofs of a domain shared across fields or stack locals.
+        if self.finite and name == self.finite.domain:
+            return self.finite.atoms
+        if name not in self.domains:
+            self.domains[name] = self._atoms(name)
+        return self.domains[name]
+
+    def _atoms(self, name):
         # A bare TLA+ model value is not a quoted string. Require both a
         # matching configuration assignment and the emitted probe binding.
         declaration = rf"^type {name};$"
@@ -216,6 +234,8 @@ class Schema:
 
         if not assigned and name == "Atom" and re.search(r"^const \w+: Set<Atom>;", self.code, re.MULTILINE):
             return self.pooled_atoms(models[0], domain(declared[0]), domain)
+        if not assigned and re.fullmatch(r"(?:ModelVal[0-9]+|[A-Za-z_]\w*Atom)", name):
+            return self.combined_atoms(name, models[0], domain(declared[0]), domain)
         if not assigned:
             # Statuses == {Normal, ViewChange} is also a domain if each
             # identifier is separately configured as its own bare model value.
@@ -226,6 +246,12 @@ class Schema:
             for atom in atoms:
                 self.require_identity(atom)
                 const = self.snake(atom).upper()
+                # Scalar bindings can be elided when the domain literal is
+                # the atom's only source use. The full type binding and the
+                # atom's config identity must still agree on both sides.
+                if (not re.search(rf"\b{const}\b", self.code)
+                        and domain_only_member(self.source, atom)):
+                    continue
                 if re.findall(rf"^const {const}: ({IDENT});$", self.code, re.MULTILINE) != [name]:
                     raise Unsupported
                 if re.findall(rf"^[ \t]+const {const} = ([^;]+);$", models[0], re.MULTILINE) != [atom]:
@@ -241,7 +267,9 @@ class Schema:
         # with a disjoint string. Verify every binding on both sides before
         # converting the compiler-generated atom back to its quoted value.
         unions = atom_unions(self.source)
-        if not unions or not self.snake or "<-" in self.config:
+        if not unions:
+            return self.combined_atoms("Atom", model, declared, domain)
+        if not self.snake or "<-" in self.config:
             raise Unsupported
         members = {}
         literal = unions[0][3]
@@ -283,6 +311,89 @@ class Schema:
         members[encoded] = '"' + literal + '"'
         return members
 
+    def combined_atoms(self, name, model, declared, domain):
+        """Validate a generated domain shared by scalar and set constants."""
+        if not self.snake or "<-" in self.config:
+            raise Unsupported
+        sources = {}
+        for item in re.finditer(
+            rf"^[ \t]*(?:CONSTANTS?[ \t]+)?({IDENT})[ \t]*=[ \t]*(\{{[^{{}}\n]*\}}|{IDENT})[ \t]*$",
+            self.config, re.MULTILINE,
+        ):
+            raw = item[1]
+            symbol = self.snake(raw).upper()
+            if symbol in sources:
+                raise Unsupported
+            sources[symbol] = item
+        members = set()
+        set_uses = Counter()
+        shared = set()
+        constants = re.findall(
+            rf"^const ({IDENT}): ({name}|Set<{name}>);$", self.code, re.MULTILINE
+        )
+        for symbol, ty in constants:
+            item = sources.get(symbol)
+            if len(re.findall(rf"^const {symbol}:", self.code, re.MULTILINE)) != 1:
+                raise Unsupported
+            values = re.findall(rf"^    const {symbol} = ([^;\n]+);$", model, re.MULTILINE)
+            if len(values) != 1:
+                raise Unsupported
+            if not item:
+                # Unused aliases for subsets generated while pooling atoms
+                # cannot supply any domain member. Require a closed subset
+                # and no references outside the declaration and binding.
+                subset = re.fullmatch(r"\{([^{}]*)\}", values[0])
+                if (
+                    ty != "Set<Atom>" or not subset or not domain(subset[1]) <= declared
+                    or not re.fullmatch(r"(?:\w+_ATOM|MODEL_VAL\d+)", symbol)
+                    or len(re.findall(rf"\b{symbol}\b", self.code)) != 2
+                    or re.search(rf"\b{symbol}\b", self.config, re.IGNORECASE)
+                ):
+                    raise Unsupported
+                continue
+            raw, value = item.groups()
+            if ty == name:
+                # A scalar alias must have exactly the same model value
+                # on both sides, with no other possible interpretation.
+                if not re.fullmatch(IDENT, value) or values[0] != value:
+                    raise Unsupported
+                self.require_constant(raw, item.start(1))
+                # The cfg may introduce a fresh literal solely on the RHS.
+                # It cannot be another constant or a member shared by sets.
+                if raw == value or re.search(rf"\b{value}\s*=", self.config):
+                    self.require_identity(value)
+                elif (not _module_body(self.source)
+                      or re.search(rf"\b{value}\b", _module_body(self.source))
+                      or len(re.findall(rf"\b{value}\b", self.config)) != 1):
+                    raise Unsupported
+                atoms = {value}
+            else:
+                self.require_constant(raw, item.start(1))
+                generated = re.fullmatch(r"\{([^{}]*)\}", values[0])
+                if not value.startswith("{") or not generated:
+                    raise Unsupported
+                if not value[1:-1].strip() and not generated[1].strip():
+                    continue
+                atoms = domain(value[1:-1])
+                if atoms != domain(generated[1]):
+                    raise Unsupported
+                set_uses.update(atoms)
+            shared.update(atoms & members)
+            members.update(atoms)
+        # A fresh model value may be shared solely by verified set
+        # assignments. It cannot be used as an identifier in a replay.
+        # Any other occurrence still needs its own identity binding.
+        body = _module_body(self.source) if shared and name == "Atom" else None
+        for atom in shared:
+            token = rf"\b{atom}\b"
+            if (body and not re.search(token, body)
+                    and len(re.findall(token, self.config)) == set_uses[atom]):
+                continue
+            self.require_identity(atom)
+        if len(constants) < 2 or members != declared:
+            raise Unsupported
+        return declared
+
     def require_identity(self, atom):
         cfg = self.config
         if "<-" in cfg or atom in ("TRUE", "FALSE"):
@@ -290,25 +401,33 @@ class Schema:
         binding = re.search(
             rf"^[ \t]*(?:CONSTANTS?[ \t]+)?({atom})[ \t]*=[ \t]*{atom}[ \t]*$", cfg, re.MULTILINE
         )
-        if not binding or len(re.findall(rf"\b{atom}\s*=", cfg)) != 1:
+        if not binding:
+            raise Unsupported
+        self.require_constant(atom, binding.start(1))
+
+    def require_constant(self, atom, pos):
+        if len(re.findall(rf"\b{atom}\s*=", self.config)) != 1:
             raise Unsupported
         directives = re.findall(
             r"^[ \t]*(CONSTANTS?|INIT|NEXT|SPECIFICATION|INVARIANTS?|PROPERT(?:Y|IES)|"
-            r"(?:ACTION_)?CONSTRAINTS?|CHECK_DEADLOCK)\b", cfg[:binding.start(1)], re.MULTILINE
+            r"(?:ACTION_)?CONSTRAINTS?|CHECK_DEADLOCK)\b", self.config[:pos], re.MULTILINE
         )
         if not directives or directives[-1] not in ("CONSTANT", "CONSTANTS"):
             raise Unsupported
 
-    def optional_atom(self, inner):
+    def optional_value(self, inner):
         # No decoding of arbitrary None values: demand a single named
-        # sentinel, a bare self-binding and disjoint present-value atoms.
-        if inner[0] != "atom" or self.migration.count("sentinel name:") != 1:
+        # sentinel and a bare self-binding. Records and quoted enum
+        # labels are disjoint from bare atoms by construction.
+        if inner[0] not in ("atom", "record", "enum", "Int") or self.migration.count("sentinel name:") != 1:
             raise Unsupported
         label = re.search(
             rf"^  - sentinel collapse: lowered None sentinel to Option<T>\n"
             rf"  - sentinel name: ({IDENT})$", self.migration, re.MULTILINE
         )
-        if not label or label[1] in inner[1] or self.migration.count("sentinel collapse:") != 1:
+        if not label or self.migration.count("sentinel collapse:") != 1:
+            raise Unsupported
+        if inner[0] == "atom" and label[1] in inner[1]:
             raise Unsupported
         self.require_identity(label[1])
         return ("optional", inner, label[1])
@@ -350,6 +469,43 @@ class Schema:
         payload = ("record", record, self.fields(record))
         return ("wrapped", payload, frozenset({"V" + record}))
 
+    def queue_sum(self, name, arms):
+        # Several messages can share a layout, and separate queues can use
+        # the same tag. Identify variants by both tag and complete field set.
+        body = _module_body(self.source)
+        if not body:
+            raise Unsupported
+        token = rf'(?:{IDENT}|\d+|{IDENT}\({IDENT}\))'
+        pair = rf'\s*,\s*({IDENT})\s*\|->\s*{token}'
+        literal = re.compile(r'\[\s*t\s*\|->\s*"(\w+)"((?:' + pair + r')*)\s*\]')
+        shapes = set()
+        for match in literal.finditer(body):
+            keys = unique(["t", *re.findall(pair, match[2])])
+            shapes.add((match[1], keys))
+        variants, fields, allowed = {}, {}, set()
+        for arm in arms.splitlines():
+            decl = re.fullmatch(r"    \| V(Rec[0-9]+) \{ val: \1 \}", arm)
+            if not decl or "V" + decl[1] in variants:
+                raise Unsupported
+            record = decl[1]
+            payload = self.fields(record)
+            keys = frozenset(payload)
+            if payload.get("t") != ("String",) or any(key != self.snake(key) for key in keys):
+                raise Unsupported
+            for key, ty in payload.items():
+                if fields.setdefault(key, ty) != ty:
+                    raise Unsupported
+            labels = set(re.findall(rf'\b{record}\s*\{{\s*t:\s*"(\w+)"', self.code))
+            if not labels or any((label, keys) not in shapes for label in labels):
+                raise Unsupported
+            if any(k == keys for _, k in allowed):
+                raise Unsupported
+            allowed.update((tag, keys) for tag in labels)
+            variants["V" + record] = (labels, ("record", record, payload))
+        if len(variants) < 2:
+            raise Unsupported
+        return ("queue", variants, ("record", name, fields), allowed)
+
     def message_sum(self, name, arms):
         # Anonymous structs have no matching named domain in the module.
         # Tie each one to a unique original literal via the retained tag.
@@ -384,8 +540,163 @@ class Schema:
             raise Unsupported
         return ("messages", variants, ("record", name, fields), shapes)
 
-    def record_sum(self, name, field):
+    def mixed_value(self, name, declaration):
+        # Tuple components and map values can have disjoint concrete TLA+
+        # kinds. Validate both generated wrappers before inspecting any value.
+        # Restrict each kind to one constructor so the printed token is
+        # unambiguous, including inside a record stored back into the map.
+        arms = [line.strip() for line in declaration.splitlines()]
+        if len(arms) != 2 or "| VInt { val: Int }" not in arms:
+            raise Unsupported
+        arms.remove("| VInt { val: Int }")
+        variants = {"VInt": ("Int",)}
+        if arms[0] == "| VStr { val: String }":
+            variants["VStr"] = ("String",)
+        else:
+            record = re.fullmatch(r"\| V(Rec[0-9]+) \{ val: \1 \}", arms[0])
+            if not record:
+                raise Unsupported
+            # References to the same sum from the record can only consume
+            # another wrapper. No alias or unguarded type cycles are allowed.
+            self.mixed[name] = variants
+            try:
+                variants["V" + record[1]] = ("record", record[1], self.fields(record[1]))
+            finally:
+                del self.mixed[name]
+        return ("mixed", variants)
 
+    def field_records(self, name, arms):
+        # Anonymous records in a field can have disjoint shapes. Require
+        # each complete shape to occur in the source, and never disambiguate
+        # two variants by their constructor order or a partial field match.
+        body = _module_body(self.source)
+        if not body or not self.snake:
+            raise Unsupported
+        scalar = rf'(?:{IDENT}(?:\.{IDENT})*|\d+|"[A-Za-z0-9_]+")'
+        entry = rf'{IDENT}\s*\|->\s*{scalar}'
+        nested = rf'\[\s*{entry}(?:\s*,\s*{entry})*\s*\]'
+        member = rf'({IDENT})\s*\|->\s*(?:{scalar}|{nested})'
+        shapes = set()
+        for literal in re.finditer(rf'\[\s*{member}(?:\s*,\s*{member})*\s*\]', body):
+            keys = re.findall(member, literal[0])
+            if len(keys) == len(set(keys)):
+                shapes.add(frozenset(keys))
+        variants, fields, allowed = {}, {}, set()
+        for arm in arms.splitlines():
+            decl = re.fullmatch(r"    \| V(Rec[0-9]+) \{ val: \1 \}", arm)
+            if not decl:
+                raise Unsupported
+            record = decl[1]
+            payload = self.fields(record)
+            keys = frozenset(payload)
+            if keys not in shapes or keys in allowed or fields.keys() & keys:
+                raise Unsupported
+            if any(self.snake(key) != key for key in keys):
+                raise Unsupported
+            allowed.add(keys)
+            fields.update(payload)
+            variants["V" + record] = ("record", record, payload)
+        if len(variants) < 2:
+            raise Unsupported
+        return ("shapes", variants, ("record", name, fields), allowed)
+
+    def disjoint_values(self, arms):
+        """Recover a single record, integer and model-value union.
+
+        Each alternative has a distinct printed token. Check the record
+        domain in the module and the finite atoms in the configuration
+        before erasing any generated wrapper.
+        """
+        record = re.fullmatch(
+            rf"    \| V({IDENT}) \{{ val: \1 \}}\n"
+            r"    \| VInt \{ val: Int \}\n    \| VAtom \{ val: Atom \}\n", arms
+        )
+        if not record or record[1] in ("Int", "Atom"):
+            raise Unsupported
+        name = record[1]
+        literal = named_literal(self.source, name)
+        if not literal or not re.fullmatch(r"\[[^\[\]]+\]", literal):
+            raise Unsupported
+        fields = self.fields(name)
+        keys = []
+        for member in literal[1:-1].split(","):
+            entry = re.fullmatch(rf"\s*({IDENT})\s*:\s*(?:{IDENT}|\d+\.\.(?:{IDENT}|\d+))\s*", member)
+            if not entry:
+                raise Unsupported
+            keys.append(entry[1])
+        if unique(keys) != fields.keys():
+            raise Unsupported
+        atoms = self.atoms("Atom")
+        if not isinstance(atoms, frozenset):
+            raise Unsupported
+        return ("mixed", {
+            "V" + name: ("record", name, fields),
+            "VInt": ("Int",),
+            "VAtom": ("atom", atoms),
+        })
+
+    def atom_or_zero(self, name, arms):
+        # Require the same disjoint domain on both sides. In particular,
+        # an Int payload in the generated sum is only evidence for zero.
+        if not self.snake or not name.endswith("Val") or "<-" in self.config:
+            raise Unsupported
+        origin = name.removesuffix("Val")
+        source = named_literal(self.source, origin)
+        match = re.fullmatch(rf"({IDENT})\s+\\(?:union|cup)\s+\{{\s*0\s*\}}", source or "")
+        if not match:
+            raise Unsupported
+        atom = match[1]
+        ctor = "V" + atom
+        if ctor == "VInt" or arms != (
+            f"    | {ctor} {{ val: {atom} }}\n    | VInt {{ val: Int }}\n"
+        ):
+            raise Unsupported
+        helper = (
+            f"fn {self.snake(origin)}() -> Set<{name}> {{\n"
+            f"    ({{{ctor} {{ val: _v }} for _v in {{x for x: {atom}}}}}"
+            " | {VInt { val: _v } for _v in {0}})\n}"
+        )
+        atoms = self.atoms(atom)
+        if not isinstance(atoms, frozenset) or self.code.count(helper) != 1:
+            raise Unsupported
+        return ("atom_or_zero", ("atom", atoms), ctor)
+
+    def tagged_record(self, name, arms):
+        # Only a pinned parent can supply the original discriminant. Require
+        # both record shapes, both literal tags and the precise payload types.
+        field = self.snake(name)
+        shape = (
+            rf"^{name}TypeInv\s*==\s*{field}\s*\\in\s*\[{self.finite.integers}\s*->\s*"
+            r"Seq\((\[[^()\n]+\])\s+\\union\s+(\[[^()\n]+\])\)\s*\]\s*$"
+        )
+        matches = re.findall(shape, _module_body(self.extension) or "", re.MULTILINE)
+        if (len(matches) != 1
+                or self.code.count(f"\n    {field}: Map<Int, Seq<{name}>>,\n") != 1):
+            raise Unsupported
+        expected = ""
+        fields, variants = {"kind": ("String",)}, {}
+        for arm in matches[0]:
+            label, payload = None, {}
+            for entry in arm[1:-1].split(","):
+                tag = re.fullmatch(r'type\s*:\s*\{"([a-z][a-z0-9_]*)"\}', entry.strip())
+                if tag and label is None:
+                    label = tag[1]
+                    continue
+                member = re.fullmatch(r"([a-z][a-z0-9_]*)\s*:\s*(Nat|Int|String|Bool)", entry.strip())
+                if (not member or member[1] in {"kind", "type"} or member[1] in payload
+                        or fields.setdefault(member[1], (member[2],)) != (member[2],)):
+                    raise Unsupported
+                payload[member[1]] = (member[2],)
+            if not label or not payload or _constructor(label) in variants:
+                raise Unsupported
+            ctor = _constructor(label)
+            expected += f"    | {ctor} {{ " + ", ".join(f"{k}: {v[0]}" for k, v in payload.items()) + " }\n"
+            variants[ctor] = (label, ("record", ctor, payload))
+        if arms != expected:
+            raise Unsupported
+        return ("tagged", variants, ("record", name, fields))
+
+    def record_sum(self, name, field):
         # Erase only the importer's VRecord { val: Record } wrapper, with
         # the same source record keys and generated field types on every arm.
         if name in self.active or len(re.findall(
@@ -398,11 +709,45 @@ class Schema:
         )
         if len(definitions) != 1:
             raise Unsupported
+        if (re.fullmatch(r"ConditionalVal[0-9]*", name)
+                and definitions[0] == "    | VInt { val: Int }\n    | VAtom { val: Atom }\n"):
+            atoms = self.atoms("Atom")
+            if not isinstance(atoms, frozenset):
+                raise Unsupported
+            self.active.remove(name)
+            return ("mixed", {"VInt": ("Int",), "VAtom": ("atom", atoms)})
+        if (re.fullmatch(r"(?:Conditional|Product)Val[0-9]*", name)
+                and "| VInt " in definitions[0]):
+            result = self.mixed_value(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if re.fullmatch(r"FieldVal[0-9]*", name):
+            result = self.field_records(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if re.fullmatch(r"UnionVal[0-9]*", name) and "| VAtom " in definitions[0]:
+            result = self.disjoint_values(definitions[0])
+            self.active.remove(name)
+            return result
+        if self.finite and self.extension:
+            result = self.tagged_record(name, definitions[0])
+            self.active.remove(name)
+            return result
+        if "| VInt { val: Int }" in definitions[0]:
+            result = self.atom_or_zero(name, definitions[0])
+            self.active.remove(name)
+            return result
         if re.fullmatch(r"ConditionalVal[0-9]*", name):
             result = self.conditional_record(name, field, definitions[0])
             self.active.remove(name)
             return result
         record = re.search(r"\| V(Rec[0-9]+) ", definitions[0])
+        if (record and re.fullmatch(r"(?:UnionVal|DataMsgVal)[0-9]*", name)
+                and re.search(r'\b' + record[1] + r'\s*\{\s*t:\s*"', self.code)
+                and not message_shapes(self.source)):
+            result = self.queue_sum(name, definitions[0])
+            self.active.remove(name)
+            return result
         if (record and re.fullmatch(r"DataMsgVal[0-9]*", name)
                 and named_literal(self.source, record[1]) is None):
             result = self.message_sum(name, definitions[0])
@@ -433,6 +778,19 @@ class Schema:
         self.active.remove(name)
         return ("wrapped", ("record", name, fields), frozenset("V" + c for c in constructors))
 
+    def call_stack(self):
+        if self.frames is None:
+            self.require_identity(DEFAULT)
+            marker = (
+                "  - sentinel collapse: lowered None sentinel to Option<T>\n"
+                f"  - sentinel name: {DEFAULT}\n"
+            )
+            if (self.migration.count("sentinel name:") != 1
+                    or self.migration.count("sentinel collapse:") != 1 or marker not in self.migration):
+                raise Unsupported
+            self.frames = frames(self.source, self.code, self.snake, self.atoms)
+        return self.frames
+
     def type(self, src, field=None):
         if src.take("("):
             types = src.items(")", lambda: self.type(src))
@@ -449,18 +807,25 @@ class Schema:
             src.require("<")
             inner = self.type(src)
             src.require(">")
+            if (inner[0] in ("String", "Bool", "atom") and f"sentinel name: {DEFAULT}" in self.migration
+                    and re.search(r"^type Msg =", self.code, re.MULTILINE)):
+                # Only the original default-initialized locals may be absent.
+                return ("pcal-option" if field in self.call_stack().defaults else "present", inner)
             if inner[0] == "tuple":
                 helper, arity = self.conditional(field)
                 if helper or arity != len(inner) - 1:
                     raise Unsupported
                 return ("present", inner)
-            return self.optional_atom(inner)
+            return self.optional_value(inner)
         if name in ("Set", "Seq", "Map"):
             src.require("<")
-            args = src.items(">", lambda: self.type(src))
+            local = field if f"sentinel name: {DEFAULT}" in self.migration else None
+            args = src.items(">", lambda: self.type(src, local))
             if len(args) != (2 if name == "Map" else 1):
                 raise Unsupported
             return (name, *args)
+        if name == "Msg" and field == "stack" and f"sentinel name: {DEFAULT}" in self.migration:
+            return ("pcal-frame", self.call_stack())
         if name in self.labels:
             return ("enum", self.labels[name])
         # Named integer ranges retain their underlying numeric representation.
@@ -476,6 +841,8 @@ class Schema:
             atoms = self.atoms(name)
             return ("pooled" if isinstance(atoms, dict) else "atom", atoms)
         if re.search(rf"^type {name} =\n", self.code, re.MULTILINE):
+            if name in self.mixed:
+                return ("mixed", self.mixed[name])
             return self.record_sum(name, field)
         return ("record", name, self.fields(name))
 
@@ -494,18 +861,57 @@ def mapping(pairs):
 
 def from_json(value, ty):
     kind = ty[0]
-    if kind in ("optional", "present"):
+    if kind == "pcal-frame":
+        if not isinstance(value, dict) or len(value) != 1:
+            raise Unsupported
+        tag, payload = next(iter(value.items()))
+        stack = ty[1]
+        if tag not in stack.variants or not isinstance(payload, dict):
+            raise Unsupported
+        if not isinstance(payload.get("pc"), str) or payload["pc"] not in stack.addresses[tag]:
+            raise Unsupported
+        fields = from_json(payload, ("record", tag, stack.variants[tag]))
+        return fields | {("procedure", '"' + tag + '"')}
+    if kind == "pcal-option" and value == "None":
+        return DEFAULT
+    if kind in ("optional", "present", "pcal-option"):
         if kind == "optional" and value == "None":
             return ty[2]
         if isinstance(value, dict) and value.keys() == {"Some"}:
             return from_json(value["Some"], ty[1])
         raise Unsupported
-    if kind in ("wrapped", "messages"):
+    if kind == "tagged":
+        if not isinstance(value, dict) or len(value) != 1:
+            raise Unsupported
+        ctor, payload = next(iter(value.items()))
+        if ctor not in ty[1]:
+            raise Unsupported
+        tag, record = ty[1][ctor]
+        return from_json(payload, record) | {("kind", '"' + tag + '"')}
+    if kind in ("wrapped", "messages", "mixed", "atom_or_zero", "queue", "shapes"):
         if not isinstance(value, dict) or len(value) != 1:
             raise Unsupported
         name, payload = next(iter(value.items()))
         if not isinstance(payload, dict) or payload.keys() != {"val"}:
             raise Unsupported
+        if kind in ("mixed", "shapes"):
+            if name not in ty[1]:
+                raise Unsupported
+            return from_json(payload["val"], ty[1][name])
+        if kind == "atom_or_zero":
+            if name == ty[2]:
+                return from_json(payload["val"], ty[1])
+            if name == "VInt" and type(payload["val"]) is int and payload["val"] == 0:
+                return "0"
+            raise Unsupported
+        if kind == "queue":
+            if name not in ty[1]:
+                raise Unsupported
+            labels, record = ty[1][name]
+            result = from_json(payload["val"], record)
+            if payload["val"]["t"] not in labels:
+                raise Unsupported
+            return result
         if kind == "messages":
             if name not in ty[1]:
                 raise Unsupported
@@ -557,6 +963,32 @@ class PrintedValue(Reader):
         kind = ty[0]
         if kind == "Bool":
             return self.read("TRUE|FALSE")
+        if kind == "mixed":
+            self.skip()
+            token = self.text[self.at:self.at + 1]
+            expected = {'"': "String", "[": "record"}.get(token, "Int")
+            if "VAtom" in ty[1] and re.fullmatch(r"[A-Za-z_]", token):
+                expected = "atom"
+            for variant in ty[1].values():
+                if variant[0] == expected:
+                    return self.parse(variant)
+            raise Unsupported
+        if kind == "tagged":
+            self.names.setdefault(ty[2][1], {k: "type" if k == "kind" else k for k in ty[2][2]})
+            return self.parse(ty[2])
+        if kind == "shapes":
+            self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
+            record = self.parse(ty[2])
+            if frozenset(dict(record)) not in ty[3]:
+                raise Unsupported
+            return record
+        if kind == "queue":
+            self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
+            record = self.parse(ty[2])
+            fields = dict(record)
+            if "t" not in fields or (fields["t"][1:-1], frozenset(fields)) not in ty[3]:
+                raise Unsupported
+            return record
         if kind == "messages":
             self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
             record = self.parse(ty[2])
@@ -564,6 +996,11 @@ class PrintedValue(Reader):
             if "t" not in fields or ty[3].get(fields["t"][1:-1]) != fields.keys():
                 raise Unsupported
             return record
+        if kind == "pcal-frame":
+            self.names.setdefault("Msg", ty[1].labels)
+            return self.parse(("record", "Msg", ty[1].types))
+        if kind == "pcal-option":
+            return DEFAULT if self.take(DEFAULT) else self.parse(ty[1])
         if kind == "present":
             return self.parse(ty[1])
         if kind == "wrapped":
@@ -572,7 +1009,13 @@ class PrintedValue(Reader):
             return self.parse(ty[1])
         if kind == "pooled":
             return self.read(STRING + "|" + IDENT)
-        if kind in ("atom", "optional"):
+        if kind == "atom_or_zero":
+            return "0" if self.take("0") else self.parse(ty[1])
+        if kind == "optional":
+            if ty[1][0] == "atom":
+                return self.read(IDENT)
+            return ty[2] if self.take(ty[2]) else self.parse(ty[1])
+        if kind == "atom":
             return self.read(IDENT)
         if kind in ("String", "enum"):
             return self.read(STRING)

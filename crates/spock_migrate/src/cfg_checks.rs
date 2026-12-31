@@ -19,6 +19,25 @@ fn scalar(expr: &Expr) -> bool {
     matches!(expr.kind, ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_))
 }
 
+// TLC rejects a false constant before generating initial states. Only
+// evaluate direct scalar operands here. For example x # x is a legal
+// state constraint even when it excludes every reachable state.
+fn false_constant(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Bool(value) => !value,
+        ExprKind::Infix(op @ (InfixOp::Eq | InfixOp::Neq), left, right) => {
+            let equal = match (&left.kind, &right.kind) {
+                (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+                (ExprKind::Bool(a), ExprKind::Bool(b)) => a == b,
+                (ExprKind::Str(a), ExprKind::Str(b)) => a == b,
+                _ => return false,
+            };
+            equal == matches!(op, InfixOp::Neq)
+        }
+        _ => false,
+    }
+}
+
 /// Return whether a property operand is action-level. A prime inside ENABLED,
 /// fairness or another modality does not make the surrounding formula an action.
 /// The RFD0027 extensions use explicit step predicates in their own scopes.
@@ -127,6 +146,36 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
             return Err(format!("{kind} operator `{name}` in .cfg cannot be a constant"));
         }
     }
+    // TLC resolves constant hooks before it creates the initial queue. In
+    // particular a false constraint is an invalid configuration, not a
+    // successful search over an empty state space. Do not fold predicates
+    // involving variables or evaluate the unused arms of arbitrary formulas.
+    for (kind, roots) in [
+        ("INVARIANT", &cfg.invariants),
+        ("PROPERTY", &cfg.properties),
+        ("CONSTRAINT", &cfg.constraints),
+        ("ACTION_CONSTRAINT", &cfg.action_constraints),
+    ] {
+        for name in roots {
+            let Some(def) = module.defs.iter().find(|d| &d.name == name) else { continue };
+            // A theorem quantifies over all behaviors. TLC can only
+            // discharge Spec => P under that same configured Spec.
+            if def.is_theorem
+                && !(kind == "PROPERTY"
+                    && matches!(&def.body.kind,
+                        ExprKind::Infix(InfixOp::Implies, lhs, _)
+                            if matches!(&lhs.kind, ExprKind::Ident(n) if Some(n) == cfg.specification.as_ref())
+                    ))
+            {
+                return Err(format!(
+                    "{kind} {name} is a theorem. TLC requires a PROPERTY of the form Spec => P under SPECIFICATION Spec"
+                ));
+            }
+            if false_constant(resolve(module, &def.body)) {
+                return Err(format!("{kind} operator `{name}` in .cfg is equal to FALSE"));
+            }
+        }
+    }
     let mut levels = PropertyLevels { module, cache: HashMap::new() };
     for name in &cfg.properties {
         levels
@@ -188,6 +237,70 @@ pub(super) fn validate_roots(module: &TlaModule, cfg: &TlcConfig) -> Result<(), 
     Ok(())
 }
 
+// Built-in infix operators are represented directly in the AST. Handle
+// them before inference, so an override can also change the operand types.
+fn infix(module: &TlaModule, name: &str) -> Option<InfixOp> {
+    if module.constants.iter().any(|c| c.name == name) {
+        return None;
+    }
+    if matches!(name, r"\o" | r"\circ") {
+        return module.extends.iter().any(|m| m == "Sequences").then_some(InfixOp::Concat);
+    }
+    if !module.extends.iter().any(|m| matches!(m.as_str(), "Naturals" | "Integers" | "Reals")) {
+        return None;
+    }
+    Some(match name {
+        "+" => InfixOp::Add,
+        "-" => InfixOp::Sub,
+        "*" => InfixOp::Mul,
+        r"\div" => InfixOp::Div,
+        "%" => InfixOp::Mod,
+        "^" => InfixOp::Pow,
+        ".." => InfixOp::Range,
+        "<" => InfixOp::Lt,
+        ">" => InfixOp::Gt,
+        "<=" | r"\leq" => InfixOp::Le,
+        ">=" | r"\geq" => InfixOp::Ge,
+        _ => return None,
+    })
+}
+
+struct BuiltinOverride<'a> {
+    source: &'a str,
+    source_op: Option<InfixOp>,
+    target: &'a str,
+    target_op: Option<InfixOp>,
+}
+
+fn rewrite_calls(expr: &Expr, overrides: &[BuiltinOverride<'_>]) -> Expr {
+    let out = crate::parse::map_expr_children_mut(expr, &mut |e| rewrite_calls(e, overrides));
+    let item = overrides.iter().find(|item| match &out.kind {
+        ExprKind::Apply { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Ident(n) if n == item.source)
+        }
+        ExprKind::Infix(op, _, _) => item.source_op.as_ref() == Some(op),
+        _ => false,
+    });
+    let Some(item) = item else { return out };
+    let args = match out.kind {
+        ExprKind::Apply { args, .. } => args,
+        ExprKind::Infix(_, a, b) => vec![*a, *b],
+        _ => unreachable!(),
+    };
+    let kind = if let Some(op) = &item.target_op {
+        match <[Expr; 2]>::try_from(args) {
+            Ok([a, b]) => ExprKind::Infix(op.clone(), Box::new(a), Box::new(b)),
+            Err(_) => ExprKind::Unsupported(format!("wrong arity for {}", item.source)),
+        }
+    } else {
+        ExprKind::Apply {
+            callee: Box::new(Expr::new(ExprKind::Ident(item.target.to_owned()), expr.span)),
+            args,
+        }
+    };
+    Expr::new(kind, expr.span)
+}
+
 /// Interpret a nullary definition override before inference. The emitter already
 /// handles constant assignments and calls with arguments, but references to
 /// a named state expression would otherwise still call its old definition.
@@ -207,10 +320,11 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
                 }
                 "Append" | "SelectSeq" => Some(2),
                 "SubSeq" => Some(3),
-                _ => None,
+                _ => infix(module, name).map(|_| 2),
             })
     };
     let mut replace = Vec::new();
+    let mut builtins = Vec::new();
     for entry in &cfg.constants {
         let source = &entry.name;
         if let Some(scope) = &entry.module
@@ -243,6 +357,31 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
                 ".cfg override {source} <- {target} requires {lhs} arguments, found {rhs}"
             ));
         }
+        let source_op = infix(module, source);
+        let target_op = infix(module, target);
+        // The parser lowers spellings such as \o and \circ to one operator.
+        // The same alias cannot turn a rejected chain into a single rewrite.
+        if let Some(op) = &target_op
+            && cfg.constants.iter().any(|other| {
+                other.module == entry.module
+                    && infix(module, &other.name).as_ref() == Some(op)
+                    && matches!(other.kind, AssignKind::Override(_))
+            })
+        {
+            return Err(format!("chained overrides through {target} in .cfg"));
+        }
+        if lhs > 0
+            && (source_op.is_some()
+                || target_op.is_some()
+                || module.constants.iter().any(|c| &c.name == source)
+                    && !module.defs.iter().any(|d| &d.name == target)
+                    && !module.constants.iter().any(|c| &c.name == target))
+        {
+            if entry.module.is_some() {
+                return Err(format!("unsupported scoped operator override {source} <- {target}"));
+            }
+            builtins.push(BuiltinOverride { source, source_op, target, target_op });
+        }
         if lhs == 0
             && let Some(index) = module.defs.iter().position(|op| &op.name == source)
             && let Some(def) = module.defs.iter().find(|op| &op.name == target)
@@ -262,6 +401,14 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &TlcConfig) -> Result
     }
     for (index, body) in replace {
         module.defs[index].body = body;
+    }
+    if !builtins.is_empty() {
+        for def in &mut module.defs {
+            def.body = rewrite_calls(&def.body, &builtins);
+        }
+        for assumption in &mut module.assumes {
+            assumption.expr = rewrite_calls(&assumption.expr, &builtins);
+        }
     }
     Ok(())
 }

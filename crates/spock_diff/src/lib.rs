@@ -1,0 +1,816 @@
+//! Structural and behavioural semantic diff for Spock (`.spock`) and TLA+ (`.tla` + `.cfg`)
+//! specifications (RFD0028).
+
+pub mod bisim;
+pub mod canonical;
+pub mod format;
+pub mod isomorphism;
+pub mod load;
+pub mod structural;
+pub mod witness;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use spock_engine::{Backend, ExploredGraph, GraphOptions, explore_graph};
+use spock_ir::Program;
+
+pub use format::format_human;
+pub use structural::{ActionChange, ActionsDiff, AddedRemovedDiff, NameChangeDiff, StructuralDiff};
+pub use witness::{PropertyStatus, PropertyVerdict, Witness};
+
+use crate::{
+    bisim::{BisimResult, check_bisimulation, check_completed_simulation},
+    canonical::{CommonFields, project_labels},
+    isomorphism::{IsoResult, check_isomorphism},
+    load::{
+        InspectedSide, LoadedSource, git_changed_specs, git_repo_root, load_side_from_disk,
+        load_side_from_git, lower_model, pair_models, resolve_git_base,
+    },
+    witness::{
+        compare_properties, evaluate_properties, find_observable_trace_witness,
+        find_structural_trace_witness, format_trace,
+    },
+};
+
+/// Default per-side state exploration cap (`100_000`).
+///
+/// Peak RSS of `explore_graph` scales linearly with explored states (`~1–80 KB/state` across both
+/// sides depending on state record size). `100_000` keeps worst-case complex specs (e.g. KRaft,
+/// VSR) under ~8 GB RSS and ~12s while resolving ~59% of real-world specs out of the box.
+pub const DEFAULT_MAX_STATES: u64 = 100_000;
+
+/// Options controlling `spock diff`.
+#[derive(Clone, Debug)]
+pub struct DiffOptions {
+    /// Maximum distinct states explored per side (default `100_000`).
+    pub max_states: u64,
+    /// Optional maximum BFS depth per side.
+    pub depth: Option<u32>,
+    /// Structural diff only (skip behavioural transition-system exploration).
+    pub structural_only: bool,
+    /// Optional model name filter.
+    pub model: Option<String>,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self { max_states: DEFAULT_MAX_STATES, depth: None, structural_only: false, model: None }
+    }
+}
+
+/// Identifies one side in a JSON `DiffReport`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideInfo {
+    pub path: String,
+    pub cfg: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Semantic comparison verdict between side A and side B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Identical,
+    Bisimilar,
+    #[serde(rename = "refines_a_b")]
+    RefinesAB,
+    #[serde(rename = "refines_b_a")]
+    RefinesBA,
+    Differs,
+    Unknown,
+    Error,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Identical => "identical",
+            Verdict::Bisimilar => "bisimilar",
+            Verdict::RefinesAB => "refines_a_b",
+            Verdict::RefinesBA => "refines_b_a",
+            Verdict::Differs => "differs",
+            Verdict::Unknown => "unknown",
+            Verdict::Error => "error",
+        }
+    }
+
+    /// Exit code per RFD0028 contract:
+    /// 0 identical; 1 bisimilar; 2 refines (one direction); 3 differs; 15 unknown; 150 error.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Verdict::Identical => 0,
+            Verdict::Bisimilar => 1,
+            Verdict::RefinesAB | Verdict::RefinesBA => 2,
+            Verdict::Differs => 3,
+            Verdict::Unknown => 15,
+            Verdict::Error => 150,
+        }
+    }
+
+    /// Severity rank used to pick the worst verdict across multiple model pairs.
+    pub fn severity(self) -> u8 {
+        match self {
+            Verdict::Identical => 0,
+            Verdict::Bisimilar => 1,
+            Verdict::RefinesAB | Verdict::RefinesBA => 2,
+            Verdict::Differs => 3,
+            Verdict::Unknown => 4,
+            Verdict::Error => 5,
+        }
+    }
+}
+
+/// Worst exit code across a slice of `DiffReport`s (0 if empty).
+pub fn worst_exit_code(reports: &[DiffReport]) -> u8 {
+    reports.iter().map(|r| r.verdict).max_by_key(|v| v.severity()).map_or(0, Verdict::exit_code)
+}
+
+/// Exact behavioural statistics for one explored side.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviourSide {
+    pub states: u64,
+    pub depth: u32,
+    pub deadlocks: u64,
+    pub truncated: bool,
+}
+
+impl BehaviourSide {
+    fn from_graph(g: &ExploredGraph) -> Self {
+        Self {
+            states: g.states.len() as u64,
+            depth: g.depth,
+            deadlocks: g.deadlocks,
+            truncated: g.truncated,
+        }
+    }
+}
+
+/// Behavioural comparison statistics for both sides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviourDiff {
+    pub a: BehaviourSide,
+    pub b: BehaviourSide,
+}
+
+/// One JSON line emitted by `spock diff --json` (and returned by `spock_diff` MCP tool).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub a: SideInfo,
+    pub b: SideInfo,
+    pub verdict: Verdict,
+    pub structural: StructuralDiff,
+    pub behaviour: Option<BehaviourDiff>,
+    pub witness: Option<Witness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<PropertyVerdict>,
+    pub notes: Vec<String>,
+}
+
+/// Diffs two already-lowered `spock_ir::Program`s with exact transition-system exploration.
+pub fn diff_programs(
+    info_a: SideInfo,
+    prog_a: &Program,
+    info_b: SideInfo,
+    prog_b: &Program,
+    options: &DiffOptions,
+) -> DiffReport {
+    let structural = structural::structural_diff(prog_a, prog_b);
+    let mut notes = Vec::new();
+
+    if options.structural_only {
+        notes.push("structural-only mode (--structural): behavioural exploration skipped".into());
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Unknown,
+            structural,
+            behaviour: None,
+            witness: None,
+            properties: Vec::new(),
+            notes,
+        };
+    }
+
+    let graph_opts = GraphOptions {
+        max_states: options.max_states,
+        max_depth: options.depth,
+        backend: Backend::default(),
+    };
+
+    let ga = match explore_graph(prog_a, &graph_opts) {
+        Ok(g) => g,
+        Err(err) => {
+            notes.push(format!("error exploring side a: {err}"));
+            return DiffReport {
+                a: info_a,
+                b: info_b,
+                verdict: Verdict::Error,
+                structural,
+                behaviour: None,
+                witness: None,
+                properties: Vec::new(),
+                notes,
+            };
+        }
+    };
+
+    let gb = match explore_graph(prog_b, &graph_opts) {
+        Ok(g) => g,
+        Err(err) => {
+            notes.push(format!("error exploring side b: {err}"));
+            return DiffReport {
+                a: info_a,
+                b: info_b,
+                verdict: Verdict::Error,
+                structural,
+                behaviour: None,
+                witness: None,
+                properties: Vec::new(),
+                notes,
+            };
+        }
+    };
+
+    if let Some(reason) = &ga.truncation_reason {
+        notes.push(format!("side a truncated: {reason}"));
+    }
+    if let Some(reason) = &gb.truncation_reason {
+        notes.push(format!("side b truncated: {reason}"));
+    }
+
+    let behaviour =
+        BehaviourDiff { a: BehaviourSide::from_graph(&ga), b: BehaviourSide::from_graph(&gb) };
+
+    // Per-property verdict table (recorded even when exploration stopped early).
+    let props_a = evaluate_properties(prog_a, &ga, options.max_states);
+    let props_b = evaluate_properties(prog_b, &gb, options.max_states);
+    let (properties, prop_witness) = compare_properties(&props_a, &props_b);
+
+    // If either side stopped due to a post-violation runtime evaluation error, exploration is
+    // incomplete: never claim `identical`, `bisimilar`, `refines_*`, or `differs` from a
+    // stopped graph. Sound verdict is `unknown` (exit 15) with `truncated: true`.
+    if ga.stopped_reason.is_some() || gb.stopped_reason.is_some() {
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Unknown,
+            structural,
+            behaviour: Some(behaviour),
+            witness: None,
+            properties,
+            notes,
+        };
+    }
+
+    if let Some(pw) = prop_witness {
+        if let Witness::Property { formula, side } = &pw {
+            let other = if side == "a" { "b" } else { "a" };
+            notes.push(format!(
+                "property `{formula}` holds on side {side} and fails on side {other}"
+            ));
+        }
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Differs,
+            structural,
+            behaviour: Some(behaviour),
+            witness: Some(pw),
+            properties,
+            notes,
+        };
+    }
+
+    let common = CommonFields::compute(prog_a, prog_b);
+    let projected = if !common.is_empty() {
+        Some(project_labels(&common, prog_a, &ga.states, prog_b, &gb.states))
+    } else {
+        None
+    };
+
+    let both_complete = !ga.truncated && !gb.truncated;
+    let mut cached_bisim_witness: Option<Witness> = None;
+
+    // 1. Proven isomorphism -> Identical.
+    if both_complete {
+        let exact_labels = projected
+            .as_ref()
+            .filter(|_| common.exact_schema_match)
+            .map(|p| (p.a_labels.as_slice(), p.b_labels.as_slice()));
+        match check_isomorphism(&ga, &gb, exact_labels) {
+            IsoResult::Isomorphic { exact_states } => {
+                if !exact_states {
+                    notes.push(
+                        "proven transition-system isomorphism up to field/value renaming".into(),
+                    );
+                }
+                return DiffReport {
+                    a: info_a,
+                    b: info_b,
+                    verdict: Verdict::Identical,
+                    structural,
+                    behaviour: Some(behaviour),
+                    witness: None,
+                    properties,
+                    notes,
+                };
+            }
+            IsoResult::NotIsomorphic => {}
+            IsoResult::Unknown(reason) => {
+                notes.push(format!("isomorphism undecided: {reason}"));
+            }
+        }
+
+        // 2. Proven observable bisimulation / completed simulation (when common fields exist).
+        if let Some(proj) = &projected {
+            match check_bisimulation(
+                &ga,
+                &gb,
+                Some((&proj.a_labels, &proj.b_labels, &proj.label_predicates)),
+            ) {
+                BisimResult::Bisimilar => {
+                    notes.push(format!(
+                        "proven observable bisimulation over common field(s): {}",
+                        common.names.join(", ")
+                    ));
+                    return DiffReport {
+                        a: info_a,
+                        b: info_b,
+                        verdict: Verdict::Bisimilar,
+                        structural,
+                        behaviour: Some(behaviour),
+                        witness: None,
+                        properties,
+                        notes,
+                    };
+                }
+                BisimResult::NotBisimilar { distinguishing } => {
+                    if let Some(hml) = distinguishing {
+                        cached_bisim_witness = Some(Witness::Property {
+                            formula: hml.formula,
+                            side: hml.side.to_owned(),
+                        });
+                    }
+                }
+                BisimResult::Unknown(reason) => {
+                    notes.push(format!("bisimulation undecided: {reason}"));
+                }
+            }
+
+            let a_refines_b = check_completed_simulation(
+                &ga,
+                &gb,
+                &proj.a_labels,
+                &proj.b_labels,
+                common.a_has_extra_fields,
+            );
+            let b_refines_a = check_completed_simulation(
+                &gb,
+                &ga,
+                &proj.b_labels,
+                &proj.a_labels,
+                common.b_has_extra_fields,
+            );
+            match (a_refines_b, b_refines_a) {
+                (Some(true), Some(false)) => {
+                    notes.push(format!(
+                        "every observable behavior of a is simulated by b over field(s): {}",
+                        common.names.join(", ")
+                    ));
+                    return DiffReport {
+                        a: info_a,
+                        b: info_b,
+                        verdict: Verdict::RefinesAB,
+                        structural,
+                        behaviour: Some(behaviour),
+                        witness: None,
+                        properties,
+                        notes,
+                    };
+                }
+                (Some(false), Some(true)) => {
+                    notes.push(format!(
+                        "every observable behavior of b is simulated by a over field(s): {}",
+                        common.names.join(", ")
+                    ));
+                    return DiffReport {
+                        a: info_a,
+                        b: info_b,
+                        verdict: Verdict::RefinesBA,
+                        structural,
+                        behaviour: Some(behaviour),
+                        witness: None,
+                        properties,
+                        notes,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Sound witness search for Differs (works under truncation too when within complete_depth).
+    if let Some(proj) = &projected {
+        let w_a =
+            find_observable_trace_witness(prog_a, &ga, &proj.a_labels, &gb, &proj.b_labels, "a");
+        let w_b =
+            find_observable_trace_witness(prog_b, &gb, &proj.b_labels, &ga, &proj.a_labels, "b");
+        let best = match (w_a, w_b) {
+            (Some(wa), Some(wb)) => {
+                let la = match &wa {
+                    Witness::Trace { trace, .. } => trace.len(),
+                    _ => usize::MAX,
+                };
+                let lb = match &wb {
+                    Witness::Trace { trace, .. } => trace.len(),
+                    _ => usize::MAX,
+                };
+                if la <= lb { Some(wa) } else { Some(wb) }
+            }
+            (Some(wa), None) => Some(wa),
+            (None, Some(wb)) => Some(wb),
+            (None, None) => None,
+        };
+        if let Some(witness) = best {
+            return DiffReport {
+                a: info_a,
+                b: info_b,
+                verdict: Verdict::Differs,
+                structural,
+                behaviour: Some(behaviour),
+                witness: Some(witness),
+                properties,
+                notes,
+            };
+        }
+    }
+
+    // 4. Renaming-invariant structural trace witness (complete graphs only).
+    if let Some(witness) = find_structural_trace_witness(prog_a, &ga, prog_b, &gb) {
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Differs,
+            structural,
+            behaviour: Some(behaviour),
+            witness: Some(witness),
+            properties,
+            notes,
+        };
+    }
+
+    // 5. Verified distinguishing HML formula (labeled or unlabeled deadlock-sensitive).
+    if let Some(hml_witness) = cached_bisim_witness {
+        notes.push("distinguished by verified Hennessy-Milner modal formula".into());
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Differs,
+            structural,
+            behaviour: Some(behaviour),
+            witness: Some(hml_witness),
+            properties,
+            notes,
+        };
+    }
+    if both_complete
+        && projected.is_none()
+        && let BisimResult::NotBisimilar { distinguishing: Some(hml) } =
+            check_bisimulation(&ga, &gb, None)
+    {
+        notes.push("distinguished by verified Hennessy-Milner modal formula".into());
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Differs,
+            structural,
+            behaviour: Some(behaviour),
+            witness: Some(Witness::Property { formula: hml.formula, side: hml.side.to_owned() }),
+            properties,
+            notes,
+        };
+    }
+
+    // 6. Sound fallback: never guess!
+    if !both_complete {
+        if ga.truncated
+            && gb.truncated
+            && ga.stopped_reason.is_none()
+            && gb.stopped_reason.is_none()
+            && !ga.states.is_empty()
+            && ga.states.len() == gb.states.len()
+            && ga.depth == gb.depth
+        {
+            let exact_labels = projected
+                .as_ref()
+                .filter(|_| common.exact_schema_match)
+                .map(|p| (p.a_labels.as_slice(), p.b_labels.as_slice()));
+            if matches!(check_isomorphism(&ga, &gb, exact_labels), IsoResult::Isomorphic { .. }) {
+                notes.push(format!(
+                    "explored prefixes ({} states each) are isomorphic up to renaming; verdict stays unknown — raise --max-states to prove",
+                    ga.states.len()
+                ));
+            }
+        }
+        notes.push(
+            "exploration truncated before proving equivalence or finding a verified witness".into(),
+        );
+    } else {
+        notes.push(
+            "transition systems are non-isomorphic but no verified witness could be constructed without a field mapping"
+                .into(),
+        );
+    }
+    DiffReport {
+        a: info_a,
+        b: info_b,
+        verdict: Verdict::Unknown,
+        structural,
+        behaviour: Some(behaviour),
+        witness: None,
+        properties,
+        notes,
+    }
+}
+
+/// Diffs two inspected sides across all paired models.
+pub fn diff_inspected_sides(
+    a: &InspectedSide,
+    b: &InspectedSide,
+    options: &DiffOptions,
+) -> Vec<DiffReport> {
+    let pairs = match pair_models(a, b, options.model.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            return vec![DiffReport {
+                a: SideInfo { path: a.path.clone(), cfg: a.cfg.clone(), model: None },
+                b: SideInfo { path: b.path.clone(), cfg: b.cfg.clone(), model: None },
+                verdict: Verdict::Error,
+                structural: StructuralDiff::default(),
+                behaviour: None,
+                witness: None,
+                properties: Vec::new(),
+                notes: vec![err],
+            }];
+        }
+    };
+
+    let mut reports = Vec::with_capacity(pairs.len());
+    for (ma, mb) in pairs {
+        let mut base_notes = Vec::new();
+        base_notes.extend(a.notes.iter().cloned());
+        base_notes.extend(b.notes.iter().cloned());
+
+        match (ma, mb) {
+            (Some(name_a), Some(name_b)) => {
+                let info_a = SideInfo {
+                    path: a.path.clone(),
+                    cfg: a.cfg.clone(),
+                    model: Some(name_a.clone()),
+                };
+                let info_b = SideInfo {
+                    path: b.path.clone(),
+                    cfg: b.cfg.clone(),
+                    model: Some(name_b.clone()),
+                };
+                let loaded_a = lower_model(a, Some(&name_a));
+                let loaded_b = lower_model(b, Some(&name_b));
+                match (loaded_a, loaded_b) {
+                    (Ok(la), Ok(lb)) => {
+                        let mut rep =
+                            diff_programs(info_a, &la.program, info_b, &lb.program, options);
+                        if !base_notes.is_empty() {
+                            base_notes.extend(rep.notes);
+                            rep.notes = base_notes;
+                        }
+                        reports.push(rep);
+                    }
+                    (Err(ea), Err(eb)) => {
+                        base_notes.push(format!("side a error: {ea}"));
+                        base_notes.push(format!("side b error: {eb}"));
+                        reports.push(error_report(info_a, info_b, base_notes));
+                    }
+                    (Err(ea), Ok(_)) => {
+                        base_notes.push(format!("side a error: {ea}"));
+                        reports.push(error_report(info_a, info_b, base_notes));
+                    }
+                    (Ok(_), Err(eb)) => {
+                        base_notes.push(format!("side b error: {eb}"));
+                        reports.push(error_report(info_a, info_b, base_notes));
+                    }
+                }
+            }
+            (Some(name_a), None) => {
+                reports.push(diff_one_sided(a, &name_a, b, true, options, base_notes));
+            }
+            (None, Some(name_b)) => {
+                reports.push(diff_one_sided(b, &name_b, a, false, options, base_notes));
+            }
+            (None, None) => {}
+        }
+    }
+    reports
+}
+
+/// Handles a model present only on one side (e.g. added or removed file/model in git mode).
+fn diff_one_sided(
+    present: &InspectedSide,
+    model_name: &str,
+    absent: &InspectedSide,
+    present_is_a: bool,
+    options: &DiffOptions,
+    mut notes: Vec<String>,
+) -> DiffReport {
+    let present_info = SideInfo {
+        path: present.path.clone(),
+        cfg: present.cfg.clone(),
+        model: Some(model_name.to_owned()),
+    };
+    let absent_info = SideInfo { path: absent.path.clone(), cfg: absent.cfg.clone(), model: None };
+    let (info_a, info_b) =
+        if present_is_a { (present_info, absent_info) } else { (absent_info, present_info) };
+
+    let loaded = match lower_model(present, Some(model_name)) {
+        Ok(l) => l,
+        Err(err) => {
+            notes.push(format!("failed to load model `{model_name}`: {err}"));
+            return error_report(info_a, info_b, notes);
+        }
+    };
+
+    let empty_prog = Program::default();
+    let structural = if present_is_a {
+        structural::structural_diff(&loaded.program, &empty_prog)
+    } else {
+        structural::structural_diff(&empty_prog, &loaded.program)
+    };
+
+    notes.push(if present_is_a {
+        format!("model `{model_name}` exists only in side a (removed)")
+    } else {
+        format!("model `{model_name}` exists only in side b (added)")
+    });
+
+    if options.structural_only {
+        return DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Unknown,
+            structural,
+            behaviour: None,
+            witness: None,
+            properties: Vec::new(),
+            notes,
+        };
+    }
+
+    let graph_opts = GraphOptions {
+        max_states: options.max_states,
+        max_depth: options.depth,
+        backend: Backend::default(),
+    };
+    let g = match explore_graph(&loaded.program, &graph_opts) {
+        Ok(g) => g,
+        Err(err) => {
+            notes.push(format!("error exploring `{model_name}`: {err}"));
+            return error_report(info_a, info_b, notes);
+        }
+    };
+
+    let present_beh = BehaviourSide::from_graph(&g);
+    let empty_beh = BehaviourSide::default();
+    let behaviour = if present_is_a {
+        BehaviourDiff { a: present_beh, b: empty_beh }
+    } else {
+        BehaviourDiff { a: empty_beh, b: present_beh }
+    };
+
+    if g.initial_count > 0 {
+        let side = if present_is_a { "a" } else { "b" };
+        let trace = format_trace(&loaded.program, &g, &[0]);
+        DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Differs,
+            structural,
+            behaviour: Some(behaviour),
+            witness: Some(Witness::Trace { side: side.to_owned(), trace }),
+            properties: Vec::new(),
+            notes,
+        }
+    } else if g.truncated {
+        DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Unknown,
+            structural,
+            behaviour: Some(behaviour),
+            witness: None,
+            properties: Vec::new(),
+            notes,
+        }
+    } else {
+        // Both sides have 0 reachable states.
+        DiffReport {
+            a: info_a,
+            b: info_b,
+            verdict: Verdict::Identical,
+            structural,
+            behaviour: Some(behaviour),
+            witness: None,
+            properties: Vec::new(),
+            notes,
+        }
+    }
+}
+
+fn error_report(a: SideInfo, b: SideInfo, notes: Vec<String>) -> DiffReport {
+    DiffReport {
+        a,
+        b,
+        verdict: Verdict::Error,
+        structural: StructuralDiff::default(),
+        behaviour: None,
+        witness: None,
+        properties: Vec::new(),
+        notes,
+    }
+}
+
+/// Pair mode entry point: diffs `(path_a, cfg_a)` against `(path_b, cfg_b)` on disk.
+pub fn diff_pair_paths(
+    path_a: &Path,
+    cfg_a: Option<&Path>,
+    path_b: &Path,
+    cfg_b: Option<&Path>,
+    options: &DiffOptions,
+) -> Vec<DiffReport> {
+    let side_a = load_side_from_disk(path_a, cfg_a);
+    let side_b = load_side_from_disk(path_b, cfg_b);
+    diff_inspected_sides(&side_a, &side_b, options)
+}
+
+/// Git mode entry point: discovers all changed spec files in the git repo containing `dir`
+/// (compared against `base`, defaulting to `origin/main` else `HEAD`) and diffs each pair.
+pub fn diff_git(
+    dir: &Path,
+    base: Option<&str>,
+    options: &DiffOptions,
+) -> Result<Vec<DiffReport>, String> {
+    let repo_root = git_repo_root(dir)?;
+    let rev = resolve_git_base(&repo_root, base)?;
+    let changed = git_changed_specs(&repo_root, &rev)?;
+
+    let mut all_reports = Vec::new();
+    for rel in changed {
+        let side_a = load_side_from_git(&repo_root, &rev, &rel);
+        let worktree_path = repo_root.join(&rel);
+        let side_b = if worktree_path.exists() {
+            let mut s = load_side_from_disk(&worktree_path, None);
+            // Use repo-relative display path for cleaner git-mode output.
+            s.path = rel.clone();
+            s
+        } else {
+            InspectedSide {
+                path: rel.clone(),
+                cfg: None,
+                is_tla: rel.ends_with(".tla"),
+                notes: vec!["file deleted in working tree".into()],
+                models: Ok(Vec::new()),
+                source: LoadedSource::Absent,
+            }
+        };
+
+        // Skip library-only `.spock` modules that declare no models on either side.
+        if matches!(&side_a.models, Ok(m) if m.is_empty())
+            && matches!(&side_b.models, Ok(m) if m.is_empty())
+        {
+            continue;
+        }
+
+        all_reports.extend(diff_inspected_sides(&side_a, &side_b, options));
+    }
+
+    Ok(all_reports)
+}
+
+/// Convenience helper for in-memory `.spock` string comparison (primarily for tests).
+pub fn diff_spock_strs(src_a: &str, src_b: &str, options: &DiffOptions) -> Vec<DiffReport> {
+    let make = |name: &str, src: &str| -> InspectedSide {
+        let models = spock_syntax::parse(src)
+            .map(|f| spock_types::models(&f))
+            .map_err(|d| spock_report::diagnostics(&[d], name, src, false));
+        InspectedSide {
+            path: name.to_owned(),
+            cfg: None,
+            is_tla: false,
+            notes: Vec::new(),
+            models,
+            source: LoadedSource::MigratedTla { source: src.to_owned(), notes: Vec::new() },
+        }
+    };
+    let a = make("a.spock", src_a);
+    let b = make("b.spock", src_b);
+    diff_inspected_sides(&a, &b, options)
+}

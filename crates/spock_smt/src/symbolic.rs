@@ -52,18 +52,20 @@ impl Default for SymbolicOptions {
     }
 }
 
-/// Outcome of [`check_symbolic`].
+/// Outcome of [`check_symbolic`]. A counterexample trace is a prefix if
+/// [`SymbolicReport::trace_decode_error`] is present. In that case its last
+/// decoded state need not be the one that violates the obligation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SymbolicOutcome {
     /// No safety violation exists within `depth` steps.
     Ok,
     /// An assumption does not hold.
     AssumptionViolated { name: String },
-    /// An invariant or state type is violated at `trace.last()`.
+    /// An invariant or state type is violated.
     InvariantViolated { name: String, trace: Vec<DecodedState> },
     /// A reachable call violated a requirement or a returned value violated a guarantee.
     ContractViolated { name: String, post: bool, span: Option<Span>, trace: Vec<DecodedState> },
-    /// An initial property or step property is violated at `trace.last()`.
+    /// An initial property or step property is violated.
     PropertyViolated { name: String, trace: Vec<DecodedState> },
     /// The search was inconclusive, including a prefix without a certified fair suffix.
     Unknown { depth: usize, reason: String },
@@ -103,6 +105,10 @@ pub struct SymbolicReport {
     pub depth_checked: usize,
     pub elapsed: Duration,
     pub outcome: SymbolicOutcome,
+    /// Explanation when a counterexample trace could not be decoded completely
+    /// (for example, an unbounded SMT `Int` or `Rational` witness exceeding 64-bit range).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_decode_error: Option<String>,
     pub smt: Option<String>,
 }
 
@@ -193,6 +199,7 @@ fn check_symbolic_here(
                     span: err.span,
                     trace: Vec::new(),
                 },
+                trace_decode_error: None,
                 smt: None,
             };
         }
@@ -204,18 +211,33 @@ fn check_symbolic_here(
                 depth_checked: 0,
                 elapsed: started.elapsed(),
                 outcome: SymbolicOutcome::Error { message, span: None, trace: Vec::new() },
+                trace_decode_error: None,
                 smt: None,
             };
         }
     };
 
-    let finish =
-        |depth_checked: usize, outcome: SymbolicOutcome, session: &Session| SymbolicReport {
+    let finish_with = |depth_checked: usize,
+                       outcome: SymbolicOutcome,
+                       session: &Session,
+                       trace_decode_error: Option<String>| {
+        let trace_decode_error = match &outcome {
+            SymbolicOutcome::Ok
+            | SymbolicOutcome::AssumptionViolated { .. }
+            | SymbolicOutcome::Unknown { .. } => None,
+            _ => trace_decode_error,
+        };
+        SymbolicReport {
             depth_checked,
             elapsed: started.elapsed(),
             outcome,
+            trace_decode_error,
             smt: session.transcript().map(str::to_owned),
-        };
+        }
+    };
+    let finish = |depth_checked: usize, outcome: SymbolicOutcome, session: &Session| {
+        finish_with(depth_checked, outcome, session, None)
+    };
 
     let mut base_script = Source::from(enc.preamble.clone());
 
@@ -375,7 +397,9 @@ fn check_symbolic_here(
         &discharges,
     ) {
         Ok(None) => {}
-        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Ok(Some(outcome)) => {
+            return finish_with(0, outcome, &session, inc.trace_decode_error.take());
+        }
         Err(message) => {
             return finish(
                 0,
@@ -403,7 +427,9 @@ fn check_symbolic_here(
         &discharges,
     ) {
         Ok(None) => {}
-        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Ok(Some(outcome)) => {
+            return finish_with(0, outcome, &session, inc.trace_decode_error.take());
+        }
         Err(message) => {
             return finish(
                 0,
@@ -433,7 +459,12 @@ fn check_symbolic_here(
     ) {
         Ok(None) => {}
         Ok(Some(outcome)) => {
-            return finish(0, temporal_prefix_outcome(program, 0, outcome), &session);
+            return finish_with(
+                0,
+                temporal_prefix_outcome(program, 0, outcome),
+                &session,
+                inc.trace_decode_error.take(),
+            );
         }
         Err(message) => {
             return finish(
@@ -491,7 +522,9 @@ fn check_symbolic_here(
         &discharges,
     ) {
         Ok(None) => {}
-        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Ok(Some(outcome)) => {
+            return finish_with(0, outcome, &session, inc.trace_decode_error.take());
+        }
         Err(message) => {
             return finish(
                 0,
@@ -531,7 +564,9 @@ fn check_symbolic_here(
         &discharges,
     ) {
         Ok(None) => {}
-        Ok(Some(outcome)) => return finish(0, outcome, &session),
+        Ok(Some(outcome)) => {
+            return finish_with(0, outcome, &session, inc.trace_decode_error.take());
+        }
         Err(message) => {
             return finish(
                 0,
@@ -574,7 +609,9 @@ fn check_symbolic_here(
                     &step_branch_args,
                 ) {
                     Ok(None) => {}
-                    Ok(Some(outcome)) => return finish(d, outcome, &session),
+                    Ok(Some(outcome)) => {
+                        return finish_with(d, outcome, &session, inc.trace_decode_error.take());
+                    }
                     Err(message) => {
                         return finish(
                             d - 1,
@@ -603,7 +640,9 @@ fn check_symbolic_here(
             &discharges,
         ) {
             Ok(None) => {}
-            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Ok(Some(outcome)) => {
+                return finish_with(d, outcome, &session, inc.trace_decode_error.take());
+            }
             Err(message) => {
                 return finish(
                     d - 1,
@@ -637,7 +676,12 @@ fn check_symbolic_here(
         ) {
             Ok(None) => {}
             Ok(Some(outcome)) => {
-                return finish(d, temporal_prefix_outcome(program, d, outcome), &session);
+                return finish_with(
+                    d,
+                    temporal_prefix_outcome(program, d, outcome),
+                    &session,
+                    inc.trace_decode_error.take(),
+                );
             }
             Err(message) => {
                 return finish(
@@ -661,7 +705,9 @@ fn check_symbolic_here(
             &discharges,
         ) {
             Ok(None) => {}
-            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Ok(Some(outcome)) => {
+                return finish_with(d, outcome, &session, inc.trace_decode_error.take());
+            }
             Err(message) => {
                 return finish(
                     d,
@@ -687,7 +733,9 @@ fn check_symbolic_here(
             &discharges,
         ) {
             Ok(None) => {}
-            Ok(Some(outcome)) => return finish(d, outcome, &session),
+            Ok(Some(outcome)) => {
+                return finish_with(d, outcome, &session, inc.trace_decode_error.take());
+            }
             Err(message) => {
                 return finish(
                     d,
@@ -709,11 +757,25 @@ struct IncCursor {
     synced_len: usize,
     pushed: bool,
     enabled: bool,
+    trace_decode_error: Option<String>,
 }
 
 impl IncCursor {
     fn new(enabled: bool) -> Self {
-        Self { synced_len: 0, pushed: false, enabled }
+        Self { synced_len: 0, pushed: false, enabled, trace_decode_error: None }
+    }
+
+    fn decode_trace(
+        &mut self,
+        enc: &Encoded<'_>,
+        session: &mut Session,
+        d: usize,
+        step_branch_args: &[StepBranchArgs],
+        abstract_card: Option<usize>,
+    ) -> Vec<DecodedState> {
+        let decoded = decode_trace_partial(enc, session, d, step_branch_args, abstract_card);
+        self.trace_decode_error = decoded.error;
+        decoded.states
     }
 
     fn run_query(
@@ -1493,8 +1555,7 @@ fn check_constraints_eval_checks(
             match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
-                    let trace =
-                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::Error {
                         message: format!(
                             "in constraint {}: choose found no element for which its condition holds",
@@ -1539,8 +1600,7 @@ fn check_constraints_eval_checks(
                             reason: format!("evaluation order: {}", ev.reason),
                         }));
                     }
-                    let trace =
-                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::evaluation(
                         enc.program,
                         ev.contract,
@@ -1592,8 +1652,7 @@ fn check_constraints_eval_checks(
                 match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
                     (CheckSat::Unsat, _) => {}
                     (CheckSat::Sat, card) => {
-                        let trace = decode_trace(enc, session, d, step_branch_args, card)
-                            .unwrap_or_default();
+                        let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                         return Ok(Some(SymbolicOutcome::Error {
                             message: format!(
                                 "in step constraint {}: choose found no element for which its condition holds",
@@ -1644,8 +1703,7 @@ fn check_constraints_eval_checks(
                                 reason: format!("evaluation order: {}", ev.reason),
                             }));
                         }
-                        let trace = decode_trace(enc, session, d, step_branch_args, card)
-                            .unwrap_or_default();
+                        let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                         return Ok(Some(SymbolicOutcome::evaluation(
                             enc.program,
                             ev.contract,
@@ -1793,7 +1851,7 @@ fn check_branches_eval_checks(
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
                     let trace = if state_var.is_some() {
-                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default()
+                        inc.decode_trace(enc, session, d, step_branch_args, card)
                     } else {
                         Vec::new()
                     };
@@ -1835,7 +1893,7 @@ fn check_branches_eval_checks(
                     }
                     let act = &enc.program.actions[b.action.index()];
                     let trace = if state_var.is_some() {
-                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default()
+                        inc.decode_trace(enc, session, d, step_branch_args, card)
                     } else {
                         Vec::new()
                     };
@@ -1883,8 +1941,7 @@ fn check_depth(
         )? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::InvariantViolated {
                     name: "State types".to_owned(),
                     trace,
@@ -1977,8 +2034,7 @@ fn check_depth(
                     (CheckSat::Sat, card) => {
                         let span =
                             enc.program.fns.iter().find(|f| f.name == sp.name).map(|f| f.span);
-                        let trace = decode_trace(enc, session, d, step_branch_args, card)
-                            .unwrap_or_default();
+                        let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                         return Ok(Some(SymbolicOutcome::Error {
                             message: format!(
                                 "in step property {}: choose found no element for which its condition holds",
@@ -2032,8 +2088,7 @@ fn check_depth(
                         let span = ev.span.or_else(|| {
                             enc.program.fns.iter().find(|f| f.name == sp.name).map(|f| f.span)
                         });
-                        let trace = decode_trace(enc, session, d, step_branch_args, card)
-                            .unwrap_or_default();
+                        let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                         return Ok(Some(SymbolicOutcome::evaluation(
                             enc.program,
                             ev.contract,
@@ -2051,8 +2106,7 @@ fn check_depth(
             match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
-                    let trace =
-                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::PropertyViolated {
                         name: sp.name.clone(),
                         trace,
@@ -2118,8 +2172,7 @@ fn check_state_pred(
         match inc.run_query(enc, solver, session, base_script, &def_cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::Error {
                     message: format!(
                         "in {pred_kind} {}: choose found no element for which its condition holds",
@@ -2164,8 +2217,7 @@ fn check_state_pred(
                         reason: format!("evaluation order: {}", ev.reason),
                     }));
                 }
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::evaluation(
                     enc.program,
                     ev.contract,
@@ -2183,7 +2235,7 @@ fn check_state_pred(
     match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
         (CheckSat::Unsat, _) => Ok(None),
         (CheckSat::Sat, card) => {
-            let trace = decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+            let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
             let outcome = if as_property {
                 SymbolicOutcome::PropertyViolated { name: pred.name.clone(), trace }
             } else {
@@ -2195,26 +2247,53 @@ fn check_state_pred(
     }
 }
 
-fn decode_trace(
+struct DecodedTrace {
+    states: Vec<DecodedState>,
+    error: Option<String>,
+}
+
+fn decode_trace_partial(
     enc: &Encoded<'_>,
     session: &mut Session,
     d: usize,
     step_branch_args: &[StepBranchArgs],
     abstract_card: Option<usize>,
-) -> Result<Vec<DecodedState>, String> {
-    let mut trace = Vec::with_capacity(d + 1);
+) -> DecodedTrace {
+    let mut states = Vec::with_capacity(d + 1);
     for (step, branch_args) in step_branch_args.iter().enumerate().take(d + 1) {
         let s_var = format!("s_{step}");
-        if step == 0 {
-            trace.push(decode_state_with_card(enc, session, &s_var, None, &[], abstract_card)?);
+        let res = if step == 0 {
+            decode_state_with_card(enc, session, &s_var, None, &[], abstract_card)
         } else {
-            let bi = decode_int(session, &format!("act_{step}"))? as usize;
-            let action = enc.next_branches.get(bi).map(|b| b.action);
-            let args = branch_args.get(bi).map(Vec::as_slice).unwrap_or(&[]);
-            trace.push(decode_state_with_card(enc, session, &s_var, action, args, abstract_card)?);
+            decode_int(session, &format!("act_{step}")).and_then(|bi| {
+                let bi = usize::try_from(bi)
+                    .map_err(|_| format!("invalid action index `{bi}` from solver"))?;
+                let (branch, args) = enc
+                    .next_branches
+                    .get(bi)
+                    .zip(branch_args.get(bi))
+                    .ok_or_else(|| format!("invalid action index `{bi}` from solver"))?;
+                decode_state_with_card(
+                    enc,
+                    session,
+                    &s_var,
+                    Some(branch.action),
+                    args,
+                    abstract_card,
+                )
+            })
+        };
+        match res {
+            Ok(state) => states.push(state),
+            Err(err) => {
+                return DecodedTrace {
+                    states,
+                    error: Some(format!("state at depth {step}: {err}")),
+                };
+            }
         }
     }
-    Ok(trace)
+    DecodedTrace { states, error: None }
 }
 
 /// Options for [`triage_cti_reachability`] and [`triage_failure_ctis`].
@@ -2678,9 +2757,12 @@ fn triage_single_cti(
             };
             match check {
                 Ok(CheckSat::Sat) => {
-                    let witness =
-                        decode_trace(enc, session, d, &step_branch_args, abstract_card).ok()?;
-                    return Some(CtiReachability::Reachable { witness });
+                    let decoded =
+                        decode_trace_partial(enc, session, d, &step_branch_args, abstract_card);
+                    if decoded.error.is_some() {
+                        return None;
+                    }
+                    return Some(CtiReachability::Reachable { witness: decoded.states });
                 }
                 Ok(CheckSat::Unsat) => {}
                 Ok(CheckSat::Unknown(_)) | Err(_) => {
@@ -3057,8 +3139,7 @@ fn check_temporal_ext_depth_0(
             match inc.run_query(enc, solver, session, base_script, "(assert true)\n", true)? {
                 (CheckSat::Unsat, _) => continue,
                 (CheckSat::Sat, card) => {
-                    let trace =
-                        decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, 0, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::PropertyViolated {
                         name: ev.name.clone(),
                         trace,
@@ -3115,8 +3196,7 @@ fn check_temporal_ext_depth_0(
                 writeln!(base_script, "(assert {})", smt_or(&any_live));
             }
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, 0, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::PropertyViolated {
                     name: ev.name.clone(),
                     trace,
@@ -3193,8 +3273,7 @@ fn check_temporal_ext_depth_step(
         match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::PropertyViolated { name: g.name.clone(), trace }));
             }
             (CheckSat::Unknown(reason), _) => {
@@ -3310,8 +3389,7 @@ fn check_temporal_ext_depth_step(
             match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
-                    let trace =
-                        decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::PropertyViolated {
                         name: fv.name.clone(),
                         trace,
@@ -3390,8 +3468,7 @@ fn check_temporal_ext_depth_step(
                 writeln!(base_script, "(assert {})", smt_or(&any_live));
             }
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::PropertyViolated {
                     name: ev.name.clone(),
                     trace,
@@ -3454,8 +3531,7 @@ fn check_forall_var_state_preds(
         match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::PropertyViolated {
                     name: fv.name.clone(),
                     trace,
@@ -3520,9 +3596,10 @@ fn check_forall_var_visible_stutter(
             match inc.run_query(enc, solver, session, prev_base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
-                    let mut trace = decode_trace(enc, session, d - 1, step_branch_args, card)
-                        .unwrap_or_default();
-                    if let Some(last) = trace.last().cloned() {
+                    let mut trace = inc.decode_trace(enc, session, d - 1, step_branch_args, card);
+                    if inc.trace_decode_error.is_none()
+                        && let Some(last) = trace.last().cloned()
+                    {
                         trace.push(DecodedState {
                             fields: last.fields,
                             action: None,
@@ -3669,8 +3746,7 @@ fn check_forall_pred_wd(
         match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace = decode_trace(enc, session, decode_d, step_branch_args, card)
-                    .unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, decode_d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::Error {
                     message: format!(
                         "in property {}: choose found no element for which its condition holds",
@@ -3706,8 +3782,7 @@ fn check_forall_pred_wd(
                         reason: format!("evaluation order: {}", ev.reason),
                     }));
                 }
-                let trace = decode_trace(enc, session, decode_d, step_branch_args, card)
-                    .unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, decode_d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::evaluation(
                     enc.program,
                     ev.contract,
@@ -3802,8 +3877,7 @@ fn check_pred_wd_with_prefix(
         match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::Error {
                     message: format!(
                         "in property {}: choose found no element for which its condition holds",
@@ -3839,8 +3913,7 @@ fn check_pred_wd_with_prefix(
                         reason: format!("evaluation order: {}", ev.reason),
                     }));
                 }
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::evaluation(
                     enc.program,
                     ev.contract,
@@ -4052,8 +4125,7 @@ fn check_forall_var_binder_wd(
             match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
                 (CheckSat::Unsat, _) => {}
                 (CheckSat::Sat, card) => {
-                    let trace =
-                        decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, 0, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::Error {
                         message: format!(
                             "in property {} (binder `{}`): choose found no element for which its condition holds",
@@ -4080,8 +4152,7 @@ fn check_forall_var_binder_wd(
                             reason: format!("evaluation order: {}", ev.reason),
                         }));
                     }
-                    let trace =
-                        decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                    let trace = inc.decode_trace(enc, session, 0, step_branch_args, card);
                     return Ok(Some(SymbolicOutcome::evaluation(
                         enc.program,
                         ev.contract,
@@ -4143,8 +4214,7 @@ fn check_exists_var_init_wd(
         match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, 0, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::Error {
                     message: format!(
                         "in property {}: choose found no element for which its condition holds",
@@ -4170,8 +4240,7 @@ fn check_exists_var_init_wd(
                         reason: format!("evaluation order: {}", check.reason),
                     }));
                 }
-                let trace =
-                    decode_trace(enc, session, 0, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, 0, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::evaluation(
                     enc.program,
                     check.contract,
@@ -4252,8 +4321,7 @@ fn check_exists_var_step_wd(
         match inc.run_query(enc, solver, session, base_script, &cmd, true)? {
             (CheckSat::Unsat, _) => {}
             (CheckSat::Sat, card) => {
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::Error {
                     message: format!(
                         "in property {}: choose found no element for which its condition holds",
@@ -4279,8 +4347,7 @@ fn check_exists_var_step_wd(
                         reason: format!("evaluation order: {}", check.reason),
                     }));
                 }
-                let trace =
-                    decode_trace(enc, session, d, step_branch_args, card).unwrap_or_default();
+                let trace = inc.decode_trace(enc, session, d, step_branch_args, card);
                 return Ok(Some(SymbolicOutcome::evaluation(
                     enc.program,
                     check.contract,

@@ -123,6 +123,7 @@ enum ProveOutcomeJson {
 #[derive(Deserialize)]
 struct ProveFailureJson {
     kind: String,
+    decode_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -133,6 +134,7 @@ struct SymJson {
     outcome: SymOutcomeJson,
     // A diagnostic from loading the spec uses the ordinary check error schema.
     depth_checked: Option<usize>,
+    trace_decode_error: Option<String>,
     #[serde(default)]
     trace: Vec<serde_json::Value>,
 }
@@ -321,6 +323,9 @@ fn parse_prove_json(stdout: &str, stderr: &[u8]) -> Result<Report<ProveOutcome>,
     if r.version != 1 {
         return Err(format!("unsupported proof report version {}", r.version));
     }
+    if let Some(reason) = r.failures.iter().find_map(|f| f.decode_error.as_deref()) {
+        return Err(format!("incomplete proof counterexample: {reason}"));
+    }
     let outcome = match r.outcome {
         ProveOutcomeJson::Proved
             if r.proved == r.obligations && r.failed == 0 && r.unknown == 0 =>
@@ -344,6 +349,11 @@ fn parse_sym_json(stdout: &str, stderr: &[u8]) -> Result<Report<SymOutcome>, Str
     let r: SymJson = parse_report(stdout, stderr)?;
     if r.version != 1 {
         return Err(format!("unsupported symbolic report version {}", r.version));
+    }
+    // Parity uses the full witness length. A decoded prefix can end
+    // before the violation and happen to match an unrelated depth.
+    if let Some(reason) = r.trace_decode_error {
+        return Err(format!("incomplete symbolic counterexample: {reason}"));
     }
     let outcome = match r.outcome {
         SymOutcomeJson::Error { message } => SymOutcome::Error(message),
@@ -545,6 +555,33 @@ mod tests {
         assert!(parse_sym_json(r#"{"version":2,"mode":"symbolic","outcome":{"kind":"ok"},"depth_checked":1,"unchecked":[]}"#, b"").is_err());
         let error = parse_sym_json(r#"{"version":1,"outcome":{"kind":"error","message":"failed to load"},"depth":0,"unchecked":[]}"#, b"").unwrap();
         assert_eq!(error.outcome, SymOutcome::Error("failed to load".into()));
+    }
+
+    #[test]
+    fn incomplete_smt_witnesses_cannot_be_parity_evidence() {
+        let partial = r#"{
+            "version":1,"mode":"symbolic","depth_checked":2,"unchecked":[],
+            "outcome":{"kind":"invariant","name":"Inv"},"trace":[{},{}],
+            "trace_decode_error":"state 2: field q out of range"
+        }"#;
+        assert!(
+            parse_sym_json(partial, b"").unwrap_err().contains("state 2: field q out of range")
+        );
+        let proof = r#"{
+            "version":1,"unchecked":[],"outcome":{"kind":"failed"},
+            "obligations":2,"proved":0,"failed":2,"unknown":0,
+            "failures":[{"kind":"init"},{"kind":"step","pre":{},"decode_error":"post-state: field q out of range"}]
+        }"#;
+        assert!(
+            parse_prove_json(proof, b"").unwrap_err().contains("post-state: field q out of range")
+        );
+        assert!(
+            parse_prove_json(
+                &proof.replace(r#","decode_error":"post-state: field q out of range""#, ""),
+                b""
+            )
+            .is_ok()
+        );
     }
 
     #[test]
