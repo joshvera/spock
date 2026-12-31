@@ -1503,6 +1503,22 @@ fn expand_primed_arg_calls(
     if depth > 8 {
         return expr.clone();
     }
+    // A primed chain of value aliases still binds a successor field.
+    // Resolve only direct identifier forwarding before action recognition,
+    // leaving computed expressions and unrelated LET definitions alone.
+    if let ExprKind::Postfix(PostfixOp::Prime, value) = &expr.kind
+        && let ExprKind::Let { defs, body } = &value.kind
+        && !defs.is_empty()
+        && let Some(target) = defs.iter().rev().try_fold(body.as_ref(), |target, def| {
+            (def.params.is_empty()
+                && matches!(&target.kind, ExprKind::Ident(n) if n == &def.name)
+                && matches!(def.body.kind, ExprKind::Ident(_)))
+            .then_some(&def.body)
+        })
+    {
+        let prime = ExprKind::Postfix(PostfixOp::Prime, Box::new(target.clone()));
+        return Expr::new(prime, expr.span);
+    }
     // Scope-only wrappers no longer affect any remaining lowering passes.
     if let ExprKind::Let { defs, body } = &expr.kind
         && defs.is_empty()

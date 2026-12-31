@@ -161,3 +161,35 @@ Good == \A c \in Threads : phase[c] \in {0,1} /\ (c \in granted => phase[c] = 1)
         assert_eq!((report.distinct, report.generated), (5, 11), "{}", out.code);
     }
 }
+
+#[test]
+fn direct_alias_under_prime_assigns_the_referenced_field() {
+    let source = r"---- MODULE PrimedAlias ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 7
+Next == x < 2 /\ (LET a == x b == a IN b)' \in {x + 1} /\ UNCHANGED y
+Good == y = 7 /\ x <= 2
+Bad == x < 2
+====";
+    for optimize in [true, false] {
+        for inv in ["Good", "Bad"] {
+            let cfg = format!("INIT Init NEXT Next INVARIANT {inv} CHECK_DEADLOCK FALSE");
+            let out =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            let p = spock_types::load("alias.spock", &out.code, None).unwrap();
+            let r = check(&p, &Options { workers: 1, ..Options::exact() });
+            assert!(r.unchecked.is_empty());
+            match r.outcome {
+                Outcome::Ok if inv == "Good" => assert_eq!(r.distinct, 3),
+                Outcome::InvariantViolated { trace, .. } if inv == "Bad" => {
+                    assert_eq!(trace.len(), 3)
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+}
