@@ -1249,7 +1249,15 @@ pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConf
                     | ExprKind::SetMap { .. }
                     | ExprKind::SetFilter { .. }
             ) && module.variables.iter().any(|name| refs.contains(name));
-            (d.name.clone(), (d.clone(), primes_formal || reads_successor))
+            // An operator that only packages its arguments as a tuple can
+            // be polymorphic even in a single expression, e.g. (a ++ b) ++ c.
+            // Keep every argument exactly once and in evaluation order.
+            let tuple_constructor = matches!(&d.body.kind, ExprKind::TupleLit(items)
+                if !items.is_empty()
+                    && items.len() == d.params.len()
+                    && items.iter().zip(&d.params).all(|(item, param)|
+                        matches!(&item.kind, ExprKind::Ident(n) if n == &param.name)));
+            (d.name.clone(), (d.clone(), primes_formal || reads_successor || tuple_constructor))
         })
         .collect();
     // An action passed as an operator argument must bind the same
