@@ -1188,7 +1188,7 @@ Inv == A!B!Val = 99
         (
             "CrossOriginABVal",
             "A_B!Val",
-            "A!B_Val",
+            "A!B!Val",
             r#"---- MODULE CrossOriginABVal ----
 EXTENDS Integers
 A == INSTANCE WrapClean
@@ -1208,6 +1208,71 @@ Inv == A!B!Val = 1 /\ A_B!Val = 1
         assert!(
             err.contains(must_name_a) && err.contains(must_name_b),
             "{name}: expected error naming `{must_name_a}` and `{must_name_b}`, got: {err}"
+        );
+    }
+
+    // Fuzzer-discovered bug (N44 top-level & LET): `A!B!Val` must never resolve to `Wrap`'s plain
+    // operator `B_Val` when `B` is not an alias defining `Val` inside `Wrap`.
+    std::fs::write(
+        dir.join("ModOther.tla"),
+        "---- MODULE ModOther ----\nEXTENDS Integers\nOther == 79\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("WrapNoB.tla"),
+        "---- MODULE WrapNoB ----\nEXTENDS Integers\nB_Val == 17\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("WrapBOther.tla"),
+        "---- MODULE WrapBOther ----\nEXTENDS Integers\nB == INSTANCE ModOther\nB_Val == 31\n====\n",
+    )
+    .unwrap();
+    for (name, src) in [
+        (
+            "N44TopNoB",
+            r#"---- MODULE N44TopNoB ----
+EXTENDS Integers
+A == INSTANCE WrapNoB
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == A!B!Val = 17
+====
+"#,
+        ),
+        (
+            "N44LetNoB",
+            r#"---- MODULE N44LetNoB ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET A == INSTANCE WrapNoB IN A!B!Val = 17
+====
+"#,
+        ),
+        (
+            "N44LetBOther",
+            r#"---- MODULE N44LetBOther ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET A == INSTANCE WrapBOther IN A!B!Val = 31
+====
+"#,
+        ),
+    ] {
+        let p = dir.join(format!("{name}.tla"));
+        std::fs::write(&p, src).unwrap();
+        let res =
+            spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default()).unwrap();
+        assert!(
+            res.typecheck_errors.iter().any(|e| e.contains("A!B!Val")),
+            "{name}: expected refusal naming `A!B!Val`, got {:?}\n{}",
+            res.typecheck_errors,
+            res.code
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
