@@ -2544,12 +2544,12 @@ impl<'a> Emitter<'a> {
             // A record must have exactly the specified keys. Even when the keys
             // differ the left operand must still be evaluated.
             if fields.len() != sd.fields.len() {
-                return format!("{{ let _record = {lhs_str}; false }}");
+                return format!("({{ let _record = {lhs_str}; false }})");
             }
             let mut fchecks = Vec::new();
             for (fk, fty) in &sd.fields {
                 let Some((_, fset)) = fields.iter().find(|(k, _)| k == fk) else {
-                    return format!("{{ let _record = {lhs_str}; false }}");
+                    return format!("({{ let _record = {lhs_str}; false }})");
                 };
                 let fstr = format!("{lhs_recv}.{}", to_snake(fk));
                 let chk = self.emit_typed_membership_with_recv(
