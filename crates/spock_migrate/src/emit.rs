@@ -4256,6 +4256,21 @@ impl<'a> Emitter<'a> {
                 let e = self.emit_enabled_body(else_br, scope, require_change);
                 format!("(if {c} {{ {t} }} else {{ {e} }})")
             }
+            ExprKind::Case { arms, other } if arms.iter().all(|(g, _)| !expr_has_prime(g)) => {
+                let mut out = String::new();
+                for (g, v) in arms {
+                    let gs = group_condition(
+                        self.emit_expr(g, scope, Some(&Ty::Bool)).replace("self.", "st."),
+                    );
+                    let vs = self.emit_enabled_body(v, scope, require_change);
+                    out.push_str(&format!("if {gs} {{ {vs} }} else "));
+                }
+                let last = match other {
+                    Some(o) => self.emit_enabled_body(o, scope, require_change),
+                    None => "choose _case_none: Bool { false }".to_string(),
+                };
+                format!("({out}{{ {last} }})")
+            }
             _ => {
                 let conjs = split_conjuncts(expr);
                 let mut gs = Vec::new();
@@ -4292,6 +4307,7 @@ impl<'a> Emitter<'a> {
                             | ExprKind::Infix(InfixOp::Or, _, _)
                             | ExprKind::Let { .. }
                             | ExprKind::If { .. }
+                            | ExprKind::Case { .. }
                     ) {
                         has_any_prime_action = true;
                         let sub = self.emit_enabled_body(c, scope, require_change);

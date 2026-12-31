@@ -147,3 +147,55 @@ Prop == WF_x(Act)
         }
     }
 }
+
+#[test]
+fn fairness_enabled_preserves_partial_case_errors_through_wrappers() {
+    // Regression for PR #156 D1/D2/V3: partial CASE inside IF, LET, or \E under WF/SF
+    // must fault when no arm matches (TLC 2.19 eval-err rc=255), never collapse to true.
+    for (label, defs, prop) in [
+        (
+            "D1_wf_if_sub_case",
+            "Sub == CASE x = 0 -> x' = 1\nAct == (IF x >= 0 THEN Sub ELSE x' = x) /\\ x >= 0",
+            "WF_x(Act)",
+        ),
+        (
+            "D2_wf_let_sub_case",
+            "Sub == CASE x = 0 -> x' = 1\nAct == (LET a == 0 IN Sub) /\\ x >= 0",
+            "WF_x(Act)",
+        ),
+        (
+            "V3_sf_exists_sub_case",
+            "Sub(d) == CASE x = d -> x' = 1\nAct == (\\E d \\in {0} : Sub(d)) /\\ x >= 0",
+            "SF_x(Act)",
+        ),
+    ] {
+        let src = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\n{defs}\n\
+             Init == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ UNCHANGED x\n\
+             Spec == Init /\\ [][Next]_x\nP == {prop}\n====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+        for optimize in [true, false] {
+            let result =
+                migrate_str(&src, Some(cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(
+                result.typecheck_errors.is_empty(),
+                "{label} optimize={optimize}: {:?}\n{}",
+                result.typecheck_errors,
+                result.code
+            );
+            let p = spock_types::load("case_wrap.spock", &result.code, None).unwrap();
+            let report = check(
+                &p,
+                &Options { workers: 1, max_memory_bytes: Some(200000000), ..Options::exact() },
+            );
+            assert!(
+                matches!(report.outcome, Outcome::Error { .. }),
+                "{label} optimize={optimize}: expected runtime Error matching TLC, got {:?}\n{}",
+                report.outcome,
+                result.code
+            );
+        }
+    }
+}
