@@ -1233,7 +1233,9 @@ fn expand_single_instance(
             && let Some(orig) = sub_origins.get(&d.name)
         {
             register_expanded_name(declared, &d.name, orig.clone())?;
-            alias_renames.entry(orig.clone()).or_insert_with(|| d.name.clone());
+            if !d.is_local {
+                alias_renames.entry(orig.clone()).or_insert_with(|| d.name.clone());
+            }
             expanded_origins.insert(d.name.clone(), orig.clone());
             to_emit.push((d.name.clone(), d.clone()));
             continue;
@@ -1260,7 +1262,7 @@ fn expand_single_instance(
         {
             continue;
         }
-        if (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
+        if !d.is_local && (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
             continue;
         }
         if let Some(alias) = &inst.alias {
@@ -1271,9 +1273,13 @@ fn expand_single_instance(
             };
             register_expanded_name(declared, &prefixed, orig.clone())?;
             expanded_origins.insert(prefixed.clone(), orig.clone());
+            // LOCAL definitions still need internal rewrites, but never
+            // enter the caller's table of qualified names.
             if !inst.params.is_empty() {
                 internal_param_ops.insert(d.name.clone(), prefixed.clone());
-                param_inst_renames.insert(orig, prefixed.clone());
+                if !d.is_local {
+                    param_inst_renames.insert(orig, prefixed.clone());
+                }
                 let mut nd = d.clone();
                 let mut new_params: Vec<OpParam> = inst.params.clone();
                 new_params.extend(nd.params);
@@ -1282,7 +1288,9 @@ fn expand_single_instance(
             } else {
                 sub_map
                     .insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
-                alias_renames.insert(orig, prefixed.clone());
+                if !d.is_local {
+                    alias_renames.insert(orig, prefixed.clone());
+                }
                 to_emit.push((prefixed, d.clone()));
             }
         } else if is_let_local || !parent_defs.contains(&d.name) {

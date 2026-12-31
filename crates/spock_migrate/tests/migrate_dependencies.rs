@@ -36,6 +36,39 @@ impl Drop for Modules {
 }
 
 #[test]
+fn scope_aliased_private_definition_keeps_its_value_despite_parent_variable() {
+    // TLC 2.19 exits 0 with 1 distinct and 2 generated states.
+    let files = collection_model("private_x", "", "A == INSTANCE Sub", "A!Val = 1", "");
+    files.write("Sub", "---- MODULE Sub ----\nEXTENDS Integers\nLOCAL x == 1\nVal == x\n====");
+    let result = files.migrate().unwrap();
+    let program = spock_types::load("wrapper.spock", &result.code, None).unwrap();
+    let report = check(&program, &Options { workers: 1, ..Options::exact() });
+    assert_eq!(report.outcome, Outcome::Ok, "{}", result.code);
+}
+
+#[test]
+fn scope_private_definitions_are_not_alias_exports() {
+    // TLC 2.19 exits 150 for A!Hidden. Public may use Hidden internally (rc 0).
+    for (alias, prefix, sub) in [
+        ("A == INSTANCE Sub", "A", "LOCAL Hidden == 1"),
+        ("A(k) == INSTANCE Sub WITH K <- k", "A(1)", "CONSTANT K\nLOCAL Hidden == K"),
+    ] {
+        let files = Modules::new("private_alias");
+        files.write("Sub", &format!("---- MODULE Sub ----\n{sub}\nPublic == Hidden\n===="));
+        fs::write(files.0.join("Wrapper.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        for name in ["Public", "Hidden"] {
+            files.write("Wrapper", &format!("---- MODULE Wrapper ----\nEXTENDS Integers\nVARIABLE x\n{alias}\nInit == x = 0\nNext == UNCHANGED x\nInv == {prefix}!{name} = 1\n===="));
+            let result = files.migrate().unwrap();
+            if name == "Public" {
+                assert!(result.typecheck_errors.is_empty(), "{result:?}");
+            } else {
+                assert!(result.typecheck_errors.iter().any(|e| e.contains("Hidden")), "{result:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn entry_module_must_match_its_file_stem() {
     let files = Modules::new("entry_name");
     files.write("Wrapper", COUNTER);
