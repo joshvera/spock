@@ -7296,6 +7296,24 @@ impl<'a> Emitter<'a> {
                         && !self.var_set.is_empty()
                         && self.var_set.iter().all(|v| scope.primed_locals.contains_key(*v))
                     {
+                        // Indexing a state variable reads both the map and its key.
+                        // A computed key can hide state reads in a definition, so
+                        // accept it only if every variable is known to stutter.
+                        if let ExprKind::FuncApply { base, args } = &rhs.kind
+                            && matches!(&base.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str()))
+                            && (args.iter().all(|key| match &key.kind {
+                                ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
+                                ExprKind::Ident(n) => self.var_set.contains(n.as_str()),
+                                _ => false,
+                            }) || self.var_set.iter().all(|v| {
+                                scope.primed_locals[*v] == format!("self.{}", self.var_names[*v])
+                            }))
+                        {
+                            let next = prime_state_vars(rhs, &self.var_set);
+                            let current = self.emit_expr(rhs, scope, None);
+                            let future = self.emit_expr(&next, scope, None);
+                            return format!("(({future}) == ({current}))");
+                        }
                         let Some(test) = self.frame_test(rhs, false) else {
                             return self.unresolved_expr("computed UNCHANGED predicate".into());
                         };

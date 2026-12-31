@@ -232,3 +232,29 @@ fn nested_witness_choices_keep_the_entire_tuple_and_demand_the_last_value() {
     guard(r"(\A i \in {1,2}: \E j \in {1}: LET T == TRUE IN T \/ 1 \div 0 = j)", None);
     guard(r"(\A i \in {1,2}: \E j \in {1}: LET T == TRUE IN (T \/ 1 \div 0 = j) = TRUE)", Some(3));
 }
+
+#[test]
+fn indexed_frame_predicates_observe_the_successor() {
+    let source = r"---- MODULE Index ----
+EXTENDS Integers
+VARIABLE x
+Init == x = [i \in 1..3 |-> i]
+Next == \/ /\ UNCHANGED x
+           /\ \A i \in 1..3 : UNCHANGED x[i]
+        \/ /\ x' = [x EXCEPT ![1] = 7]
+           /\ IF UNCHANGED x[1] THEN FALSE ELSE TRUE
+====";
+    for optimize in [true, false] {
+        let out = migrate_str(
+            source,
+            Some("INIT Init\nNEXT Next\n"),
+            &MigrateOptions { optimize, ..Default::default() },
+        )
+        .unwrap();
+        assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+        let p = spock_types::load("index.spock", &out.code, None).unwrap();
+        let r = check(&p, &Options::exact());
+        assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!((r.distinct, r.generated), (2, 4), "{}", out.code);
+    }
+}
