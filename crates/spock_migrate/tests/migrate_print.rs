@@ -1406,3 +1406,27 @@ Next == UNCHANGED x
         }
     }
 }
+
+#[test]
+fn print_inlined_zero_arg_override_preserves_inferred_map_type() {
+    // Matches sTLA+ value-437-a-2-b-3 (TLC 2.19: Ok, 2 distinct, 3 generated).
+    // Inlining `E` inside `PrintT` must preserve `E`'s inferred `Map<String, Int>`
+    // expected type so `[b |-> 3]` emits as a map rather than a struct.
+    let source = r#"---- MODULE PrintOverrideMap ----
+EXTENDS Integers, TLC
+VARIABLE x
+E == ("a" :> 2) @@ [b |-> 3]
+Init == x = 0 /\ PrintT(<<"value", E>>)
+Next == x' = 1 - x
+===="#;
+    for optimize in [true, false] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let r = migrate_str(source, Some("INIT Init\nNEXT Next\n"), &opts).unwrap();
+        assert!(r.typecheck_errors.is_empty(), "{:?}\n{}", r.typecheck_errors, r.code);
+        let p = spock_types::load("print_override.spock", &r.code, None).unwrap();
+        let report = check(&p, &Options { workers: 1, ..Options::exact() });
+        assert!(report.unchecked.is_empty());
+        assert_eq!(report.outcome, Outcome::Ok, "{}", r.code);
+        assert_eq!((report.distinct, report.generated), (2, 3), "{}", r.code);
+    }
+}

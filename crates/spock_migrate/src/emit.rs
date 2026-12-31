@@ -13218,8 +13218,14 @@ impl<'a> Emitter<'a> {
             def.params.iter().zip(args).map(|(p, a)| (p.name.clone(), a.clone())).collect();
         let mut inner = scope.clone();
         inner.print_depth += 1;
+        let fallback_ret = (expected.is_none() && args.is_empty())
+            .then(|| self.env.ops.get(&def.name).map(|s| &s.ret))
+            .flatten()
+            .filter(|t| !matches!(t, Ty::Unknown))
+            .cloned();
+        let body_expected = expected.or(fallback_ret.as_ref());
         let body = subst_expr(&def.body, &bindings);
-        format!("({})", self.emit_expr(&body, &inner, expected))
+        format!("({})", self.emit_expr(&body, &inner, body_expected))
     }
 
     // TLC evaluates the logged value before returning the second argument
