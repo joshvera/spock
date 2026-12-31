@@ -3047,7 +3047,11 @@ fn type_from_set_expr(
                     continue;
                 }
                 for (k, t) in &mut sd.fields {
-                    if let Ty::Range { lo, hi, inclusive } = t
+                    let domain = match t {
+                        Ty::Alias(name) => env.aliases.get(name),
+                        _ => Some(&*t),
+                    };
+                    if let Some(Ty::Range { lo, hi, inclusive }) = domain
                         && let Some((_, Expr { kind: ExprKind::Int(n), .. })) =
                             values.iter().find(|(f, _)| f == k)
                         && (lo.parse::<i64>().is_ok_and(|a| *n < a)

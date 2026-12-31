@@ -59,3 +59,26 @@ Bad == pending \in Active
         }
     }
 }
+
+#[test]
+fn singleton_can_extend_a_record_field_with_a_named_range() {
+    let src = r"---- MODULE Tags ----
+EXTENDS Naturals
+VARIABLE pending
+Tags == 1..2
+Idle == [want |-> 0, up |-> TRUE]
+Frames == [want: Tags, up: BOOLEAN] \cup {Idle}
+Init == pending = Idle
+Next == pending' = [want |-> 0, up |-> FALSE]
+TypeOK == pending \in Frames
+====";
+    for optimize in [true, false] {
+        let got = run(src, "TypeOK", optimize);
+        assert!(
+            matches!(&got,Outcome::InvariantViolated {name,trace,..} if trace.len()==2&&name.starts_with("State::")),
+            "{got:?}"
+        );
+        let valid = src.replace("want |-> 0, up |-> FALSE", "want |-> 1, up |-> FALSE");
+        assert_eq!(run(&valid, "TypeOK", optimize), Outcome::Ok);
+    }
+}
