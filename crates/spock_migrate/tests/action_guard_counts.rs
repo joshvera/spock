@@ -181,3 +181,45 @@ fn existential_witnesses_inside_let_stay_choices_in_action_position() {
     guard(r"(LET S == {1, 2} IN \E i \in S: i >= x)", Some(5));
     guard(r"(LET S == {1, 2} IN (\E i \in S: i >= x) = TRUE)", Some(3));
 }
+
+#[test]
+fn action_frames_filter_successors_and_test_already_bound_values() {
+    let source = r"---- MODULE Frames ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Set == x' = 1 /\ y' = 0
+Next == \/ <<Set>>_x
+        \/ <<Set>>_y /\ 1 \div 0 = 1
+        \/ /\ x' = 1 /\ y' = 0
+           /\ IF [FALSE]_y THEN TRUE ELSE 1 \div 0 = 1
+           /\ IF <<Set>>_x THEN x = 0 ELSE x = 1
+           /\ IF [UNCHANGED x]_x THEN x = 1 ELSE x = 0
+====";
+    for optimize in [true, false] {
+        for failing in [false, true] {
+            let source =
+                if failing { source.replace("<<Set>>_y", "<<Set>>_x") } else { source.to_owned() };
+            let out = migrate_str(
+                &source,
+                Some("INIT Init\nNEXT Next\n"),
+                &MigrateOptions { optimize, ..Default::default() },
+            )
+            .unwrap();
+            assert!(out.typecheck_errors.is_empty(), "{:?}\n{}", out.typecheck_errors, out.code);
+            let p = spock_types::load("frames.spock", &out.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert!(result.unchecked.is_empty());
+            if failing {
+                assert!(
+                    matches!(result.outcome, Outcome::Error { .. }),
+                    "{result:?}\n{}",
+                    out.code
+                );
+            } else {
+                assert_eq!(result.outcome, Outcome::Ok, "{}", out.code);
+                assert_eq!((result.distinct, result.generated), (2, 4), "{}", out.code);
+            }
+        }
+    }
+}

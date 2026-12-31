@@ -4644,6 +4644,22 @@ impl<'a> Emitter<'a> {
         value
     }
 
+    // A simple view can be tested directly on the successor. A computed
+    // view may hide state reads in another operator and needs separate lowering.
+    fn frame_test(&self, view: &Expr, changed: bool) -> Option<Expr> {
+        let view = self.inline_step_action(view, 8);
+        let is_var =
+            |e: &Expr| matches!(&e.kind, ExprKind::Ident(n) if self.var_set.contains(n.as_str()));
+        if !is_var(&view) && !matches!(&view.kind, ExprKind::TupleLit(xs) if xs.iter().all(is_var))
+        {
+            return None;
+        }
+        let op = if changed { InfixOp::Neq } else { InfixOp::Eq };
+        let next = prime_state_vars(&view, &self.var_set);
+        let span = view.span;
+        Some(Expr::new(ExprKind::Infix(op, Box::new(next), Box::new(view)), span))
+    }
+
     fn emit_action_expr(&mut self, expr: &Expr, scope: &Scope) -> String {
         // Unwrap single-element ConjList/DisjList (e.g. `Next == \/ \E t \in Threads : ...`).
         if let ExprKind::DisjList(xs) | ExprKind::ConjList(xs) = &expr.kind
@@ -4658,6 +4674,19 @@ impl<'a> Emitter<'a> {
         // branch and `HCnxt -> false` in the `UNCHANGED v` branch!
         {
             let conjs = split_conjuncts(expr);
+            // <<A>>_v constructs the successor using A and then filters out
+            // stuttering steps. Do not turn an unbound prime into a choice.
+            for (i, term) in conjs.iter().enumerate() {
+                if let ExprKind::Stutter { no_stutter: true, action, vars } = &term.kind
+                    && let Some(change) = self.frame_test(vars, true)
+                    && self.complete_fair_action(&self.inline_step_action(action, 8))
+                {
+                    let mut path: Vec<_> = conjs.iter().copied().cloned().collect();
+                    path.splice(i..=i, [(**action).clone(), change]);
+                    return self
+                        .emit_action_expr(&Expr::new(ExprKind::ConjList(path), expr.span), scope);
+                }
+            }
             if let Some(sidx) = conjs
                 .iter()
                 .position(|c| matches!(&c.kind, ExprKind::Stutter { no_stutter: false, .. }))
@@ -7228,6 +7257,15 @@ impl<'a> Emitter<'a> {
                             s.replace("self.", "next.")
                         };
                         format!("{next_s} == {s}")
+                    } else if scope.in_state_method
+                        && !self.var_set.is_empty()
+                        && self.var_set.iter().all(|v| scope.primed_locals.contains_key(*v))
+                    {
+                        let Some(test) = self.frame_test(rhs, false) else {
+                            return self.unresolved_expr("computed UNCHANGED predicate".into());
+                        };
+                        let value = self.emit_expr(&test, scope, Some(&Ty::Bool));
+                        format!("({value})")
                     } else {
                         "true /* UNCHANGED */".into()
                     }
@@ -8435,6 +8473,19 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Except { base, updates } => self.emit_except(base, updates, scope, expected),
             ExprKind::ModuleRef { prefix, op } => self.emit_module_ref(prefix, op, scope, expected),
+            // Inside a predicate on a complete successor, [A]_v and
+            // <<A>>_v use short-circuit Boolean semantics, not new choices.
+            ExprKind::Stutter { no_stutter, action, vars }
+                if scope.in_state_method
+                    && !scope.in_step_prop
+                    && self.var_set.iter().all(|v| scope.primed_locals.contains_key(*v))
+                    && let Some(test) = self.frame_test(vars, *no_stutter) =>
+            {
+                let action = self.inline_step_action(action, 8);
+                let op = if *no_stutter { InfixOp::And } else { InfixOp::Or };
+                let value = self.emit_infix(&op, &action, &test, scope, Some(&Ty::Bool));
+                format!("({value})")
+            }
             ExprKind::Unsupported(txt) => {
                 self.unresolved_expr(format!("unsupported TLA+ expression {txt}"))
             }
