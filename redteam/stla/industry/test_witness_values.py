@@ -180,6 +180,46 @@ class EnumWitnessTests(unittest.TestCase):
 
 
 class ModelValueTests(unittest.TestCase):
+    def test_tagged_sets_keep_source_labels_and_payload_domains(self):
+        source = r"""---- MODULE Events ----
+Messages ==
+    [kind: {"state"}, refs: SUBSET Refs]
+    \cup [kind: {"diff"}, joins: SUBSET Refs, leaves: SUBSET Refs]
+====
+"""
+        code = """type Refs;
+
+type Messages =
+    | State { refs: Set<Refs> }
+    | Diff { joins: Set<Refs>, leaves: Set<Refs> }
+
+""" + SOURCE.replace("phase: String", "phase: Messages")
+        code = code.replace("model probe { ", "model probe {\n    type Refs = {a, b};\n    ")
+        code = code.replace("; }", ";\n}")
+        config = CONFIG + "CONSTANT Refs = {a, b}\n"
+        frames = json.loads(failure())["trace"]
+        for frame in frames:
+            frame["state"]["phase"] = {"Diff": {"joins": ["b"], "leaves": ["a"]}}
+        text = '[leaves |-> {a}, kind |-> "diff", joins |-> {b}]'
+        ref = TRACE.replace('"idle"', text).replace('"busy"', text).replace('"done"', text)
+
+        def verdict(original=source, program=code, log=ref, cfg=config):
+            return classify(12, log, 12, failure(trace=frames), code=program, config=cfg,
+                            source=original)["status"]
+
+        self.assertEqual(verdict(), "witness-match")
+        for edit in (
+            dict(original=source.replace('"diff"', '"other"')),
+            dict(original=source.replace("SUBSET Refs", "SUBSET Other")),
+            dict(original=source.replace("kind:", "type:")),
+            dict(program=code.replace("| State", "| Other")),
+            dict(log=ref.replace("kind |->", "type |->")),
+            dict(log=ref.replace('"diff"', '"state"')),
+            dict(log=ref.replace("{a}", "{b}")),
+            dict(cfg=config.replace("a, b", "a, c")),
+        ):
+            self.assertEqual(verdict(**edit), "same-failure-class-review", edit)
+
     def test_atom_union_with_zero_is_typed_and_closed(self):
         source = """---- MODULE Sample ----
 AbsentOrNode ==

@@ -661,6 +661,46 @@ class Schema:
             raise Unsupported
         return ("atom_or_zero", ("atom", atoms), ctor)
 
+    def subset_messages(self, name, arms):
+        # Some protocols use a literal kind field and sets of configured
+        # atoms. Match the source union exactly, including every payload.
+        src = _module_body(self.source)
+        if (not src or "<-" in self.config or
+                len(re.findall(rf"^{name}\s*==", src, re.MULTILINE)) != 1):
+            raise Unsupported
+        definition = re.search(
+            rf"^{name}\s*==\s*(\[[^\[\]]+\](?:\s*\\(?:cup|union)\s*\[[^\[\]]+\])+)"
+            rf"\s*(?=^(?:{IDENT}(?:\([^\n()]*\))?\s*==|----|====))", src, re.MULTILINE,
+        )
+        if not definition:
+            raise Unsupported
+        fields, variants, expected = {"kind": ("String",)}, {}, ""
+        for arm in re.split(r"\s*\\(?:cup|union)\s*", definition[1]):
+            tag, *members = arm[1:-1].split(",")
+            label = re.fullmatch(r'\s*kind\s*:\s*\{"([a-z][a-z0-9_]*)"\}\s*', tag)
+            if not label or not members or _constructor(label[1]) in variants:
+                raise Unsupported
+            ctor = _constructor(label[1])
+            payload, layout = {}, []
+            for item in members:
+                member = re.fullmatch(rf"\s*([a-z][a-z0-9_]*)\s*:\s*SUBSET\s+({IDENT})\s*", item)
+                if not member or member[1] in {"kind", "type"} or member[1] in payload:
+                    raise Unsupported
+                key, domain = member.groups()
+                atoms = self.atoms(domain)
+                if not isinstance(atoms, frozenset):
+                    raise Unsupported
+                ty = ("Set", ("atom", atoms))
+                if fields.setdefault(key, ty) != ty:
+                    raise Unsupported
+                payload[key] = ty
+                layout.append(f"{key}: Set<{domain}>")
+            variants[ctor] = (label[1], ("record", ctor, payload))
+            expected += f"    | {ctor} {{ " + ", ".join(layout) + " }\n"
+        if arms != expected:
+            raise Unsupported
+        return ("tagged", variants, ("record", name, fields), "kind")
+
     def tagged_record(self, name, arms):
         # Only a pinned parent can supply the original discriminant. Require
         # both record shapes, both literal tags and the precise payload types.
@@ -694,7 +734,7 @@ class Schema:
             variants[ctor] = (label, ("record", ctor, payload))
         if arms != expected:
             raise Unsupported
-        return ("tagged", variants, ("record", name, fields))
+        return ("tagged", variants, ("record", name, fields), "type")
 
     def record_sum(self, name, field):
         # Erase only the importer's VRecord { val: Record } wrapper, with
@@ -741,6 +781,11 @@ class Schema:
             return result
         if re.fullmatch(r"UnionVal[0-9]*", name) and "| VAtom " in definitions[0]:
             result = self.disjoint_values(definitions[0])
+            self.active.remove(name)
+            return result
+        if ("Set<" in definitions[0]
+                and re.search(rf"^{name}\s*==\s*\[\s*kind\s*:", self.source, re.MULTILINE)):
+            result = self.subset_messages(name, definitions[0])
             self.active.remove(name)
             return result
         if self.finite and self.extension:
@@ -988,7 +1033,7 @@ class PrintedValue(Reader):
                     return self.parse(variant)
             raise Unsupported
         if kind == "tagged":
-            self.names.setdefault(ty[2][1], {k: "type" if k == "kind" else k for k in ty[2][2]})
+            self.names.setdefault(ty[2][1], {k: ty[3] if k == "kind" else k for k in ty[2][2]})
             return self.parse(ty[2])
         if kind == "shapes":
             self.names.setdefault(ty[2][1], {key: key for key in ty[2][2]})
