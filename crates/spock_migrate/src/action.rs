@@ -61,7 +61,10 @@ pub(crate) fn prepare_spec(module: &mut TlaModule, cfg: &TlcConfig) -> Result<()
     if !module.variables.is_empty()
         && let Some(name) = &cfg.specification
     {
-        let spec = unpack_spec(module, cfg);
+        let (spec, issue) = unpack_spec_parts(module, cfg);
+        if let Some(reason) = issue {
+            return Err(format!("SPECIFICATION `{name}` in .cfg has {reason}"));
+        }
         if spec.next_op.is_none() && spec.next_expr.is_none() {
             return Err(format!(
                 "SPECIFICATION `{name}` in .cfg has no recognized next-state action"
@@ -154,6 +157,11 @@ fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
 
 /// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
 pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
+    unpack_spec_parts(module, cfg).0
+}
+
+// prepare_spec checks the decomposition before inference or emission uses it.
+fn unpack_spec_parts(module: &TlaModule, cfg: &TlcConfig) -> (SpecStructure, Option<&'static str>) {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
     let mut out = SpecStructure {
         init_op: cfg.init.clone(),
@@ -162,11 +170,11 @@ pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
         fairness: vec![],
     };
 
-    if let Some(spec_name) = &cfg.specification
-        && let Some(def) = defs.get(spec_name.as_str())
-    {
-        unpack_spec_expr(&def.body, &defs, &mut out);
-    }
+    let issue = cfg
+        .specification
+        .as_deref()
+        .and_then(|name| defs.get(name))
+        .and_then(|def| unpack_spec_expr(&def.body, &defs, cfg, &mut out).err());
 
     // Fallbacks if cfg didn't specify INIT/NEXT explicitly.
     if out.init_op.is_none() {
@@ -189,10 +197,27 @@ pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
             .map(|d| d.name.clone());
     }
 
-    out
+    (out, issue)
 }
 
-fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStructure) {
+fn set_next(out: &mut SpecStructure, action: &Expr) -> Result<(), &'static str> {
+    if out.next_op.is_some() || out.next_expr.is_some() {
+        return Err("multiple next-state actions");
+    }
+    if let ExprKind::Ident(n) = &action.kind {
+        out.next_op = Some(n.clone());
+    } else {
+        out.next_expr = Some(action.clone());
+    }
+    Ok(())
+}
+
+fn unpack_spec_expr(
+    expr: &Expr,
+    defs: &HashMap<&str, &OpDef>,
+    cfg: &TlcConfig,
+    out: &mut SpecStructure,
+) -> Result<(), &'static str> {
     for c in split_conjuncts(expr) {
         match &c.kind {
             ExprKind::Ident(name) => {
@@ -201,41 +226,63 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     && d.params.is_empty()
                     && contains_temporal_or_stutter(&d.body, defs, 0)
                 {
-                    unpack_spec_expr(&d.body, defs, out);
+                    unpack_spec_expr(&d.body, defs, cfg, out)?;
                 } else if out.init_op.is_none() {
                     out.init_op = Some(name.clone());
+                } else {
+                    return Err("multiple initial predicates");
                 }
             }
             ExprKind::Prefix(PrefixOp::Always, inner) => {
-                if let ExprKind::Stutter { action, .. } = &inner.kind {
-                    if let ExprKind::Ident(n) = &action.kind {
-                        out.next_op = Some(n.clone());
-                    } else {
-                        out.next_expr = Some((**action).clone());
-                    }
-                }
+                let ExprKind::Stutter { action, .. } = &inner.kind else {
+                    return Err("an unsupported boxed next-state clause");
+                };
+                set_next(out, action)?;
             }
-            ExprKind::Stutter { action, .. } => {
-                if let ExprKind::Ident(n) = &action.kind {
-                    out.next_op = Some(n.clone());
-                } else {
-                    out.next_expr = Some((**action).clone());
+            ExprKind::Stutter { action, .. } => set_next(out, action)?,
+            // A configured flag can enable a fairness obligation. It is not
+            // another predicate on the initial state (e.g. WALReclaim).
+            ExprKind::Infix(InfixOp::Implies, flag, fair)
+                if matches!(fair.kind, ExprKind::Fairness { .. }) =>
+            {
+                use crate::cfg::{AssignKind, CfgVal};
+                let enabled = match &flag.kind {
+                    ExprKind::Bool(b) => Some(*b),
+                    ExprKind::Ident(n) => cfg.constants.iter().find_map(|a| {
+                        if a.module.is_none()
+                            && a.name == *n
+                            && let AssignKind::Value(CfgVal::Bool(b)) = a.kind
+                        {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                };
+                if enabled.ok_or("an unresolved fairness condition")? {
+                    collect_fairness(fair, &mut Vec::new(), &mut out.fairness)?;
                 }
             }
             ExprKind::Fairness { .. } | ExprKind::Quant { kind: QuantKind::Forall, .. } => {
-                collect_fairness(c, &mut Vec::new(), &mut out.fairness);
+                collect_fairness(c, &mut Vec::new(), &mut out.fairness)?;
             }
-            _ => {}
+            _ => return Err("an unsupported initial or next-state clause"),
         }
     }
+    Ok(())
 }
 
 /// A nested universal adds a binder to every fairness clause below it.
 /// Conjuncts share the enclosing binders, but not each other's inner binders.
-fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<FairnessSpec>) {
+fn collect_fairness(
+    expr: &Expr,
+    binders: &mut Vec<QuantBound>,
+    out: &mut Vec<FairnessSpec>,
+) -> Result<(), &'static str> {
     // Nothing is in `{}`, so this asks for nothing, and `{}` alone has no element type to emit.
     if binders.iter().any(|b| matches!(&b.domain.kind, ExprKind::SetLit(xs) if xs.is_empty())) {
-        return;
+        return Ok(());
     }
     for clause in split_conjuncts(expr) {
         match &clause.kind {
@@ -252,12 +299,13 @@ fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<Fa
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
                 let outer = binders.len();
                 binders.extend_from_slice(bounds);
-                collect_fairness(body, binders, out);
+                collect_fairness(body, binders, out)?;
                 binders.truncate(outer);
             }
-            _ => {}
+            _ => return Err("an unsupported initial or next-state clause"),
         }
     }
+    Ok(())
 }
 
 fn contains_temporal_or_stutter(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth: usize) -> bool {
@@ -279,6 +327,11 @@ fn contains_temporal_or_stutter(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth
         ExprKind::Infix(InfixOp::And, a, b) => {
             contains_temporal_or_stutter(a, defs, depth + 1)
                 || contains_temporal_or_stutter(b, defs, depth + 1)
+        }
+        ExprKind::Infix(InfixOp::Implies, _, rhs)
+            if matches!(rhs.kind, ExprKind::Fairness { .. }) =>
+        {
+            true
         }
         ExprKind::Quant { body, .. } => contains_temporal_or_stutter(body, defs, depth + 1),
         _ => false,
