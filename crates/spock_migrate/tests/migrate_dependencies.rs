@@ -69,6 +69,20 @@ fn direct_aliases_need_a_visible_target_even_when_unused() {
 }
 
 #[test]
+fn scope_config_override_cannot_name_a_generated_definition() {
+    // TLC 2.19 exits 151: A!Val exists but A_Val is undefined in the source.
+    let files = Modules::new("generated_override");
+    files.write("ModA", "---- MODULE ModA ----\nVal == 1\nLOCAL Hidden == 1\n====");
+    files.write("Wrapper", "---- MODULE Wrapper ----\nEXTENDS Integers\nVARIABLE x\nCONSTANT C\nA == INSTANCE ModA\nInit == x = 0\nNext == UNCHANGED x\nInv == C = 1\n====");
+    fs::write(
+        files.0.join("Wrapper.cfg"),
+        "CONSTANT C <- A_Val\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    files.rejects("A_Val");
+}
+
+#[test]
 fn config_values_do_not_hide_incompatible_symbol_declarations() {
     let migrate = |declarations: &str, cfg| {
         let src = format!(

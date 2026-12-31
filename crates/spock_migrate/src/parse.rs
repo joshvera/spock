@@ -430,7 +430,15 @@ impl ModuleLoader {
             }
         }
         let mut merged = merge_extended_modules(self.graph(root)?);
-        let _ = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        let origins = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        // Flattening A!Val must not make A_Val a valid config target.
+        for entry in &cfg.constants {
+            if let crate::cfg::AssignKind::Override(target) = &entry.kind
+                && let Some(origin) = origins.get(target)
+            {
+                return Err(format!("undefined override target {target} (generated for {origin})"));
+            }
+        }
         crate::cfg_checks::apply_instance_overrides(&mut merged, cfg, &self.modules)?;
         Ok(merged)
     }
