@@ -12706,6 +12706,26 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        // A TLA+ record is a function over the original field *strings*.
+        // When the surrounding operator or state expects a map, preserve
+        // these labels rather than normalizing them into struct fields.
+        if let Some(Ty::Map(key, value)) = expected
+            && matches!(**key, Ty::Str | Ty::Enum(_))
+            && !fields.is_empty()
+        {
+            let mut seen = HashSet::new();
+            let mut pairs = Vec::with_capacity(fields.len());
+            for (label, expr) in fields {
+                if !seen.insert(label) {
+                    return self.unresolved_expr(format!("duplicate record field {label}"));
+                }
+                let key_expr = Expr::new(ExprKind::Str(label.clone()), expr.span);
+                let k = self.emit_expr(&key_expr, scope, Some(key));
+                let v = self.emit_expr(expr, scope, Some(value));
+                pairs.push(format!("{k} -> {v}"));
+            }
+            return format!("{{{}}}", pairs.join(", "));
+        }
         if let Some((te, variant)) = self.env.match_tagged_record(fields) {
             let ctor = self.env.format_ctor(&te.name, &variant.ctor_name);
             if variant.fields.is_empty() {
