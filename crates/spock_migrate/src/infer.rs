@@ -5076,6 +5076,20 @@ fn infer_expr(
                     for (_, t) in &mut sd.fields {
                         *t = solver.resolve(t);
                     }
+                    // A computed key can select any field. If all fields are
+                    // sets and their concrete element types agree, use that
+                    // common type for any empty siblings in the record.
+                    if let Some(known) = sd.fields.iter().find_map(|(_, t)| match t {
+                        Ty::Set(elem) if !ty_has_var(elem) => Some(t),
+                        _ => None,
+                    }) && sd.fields.iter().all(|(_, t)| {
+                        t == known || matches!(t, Ty::Set(elem) if matches!(**elem, Ty::Var(_)))
+                    }) {
+                        for (_, field) in &sd.fields {
+                            solver.unify(field, known);
+                        }
+                        return known.clone();
+                    }
                     sd.projected_type().unwrap_or_else(|| solver.fresh())
                 }
                 Ty::Tuple(ts) => {
