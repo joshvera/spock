@@ -24,6 +24,15 @@ fn tagged_writes_cannot_lose_the_previous_value() {
                     &MigrateOptions { optimize, ..Default::default() },
                 )
                 .unwrap();
+                if updates == "!.v = 1," {
+                    assert!(out.typecheck_errors.is_empty(), "{:?}", out.typecheck_errors);
+                    let p = spock_types::load("m.spock", &out.code, None).unwrap();
+                    let r = check(&p, &Options { workers: 1, ..Options::exact() });
+                    assert!(r.unchecked.is_empty());
+                    let expected = if allowed == "{0, 1}" { (12, 2, 2) } else { (0, 3, 5) };
+                    assert_eq!((r.outcome.exit_code(), r.distinct, r.generated), expected);
+                    continue;
+                }
                 assert!(
                     out.typecheck_errors.iter().any(|e| e.contains("repeated tagged EXCEPT field")),
                     "{:?}\n{}",

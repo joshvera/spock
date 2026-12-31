@@ -91,3 +91,29 @@ Next == x' = x",
         Ok((0, 1, 5)),
     );
 }
+
+#[test]
+fn shared_field_updates_the_active_variant() {
+    // A23 variant, TLC 2.19 rc=12.
+    verify(
+        r#"VARIABLE x
+Init == x = [type |-> "A", v |-> 0, z |-> 1]
+Next == x' = [type |-> "B", v |-> 0, w |-> 1] \/ (x.type = "B" /\ x.v = 0 /\ x' = [x EXCEPT !.v = 1])
+Inv == x.v = 0"#,
+        "INVARIANT Inv",
+        Ok((12, 3, 4)),
+    );
+}
+
+#[test]
+fn earlier_write_errors_remain_visible() {
+    // TLC 2.19 rc=255 for division by zero, Spock error exit code 150.
+    verify(
+        r#"VARIABLE x
+Init == x = [type |-> "A", v |-> 0]
+Next == (x.type = "A" /\ x.v = 0 /\ x' = [x EXCEPT !.v = 1 \div 0, !.v = 2]) \/ x' = [type |-> "B", w |-> 0]
+Inv == x.type = "A" => x.v \in {0,1}"#,
+        "INVARIANT Inv",
+        Ok((150, 1, 1)),
+    );
+}

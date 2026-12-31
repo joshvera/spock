@@ -15928,12 +15928,15 @@ impl<'a> Emitter<'a> {
         }
         let source_ty = self.guess_expr_ty(base, scope);
         let mut base_ty = expected.cloned().or_else(|| source_ty.clone());
-        // Both tagged paths rebuild the record in one pass. A repeated field
-        // would need the previous write's value for @, even across tag changes.
-        if updates.len() > 1
-            && (matches!(source_ty, Some(Ty::TaggedEnum(_)))
-                || matches!(base_ty, Some(Ty::TaggedEnum(_))))
-        {
+        // Sequential field updates preserve @ but cannot change the variant.
+        let writes_tag = |ty: Option<&Ty>| {
+            let Some(Ty::TaggedEnum(name)) = ty else { return false };
+            let Some(te) = self.env.tagged_enums.get(name) else { return false };
+            updates
+                .iter()
+                .any(|u| matches!(u.path.as_slice(), [ExceptStep::Field(f)] if *f == te.tag_field))
+        };
+        if updates.len() > 1 && (writes_tag(source_ty.as_ref()) || writes_tag(base_ty.as_ref())) {
             let mut fields = HashSet::new();
             for update in updates {
                 if let [ExceptStep::Field(field)] = update.path.as_slice()
@@ -16105,10 +16108,17 @@ impl<'a> Emitter<'a> {
                     _ => None,
                 })
                 .collect();
-            if let Some(v) = te
-                .variants
-                .iter()
-                .find(|v| upd_map.keys().all(|uf| v.fields.iter().any(|(k, _)| k == uf)))
+            // Repeated writes must see the previous result. Shared fields
+            // need the per-variant match emitted by apply_except_path.
+            if upd_map.len() == updates.len()
+                && upd_map.keys().all(|key| {
+                    te.variants.iter().filter(|v| v.fields.iter().any(|(f, _)| f == key)).count()
+                        == 1
+                })
+                && let Some(v) = te
+                    .variants
+                    .iter()
+                    .find(|v| upd_map.keys().all(|uf| v.fields.iter().any(|(k, _)| k == uf)))
             {
                 let fq = self.env.format_ctor(&te.name, &v.ctor_name);
                 let pat_fields: Vec<String> = v.fields.iter().map(|(k, _)| to_snake(k)).collect();
