@@ -3150,6 +3150,31 @@ fn type_from_set_expr(
             solver.fresh()
         }
         ExprKind::SetLit(items) => {
+            // A singleton product can carry nested records whose declarations
+            // must exist before we emit its containing record set. Restrict
+            // constant inference to closed literals, never operator calls.
+            fn ground(e: &Expr) -> bool {
+                match &e.kind {
+                    ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
+                    ExprKind::TupleLit(xs) => xs.iter().all(ground),
+                    ExprKind::RecordLit(fs) => !fs.is_empty() && fs.iter().all(|(_, v)| ground(v)),
+                    _ => false,
+                }
+            }
+            if let [value] = items.as_slice()
+                && matches!(&value.kind, ExprKind::TupleLit(_) | ExprKind::RecordLit(_))
+                && ground(value)
+            {
+                return infer_expr(
+                    value,
+                    &mut HashMap::new(),
+                    defs,
+                    &HashMap::new(),
+                    &HashSet::new(),
+                    env,
+                    solver,
+                );
+            }
             if let Some(strs) = extract_string_set(expr, defs) {
                 if (!solver.string_enums && strs.len() > 1) || solver.splits_string_sequence(&strs)
                 {
