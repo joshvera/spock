@@ -1,6 +1,7 @@
 //! Idiomatic, optimizing Spock code emitter with formatting and type-check validation.
 
 mod enabled;
+mod fixed_function;
 mod guard_order;
 mod model_types;
 
@@ -7574,6 +7575,11 @@ impl<'a> Emitter<'a> {
                 format!("{{ {b} for {bs} }}")
             }
             ExprKind::FuncLit { bounds, body } => {
+                if let Some(ty) = expected
+                    && let Some(value) = self.fixed_function(bounds, body, ty)
+                {
+                    return self.emit_expr(&value, scope, expected);
+                }
                 // Keep the declared domain. Replacing this comprehension with
                 // f.update(k, v) can insert k or retain keys that are outside it.
                 let v_exp = match expected {
