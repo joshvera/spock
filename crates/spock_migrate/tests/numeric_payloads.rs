@@ -229,3 +229,20 @@ Bad == Valid(log,0) /\ i # 1
     run(tla, "INVARIANT Good\n", 2, false);
     run(tla, "INVARIANT Bad\n", 0, true);
 }
+
+#[test]
+fn out_of_range_singletons_do_not_duplicate_the_record_domain() {
+    let src = r#"---- MODULE Election ----
+EXTENDS Naturals
+VARIABLES origin, seen
+Genesis == [ep |-> 0, tag |-> "genesis"]
+Points == {Genesis} \cup [ep: 1..2, tag: {"branch", "tip"}]
+TypeOK == origin \in Points /\ seen \subseteq Points
+Init == origin = Genesis /\ seen = {Genesis}
+Next == \E p \in Points: origin' = p /\ seen' = {p}
+Good == origin \in Points /\ seen \subseteq Points /\ origin \in seen
+Bad == origin.ep < 2
+===="#;
+    run(src, "INVARIANT Good\n", 5, false);
+    run(src, "INVARIANT Bad\n", 0, true);
+}

@@ -470,7 +470,7 @@ struct Solver {
     signed_args: HashMap<String, HashSet<usize>>,
     /// Records inferred from literal expressions have no declared field domains.
     literal_structs: HashSet<String>,
-    /// An EXCEPT can replace a field with a value outside its generator.
+    /// A union sentinel or EXCEPT can introduce a field outside its generator.
     updated_fields: HashMap<String, HashSet<String>>,
     /// Value at the innermost EXCEPT update path, visible as `@` on its RHS.
     previous_value: Option<Ty>,
@@ -3077,16 +3077,16 @@ fn type_from_set_expr(
                     _ => item,
                 };
                 let ExprKind::RecordLit(values) = &item.kind else { continue };
-                let Some(sd) = env.structs.get_mut(sn) else { continue };
+                let Some(sd) = env.structs.get(sn) else { continue };
                 if sd.fields.len() != values.len()
                     || !sd.fields.iter().all(|(k, _)| values.iter().any(|(f, _)| k == f))
                 {
                     continue;
                 }
-                for (k, t) in &mut sd.fields {
+                for (k, t) in &sd.fields {
                     let domain = match t {
                         Ty::Alias(name) => env.aliases.get(name),
-                        _ => Some(&*t),
+                        _ => Some(t),
                     };
                     if let Some(Ty::Range { lo, hi, inclusive }) = domain
                         && let Some((_, Expr { kind: ExprKind::Int(n), .. })) =
@@ -3094,7 +3094,10 @@ fn type_from_set_expr(
                         && (lo.parse::<i64>().is_ok_and(|a| *n < a)
                             || hi.parse::<i64>().is_ok_and(|b| *n > b || (!*inclusive && *n == b)))
                     {
-                        *t = Ty::Int;
+                        // Widen after the last record-domain match. Mutating
+                        // the definition now would create a fresh struct on
+                        // every use of the same narrow generator.
+                        solver.updated_fields.entry(sn.clone()).or_default().insert(k.clone());
                     }
                 }
             }
