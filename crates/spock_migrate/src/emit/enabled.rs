@@ -25,6 +25,15 @@ impl Scope {
 
 impl Emitter<'_> {
     pub(super) fn explicit_enabled(&mut self, action: &Expr, scope: &Scope) -> String {
+        self.enabled_in_instance(action, scope, &[])
+    }
+
+    pub(super) fn enabled_in_instance(
+        &mut self,
+        action: &Expr,
+        scope: &Scope,
+        shadowed: &[String],
+    ) -> String {
         let mut inner = scope.clone();
         inner.primed_locals.clear();
         // A LET that refers to the outer n' is call-by-name. Its prior
@@ -36,7 +45,7 @@ impl Emitter<'_> {
         };
         inner.in_step_prop = false;
         inner.in_init = false;
-        let mut search = Search { emitter: self, remaining: 4096 };
+        let mut search = Search { emitter: self, shadowed, remaining: 4096 };
         match search.visit(vec![Goal::Action(action)], &inner, 0) {
             Ok(test) => format!("({test})"),
             Err(reason) => search.emitter.unresolved_expr(format!("ENABLED: {reason}")),
@@ -52,11 +61,24 @@ enum Goal<'a> {
 
 struct Search<'e, 'a> {
     emitter: &'e mut Emitter<'a>,
+    shadowed: &'e [String],
     // Avoid exponential output from nested choices and recursive action calls.
     remaining: usize,
 }
 
-impl Search<'_, '_> {
+impl<'a> Search<'_, 'a> {
+    // In the imported module, a shadowed name still designates a variable
+    // for both UNCHANGED and the non-stuttering projection.
+    fn witness_view<'e>(&self, vars: &'e Expr, scope: &Scope) -> &'e Expr
+    where
+        'a: 'e,
+    {
+        match &vars.kind {
+            ExprKind::Ident(n) if self.shadowed.contains(n) => vars,
+            _ => self.emitter.view_expr(vars, scope),
+        }
+    }
+
     // A use of an unbound prime is undefined only on paths that reach it.
     // A choice with no witness has the field's type and fails at the use
     // site, including inside a short-circuited predicate or conditional RHS.
@@ -72,7 +94,7 @@ impl Search<'_, '_> {
             if scope.primed_locals.contains_key(&name) {
                 continue;
             }
-            if name.starts_with(crate::parse::INSTANCE_WITNESS) {
+            if self.shadowed.contains(&name) || name.starts_with(crate::parse::INSTANCE_WITNESS) {
                 return Err(format!("unbound INSTANCE witness {name}"));
             }
             if self.emitter.var_set.contains(name.as_str()) {
@@ -116,7 +138,11 @@ impl Search<'_, '_> {
                 // Compare whole views after binding the candidate successor.
                 // A change in the first component must not hide a fault in
                 // another. Use the same type hints as the taken-edge check.
-                let target = prime_state_vars(view, &self.emitter.var_set);
+                let mut vars = std::borrow::Cow::Borrowed(&self.emitter.var_set);
+                if !self.shadowed.is_empty() {
+                    vars.to_mut().extend(self.shadowed.iter().map(String::as_str));
+                }
+                let target = prime_state_vars(view, &vars);
                 let target_scope = self.read_scope(&target, scope)?;
                 let next = self.emitter.emit_view(&target, &target_scope);
                 let current = self.emitter.emit_view(view, scope);
@@ -273,7 +299,7 @@ impl Search<'_, '_> {
                 return Ok(format!("({branches}{{ {last} }})"));
             }
             ExprKind::Prefix(PrefixOp::Unchanged, vars) => {
-                let view = self.emitter.view_expr(vars, scope);
+                let view = self.witness_view(vars, scope);
                 let mut stack = vec![view];
                 let mut bindings = Vec::new();
                 while let Some(part) = stack.pop() {
@@ -296,7 +322,7 @@ impl Search<'_, '_> {
             ExprKind::Stutter { action, vars, no_stutter } => {
                 if *no_stutter {
                     let mut todo = todo;
-                    todo.push(Goal::Changed(self.emitter.view_expr(vars, scope)));
+                    todo.push(Goal::Changed(self.witness_view(vars, scope)));
                     todo.push(Goal::Action(action));
                     return self.visit(todo, scope, depth);
                 }
@@ -312,6 +338,7 @@ impl Search<'_, '_> {
                 if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
                     && let ExprKind::Ident(name) = &inner.kind
                     && (self.emitter.var_set.contains(name.as_str())
+                        || self.shadowed.contains(name)
                         || name.starts_with(crate::parse::INSTANCE_WITNESS))
                     && !scope.primed_locals.contains_key(name) =>
             {

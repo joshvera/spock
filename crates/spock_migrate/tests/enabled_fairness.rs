@@ -95,3 +95,54 @@ fn exact_enabled_evaluates_faulting_constant_subscript_before_changes() {
         }
     }
 }
+
+#[test]
+fn unaliased_instance_without_with_records_its_own_variables() {
+    // `Low`'s `VARIABLE s` is shadowed by `s == x + y` in `R`; `Fair` must not be treated as
+    // native outer fairness over `{x, y}` when `Step` leaves `s'` unconstrained.
+    let source = |step: &str, fair: &str| {
+        format!(
+            "---- MODULE R ----\nEXTENDS Integers\n\
+         ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES x, y, s\n\
+         Step == {step}\nFair == {fair}(Step)\n====\n\
+         VARIABLES x, y\ns == x + y\nINSTANCE Low\nvars == <<x, y>>\n\
+         Init == x = 0 /\\ y = 0\nNext == y' = 1 - y /\\ x' = x\n\
+         Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\nLive == Fair\n====\n"
+        )
+    };
+    let refused = source(r"x' = x /\ y' = y", "WF_<<x, y, s>>");
+    for optimize in [false, true] {
+        let opts = MigrateOptions { optimize, ..Default::default() };
+        let m = migrate_str(&refused, Some(LIVE_CFG), &opts).unwrap();
+        assert!(
+            m.typecheck_errors.iter().any(|e| e.contains("unbound INSTANCE witness s")),
+            "optimize={optimize}: {:?}\n{}",
+            m.typecheck_errors,
+            m.code
+        );
+    }
+
+    // When `Low`'s `Step` assigns `s' = s + 2`, `Low`'s `ENABLED` treats `s'` as independent of
+    // `x', y'`, so `Fair` is violated (while an outer fairness in `R` still uses `R`'s variables).
+    let view = "WF_<<x, y, s>>";
+    for (step, fair, expected) in [
+        (r"x' = (x + 1) % 3 /\ y' = y /\ s' = s + 2", view, Tlc::Liveness),
+        (r"x' = x /\ y' = y /\ s' = s + 2", "WF_s", Tlc::Liveness),
+        (r"x' = x /\ y' = y /\ s' = s + 2", "SF_s", Tlc::Liveness),
+        (r"x' = x /\ y' = y /\ s' = s", view, Tlc::Ok(2)),
+        (r"x' = x /\ y' = y /\ UNCHANGED s", view, Tlc::Ok(2)),
+        (r"FALSE /\ x' = x /\ y' = y /\ s' = s + 2", view, Tlc::Ok(2)),
+        (r"x' = x /\ y' = 1 - y /\ s' = x + (1 - y)", view, Tlc::Ok(2)),
+        (r"x' = x /\ y' = y", "WF_y", Tlc::Ok(2)),
+    ] {
+        assert_ends_as_tlc(&format!("{fair}({step})"), &source(step, fair), expected);
+    }
+
+    let outer_ok = "---- MODULE R ----\nEXTENDS Integers\n\
+         ---- MODULE Low ----\nEXTENDS Integers\nVARIABLES x, y, s\n\
+         Step == x' = x /\\ y' = y\n====\n\
+         VARIABLES x, y\ns == x + y\nINSTANCE Low\nvars == <<x, y>>\n\
+         Init == x = 0 /\\ y = 0\nNext == y' = 1 - y /\\ x' = x\n\
+         Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\nLive == WF_y(Next)\n====\n";
+    assert_ends_as_tlc("outer fairness unaffected", outer_ok, Tlc::Ok(2));
+}

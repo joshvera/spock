@@ -443,9 +443,30 @@ impl ModuleLoader {
             .iter()
             .filter(|i| i.alias.is_none() && i.substitutions.is_empty() && i.params.is_empty())
             .map(|i| &i.module);
-        for name in module.extends.iter().chain(instances) {
+        for name in &module.extends {
             if !is_stdlib_module(name) {
                 self.visit(name, active, done, ordered)?;
+            }
+        }
+        for name in instances {
+            if is_stdlib_module(name) {
+                continue;
+            }
+            let start = ordered.len();
+            self.visit(name, active, done, ordered)?;
+            // An unaliased INSTANCE implicitly substitutes matching outer
+            // definitions. Record this before merging drops the VARIABLEs.
+            let imported = &mut ordered[start..];
+            let names: Vec<_> = imported
+                .iter()
+                .flat_map(|m| &m.variables)
+                .filter(|v| module.defs.iter().any(|d| d.name == **v))
+                .cloned()
+                .collect();
+            if !names.is_empty() {
+                for d in imported.iter_mut().flat_map(|m| &mut m.defs) {
+                    d.body = mark_instance_fairness(&d.body, &names);
+                }
             }
         }
         active.remove(id);
@@ -453,6 +474,14 @@ impl ModuleLoader {
         ordered.push(module.clone());
         Ok(())
     }
+}
+
+fn mark_instance_fairness(expr: &Expr, names: &[String]) -> Expr {
+    let mut marked = map_expr_children(expr, &|child| mark_instance_fairness(child, names));
+    if let ExprKind::Fairness { shadowed, .. } = &mut marked.kind {
+        shadowed.extend_from_slice(names);
+    }
+    marked
 }
 
 /// Merge a dependency-ordered list of modules (e.g., `[Paxos, MCPaxos]`) into a single effective
@@ -2564,8 +2593,9 @@ pub(super) fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mu
             action: Box::new(f(action)),
             vars: Box::new(f(vars)),
         },
-        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+        ExprKind::Fairness { strong, vars, action, shadowed } => ExprKind::Fairness {
             strong: *strong,
+            shadowed: shadowed.clone(),
             vars: Box::new(f(vars)),
             action: Box::new(f(action)),
         },
@@ -4041,6 +4071,7 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
                 Expr::new(
                     ExprKind::Fairness {
                         strong,
+                        shadowed: Vec::new(),
                         vars: Box::new(lower_expr(kids[0], src)),
                         action: Box::new(lower_expr(kids[1], src)),
                     },

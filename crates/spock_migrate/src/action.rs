@@ -20,6 +20,7 @@ pub struct SpecStructure {
 #[derive(Clone, Debug)]
 pub struct FairnessSpec {
     pub strong: bool,
+    pub shadowed: Vec<String>,
     pub vars: Expr,
     pub action: Expr,
     pub binders: Vec<QuantBound>,
@@ -232,8 +233,9 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
 fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<FairnessSpec>) {
     for clause in split_conjuncts(expr) {
         match &clause.kind {
-            ExprKind::Fairness { strong, vars, action } => out.push(FairnessSpec {
+            ExprKind::Fairness { strong, vars, action, shadowed } => out.push(FairnessSpec {
                 strong: *strong,
+                shadowed: shadowed.clone(),
                 vars: (**vars).clone(),
                 action: (**action).clone(),
                 binders: binders.clone(),
@@ -796,8 +798,9 @@ fn subst_expr_inner(
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
         },
-        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+        ExprKind::Fairness { strong, vars, action, shadowed } => ExprKind::Fairness {
             strong: *strong,
+            shadowed: shadowed.clone(),
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
         },

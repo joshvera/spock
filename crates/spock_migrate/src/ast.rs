@@ -258,6 +258,9 @@ pub enum ExprKind {
     PrevFuncVal,
     Fairness {
         strong: bool,
+        /// Imported VARIABLEs resolved to outer operators. Only ENABLED
+        /// quantifies their successors independently of the outer state.
+        shadowed: Vec<String>,
         vars: Box<Expr>,
         action: Box<Expr>,
     },
