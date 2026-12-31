@@ -5996,8 +5996,15 @@ impl<'a> Emitter<'a> {
             }
             let mut hoisted_guards = Vec::new();
             let mut inner_conjs = Vec::new();
-            for c in flat {
+            for (position, c) in flat.into_iter().enumerate() {
                 if !is_action_expr(&c, self.env) {
+                    // Leading guards must run before entering an existential
+                    // action. Otherwise a disabled branch can demand an invalid
+                    // projection or index while constructing the successor.
+                    if position < ex_idx && inner_conjs.is_empty() {
+                        hoisted_guards.push(c);
+                        continue;
+                    }
                     let mut frees = HashSet::new();
                     free_idents(&c, &mut frees);
                     if self.opts.optimize && frees.is_disjoint(&bound_names) {
