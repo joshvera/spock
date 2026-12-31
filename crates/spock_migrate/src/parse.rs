@@ -269,7 +269,7 @@ pub(crate) fn resolve_source(
         let mut module = merge_extended_modules(modules.graph(&root)?);
         inline_higher_order_ops(&mut module);
         inline_let_op_defs(&mut module);
-        hoist_recursive_functions(&mut module, false);
+        hoist_recursive_functions(&mut module, true);
         return Ok(module);
     }
     modules.expanded(&root, cfg)

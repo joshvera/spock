@@ -1566,7 +1566,8 @@ impl<'a> Emitter<'a> {
         let defs_owned = self.defs_owned();
         // TypeOK can disappear as a predicate but still supply the domains
         // enumerated by Init. Keep helpers used by those expanded bindings.
-        if pre_skipped.iter().any(|name| is_type_invariant_name(name))
+        if (pre_skipped.iter().any(|name| is_type_invariant_name(name))
+            || !self.type_invariant_refs.is_empty())
             && let Some(init) = self.spec.init_op.as_deref().and_then(|n| self.defs.get(n))
         {
             let mut conjuncts = Vec::new();
@@ -3649,6 +3650,44 @@ impl<'a> Emitter<'a> {
                         replace_standalone_self(
                             &self.enabled_in_instance(&changing, &scope, shadowed),
                         )
+                    } else if direct
+                        && tscope.temporal_vars.is_empty()
+                        && self.is_step_pred_expr(&expanded)
+                        && let Some(unsaid) = {
+                            let mut view_vars = HashSet::new();
+                            free_idents(view, &mut view_vars);
+                            let mut unsaid: Vec<&str> = view_vars
+                                .iter()
+                                .filter(|v| {
+                                    self.var_set.contains(v.as_str())
+                                        && !scope.locals.contains_key(v.as_str())
+                                        && !Self::binds_field(&expanded, v)
+                                })
+                                .map(String::as_str)
+                                .collect();
+                            unsaid.sort_unstable();
+                            let tuple_has_bound_var = match &view.kind {
+                                ExprKind::TupleLit(items) if !items.is_empty() => {
+                                    items.iter().all(|it| {
+                                        matches!(&it.kind, ExprKind::Ident(n)
+                                            if self.var_set.contains(n.as_str())
+                                                && !scope.locals.contains_key(n))
+                                            || self.constant_fair_view(it, tscope)
+                                    }) && items.iter().any(|it| {
+                                        matches!(&it.kind, ExprKind::Ident(n)
+                                            if self.var_set.contains(n.as_str())
+                                                && !scope.locals.contains_key(n)
+                                                && Self::binds_field(&expanded, n))
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if tuple_has_bound_var { None } else { unsaid.first().copied() }
+                        }
+                    {
+                        self.unresolved_expr(format!(
+                            "unsupported fairness in a property: its action leaves `{unsaid}` unsaid"
+                        ))
                     } else {
                         self.emit_enabled_body(&expanded, &scope, true)
                     };
@@ -8176,7 +8215,14 @@ impl<'a> Emitter<'a> {
                     && !(matches!(expr.kind, ExprKind::NatSet)
                         && self.finite_nat_set().is_some()) =>
             {
-                self.unresolved_expr("cannot evaluate an infinite set as a Print argument".into())
+                let set_name = match expr.kind {
+                    ExprKind::NatSet => "Nat",
+                    ExprKind::IntSet => "Int",
+                    _ => "STRING",
+                };
+                self.unresolved_expr(format!(
+                    "cannot evaluate infinite set {set_name} as a Print argument"
+                ))
             }
             ExprKind::BoolSet => "{true, false}".into(),
             ExprKind::NatSet => {

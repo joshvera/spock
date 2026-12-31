@@ -1506,6 +1506,7 @@ fn infer_layout(
             && is_type_invariant_name(&def.name)
             && !checked_invs.inv_ops.contains(&def.name)
         {
+            solver.unchecked_record_hint = true;
             extract_typeok_constraints(
                 &def.body,
                 Some(ignored),
