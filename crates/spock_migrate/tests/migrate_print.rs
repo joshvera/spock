@@ -1055,40 +1055,40 @@ Inv == T_Assert(FALSE, "e") /\ T!Assert(FALSE, "e")
         res.code
     );
 
-    // Reverse collision: synthesized `M_Val` (or `I_Val`) must not replace or be replaced by a
-    // user-written operator, state variable, or LET binding of the same name.
-    for (name, expected_ok, src) in [
+    // Reverse and cross-origin collisions: any synthesized `{alias}_{name}` colliding with a
+    // declared definition, variable, constant, parameter, bound variable, LET binding, or another
+    // synthesized name of different origin (`A!B_Val` vs `A!B!Val`, `A!B!Val` vs `A_B!Val`, etc.)
+    // must be refused with an error naming both.
+    std::fs::write(
+        dir.join("WrapCollide.tla"),
+        "---- MODULE WrapCollide ----\nEXTENDS Integers\nB_Val == 99\nB == INSTANCE ModA\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("WrapClean.tla"),
+        "---- MODULE WrapClean ----\nEXTENDS Integers\nB == INSTANCE ModA\n====\n",
+    )
+    .unwrap();
+    for (name, must_name_a, must_name_b, src) in [
         (
-            "TopLevelCollisionOk",
-            true,
-            r#"---- MODULE TopLevelCollisionOk ----
+            "TopLevelCollision",
+            "M!Val",
+            "definition M_Val",
+            r#"---- MODULE TopLevelCollision ----
 EXTENDS Integers
 M == INSTANCE ModA
 M_Val == 999
 VARIABLE x
 Init == x = 0
 Next == UNCHANGED x
-Inv == M_Val = 999 /\ M!Val = 1 /\ M!Double = 2
-====
-"#,
-        ),
-        (
-            "TopLevelCollisionWrongExpect",
-            false,
-            r#"---- MODULE TopLevelCollisionWrongExpect ----
-EXTENDS Integers
-M == INSTANCE ModA
-M_Val == 999
-VARIABLE x
-Init == x = 0
-Next == UNCHANGED x
-Inv == M_Val = 999 /\ M!Val = 999
+Inv == M_Val = 999 /\ M!Val = 1
 ====
 "#,
         ),
         (
             "LetInstThenUserMVal",
-            true,
+            "M!Val",
+            "LET M_Val",
             r#"---- MODULE LetInstThenUserMVal ----
 EXTENDS Integers
 VARIABLE x
@@ -1096,13 +1096,14 @@ Init == x = 0
 Next == UNCHANGED x
 Inv == LET M == INSTANCE ModA
            M_Val == 999
-       IN M_Val = 999 /\ M!Val = 1 /\ M!Double = 2
+       IN M_Val = 999 /\ M!Val = 1
 ====
 "#,
         ),
         (
             "LetUserMValThenInst",
-            true,
+            "M!Val",
+            "LET M_Val",
             r#"---- MODULE LetUserMValThenInst ----
 EXTENDS Integers
 VARIABLE x
@@ -1116,7 +1117,8 @@ Inv == LET M_Val == 999
         ),
         (
             "TopUserMValWithLetInst",
-            true,
+            "M!Val",
+            "definition M_Val",
             r#"---- MODULE TopUserMValWithLetInst ----
 EXTENDS Integers
 M_Val == 999
@@ -1129,7 +1131,8 @@ Inv == LET M == INSTANCE ModA IN M_Val = 999 /\ M!Val = 1
         ),
         (
             "VarNamedMVal",
-            true,
+            "M!Val",
+            "variable M_Val",
             r#"---- MODULE VarNamedMVal ----
 EXTENDS Integers
 M == INSTANCE ModA
@@ -1141,8 +1144,22 @@ Inv == M_Val = 999 /\ M!Val = 1
 "#,
         ),
         (
+            "BoundVarNamedMVal",
+            "M!Val",
+            "bound variable M_Val",
+            r#"---- MODULE BoundVarNamedMVal ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \A M_Val \in {999} : LET M == INSTANCE ModA IN M_Val = 999 /\ M!Val = 1
+====
+"#,
+        ),
+        (
             "UnaliasedSubWithInnerAliasCollision",
-            true,
+            "I!Val",
+            "definition I_Val",
             r#"---- MODULE UnaliasedSubWithInnerAliasCollision ----
 EXTENDS Integers
 I_Val == 999
@@ -1154,30 +1171,44 @@ Inv == I_Val = 999 /\ I!Val = 1 /\ Check
 ====
 "#,
         ),
+        (
+            "N01NestedWrapCollide",
+            "B!Val",
+            "definition B_Val",
+            r#"---- MODULE N01NestedWrapCollide ----
+EXTENDS Integers
+A == INSTANCE WrapCollide
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == A!B!Val = 99
+====
+"#,
+        ),
+        (
+            "CrossOriginABVal",
+            "A_B!Val",
+            "A!B_Val",
+            r#"---- MODULE CrossOriginABVal ----
+EXTENDS Integers
+A == INSTANCE WrapClean
+A_B == INSTANCE ModA
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == A!B!Val = 1 /\ A_B!Val = 1
+====
+"#,
+        ),
     ] {
         let p = dir.join(format!("{name}.tla"));
         std::fs::write(&p, src).unwrap();
-        let res =
-            spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default()).unwrap();
+        let err = spock_migrate::migrate_file(&p, Some(&cfg_path), &MigrateOptions::default())
+            .expect_err(&format!("{name}: expected expanded-name collision refusal"));
         assert!(
-            res.typecheck_errors.is_empty(),
-            "{name}: unexpected errors {:?}\n{}",
-            res.typecheck_errors,
-            res.code
+            err.contains(must_name_a) && err.contains(must_name_b),
+            "{name}: expected error naming `{must_name_a}` and `{must_name_b}`, got: {err}"
         );
-        let prog = spock_types::load(&format!("{name}.spock"), &res.code, None)
-            .unwrap_or_else(|d| panic!("{name}: {d:?}\n{}", res.code));
-        let rep = check(&prog, &Options { workers: 1, ..Options::exact() });
-        if expected_ok {
-            assert_eq!(rep.outcome, Outcome::Ok, "{name}: {rep:?}\n{}", res.code);
-            assert_eq!(rep.distinct, 1, "{name}");
-        } else {
-            assert!(
-                matches!(rep.outcome, Outcome::InvariantViolated { .. }),
-                "{name}: expected InvariantViolated, got {rep:?}\n{}",
-                res.code
-            );
-        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

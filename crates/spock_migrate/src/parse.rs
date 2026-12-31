@@ -354,7 +354,7 @@ impl ModuleLoader {
 
     fn expanded(&self, root: &str) -> Result<TlaModule, String> {
         let mut merged = merge_extended_modules(self.graph(root)?);
-        let _ = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
         Ok(merged)
     }
 
@@ -868,25 +868,18 @@ fn collect_let_instance_modules(expr: &Expr, out: &mut Vec<(String, bool)>) {
     });
 }
 
-struct LoadedInstanceModule {
-    module: TlaModule,
-    alias_renames: HashMap<(String, String), String>,
-    param_inst_renames: HashMap<(String, String), String>,
-}
-
 fn load_instance_module(
     inst_module: &str,
     loader: &ModuleLoader,
     visited: &mut HashSet<String>,
-) -> Result<LoadedInstanceModule, String> {
+) -> Result<TlaModule, String> {
     if !visited.insert(inst_module.to_string()) {
         return Err(format!("cyclic INSTANCE of {inst_module}"));
     }
     let mut sub = merge_extended_modules(loader.graph(inst_module)?);
-    let (alias_renames, param_inst_renames) =
-        expand_aliased_instances_rec(&mut sub, loader, visited)?;
+    expand_aliased_instances_rec(&mut sub, loader, visited)?;
     visited.remove(inst_module);
-    Ok(LoadedInstanceModule { module: sub, alias_renames, param_inst_renames })
+    Ok(sub)
 }
 
 struct ExpandedInstance {
@@ -897,160 +890,182 @@ struct ExpandedInstance {
     alias_expr_renames: HashMap<(String, String), Expr>,
 }
 
-fn collect_all_expr_names(expr: &Expr, out: &mut HashSet<String>) {
-    match &expr.kind {
-        ExprKind::Ident(n) => {
-            out.insert(n.clone());
-            return;
+/// Record a name introduced by `INSTANCE` expansion (such as `M_Val` from `M!Val`) and refuse the
+/// module if that name is already declared in scope with a different origin.
+fn register_expanded_name(
+    declared: &mut HashMap<String, String>,
+    name: &str,
+    origin: String,
+) -> Result<(), String> {
+    if let Some(existing) = declared.get(name) {
+        if existing != &origin {
+            return Err(format!(
+                "INSTANCE expansion name `{name}` ({origin}) collides with `{name}` ({existing})"
+            ));
         }
+        return Ok(());
+    }
+    declared.insert(name.to_string(), origin);
+    Ok(())
+}
+
+fn collect_expr_declared_names(expr: &Expr, out: &mut HashMap<String, String>) {
+    match &expr.kind {
         ExprKind::Let { defs, body } => {
             for d in defs {
                 if !d.name.starts_with(LET_INSTANCE_PREFIX) {
-                    out.insert(d.name.clone());
+                    out.entry(d.name.clone()).or_insert_with(|| format!("LET {}", d.name));
                 }
                 for p in &d.params {
-                    out.insert(p.name.clone());
+                    out.entry(p.name.clone())
+                        .or_insert_with(|| format!("LET parameter {}", p.name));
                 }
-                collect_all_expr_names(&d.body, out);
+                collect_expr_declared_names(&d.body, out);
             }
-            collect_all_expr_names(body, out);
+            collect_expr_declared_names(body, out);
             return;
         }
         ExprKind::Quant { bounds, body, .. }
         | ExprKind::SetMap { expr: body, bounds }
         | ExprKind::FuncLit { bounds, body } => {
             for b in bounds {
-                collect_all_expr_names(&b.domain, out);
+                collect_expr_declared_names(&b.domain, out);
                 for pat in &b.pats {
                     for name in pat.names() {
-                        out.insert(name.to_string());
+                        out.entry(name.to_string())
+                            .or_insert_with(|| format!("bound variable {name}"));
                     }
                 }
             }
-            collect_all_expr_names(body, out);
+            collect_expr_declared_names(body, out);
             return;
         }
         ExprKind::SetFilter { bound, filter } => {
-            collect_all_expr_names(&bound.domain, out);
+            collect_expr_declared_names(&bound.domain, out);
             for pat in &bound.pats {
                 for name in pat.names() {
-                    out.insert(name.to_string());
+                    out.entry(name.to_string()).or_insert_with(|| format!("bound variable {name}"));
                 }
             }
-            collect_all_expr_names(filter, out);
+            collect_expr_declared_names(filter, out);
             return;
         }
         ExprKind::UnboundedQuant { vars, body, .. }
         | ExprKind::TemporalQuant { vars, body, .. } => {
             for v in vars {
-                out.insert(v.clone());
+                out.entry(v.clone()).or_insert_with(|| format!("bound variable {v}"));
             }
-            collect_all_expr_names(body, out);
+            collect_expr_declared_names(body, out);
             return;
         }
         ExprKind::Choose { pat, domain, body } => {
             if let Some(dom) = domain {
-                collect_all_expr_names(dom, out);
+                collect_expr_declared_names(dom, out);
             }
             for name in pat.names() {
-                out.insert(name.to_string());
+                out.entry(name.to_string()).or_insert_with(|| format!("bound variable {name}"));
             }
-            collect_all_expr_names(body, out);
+            collect_expr_declared_names(body, out);
             return;
         }
         ExprKind::Lambda { params, body } => {
             for p in params {
-                out.insert(p.clone());
+                out.entry(p.clone()).or_insert_with(|| format!("LAMBDA parameter {p}"));
             }
-            collect_all_expr_names(body, out);
-            return;
-        }
-        ExprKind::ModuleRef { prefix, op } => {
-            for part in prefix {
-                out.insert(part.clone());
-            }
-            collect_all_expr_names(op, out);
+            collect_expr_declared_names(body, out);
             return;
         }
         _ => {}
     }
     let _ = map_expr_children_mut(expr, &mut |c| {
-        collect_all_expr_names(c, out);
+        collect_expr_declared_names(c, out);
         Expr::new(ExprKind::Bool(false), c.span)
     });
 }
 
-fn collect_module_names(module: &TlaModule) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn collect_top_declared_names(module: &TlaModule) -> HashMap<String, String> {
+    let mut out = HashMap::new();
     for c in &module.constants {
-        out.insert(c.name.clone());
+        out.entry(c.name.clone()).or_insert_with(|| format!("constant {}", c.name));
     }
     for v in &module.variables {
-        out.insert(v.clone());
+        out.entry(v.clone()).or_insert_with(|| format!("variable {v}"));
     }
     for inst in &module.instances {
         if let Some(alias) = &inst.alias {
-            out.insert(alias.clone());
-        }
-        for p in &inst.params {
-            out.insert(p.name.clone());
-        }
-        for (_, rhs) in &inst.substitutions {
-            collect_all_expr_names(rhs, &mut out);
+            out.entry(alias.clone()).or_insert_with(|| format!("INSTANCE alias {alias}"));
         }
     }
     for d in &module.defs {
-        out.insert(d.name.clone());
-        for p in &d.params {
-            out.insert(p.name.clone());
-        }
-        collect_all_expr_names(&d.body, &mut out);
+        out.entry(d.name.clone()).or_insert_with(|| format!("definition {}", d.name));
     }
     for a in &module.assumes {
         if let Some(name) = &a.name {
-            out.insert(name.clone());
+            out.entry(name.clone()).or_insert_with(|| format!("ASSUME {name}"));
         }
-        collect_all_expr_names(&a.expr, &mut out);
     }
     out
 }
 
-fn fresh_instance_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut idx = 1usize;
-    loop {
-        let candidate = format!("{base}__inst{idx}");
-        if used.insert(candidate.clone()) {
-            return candidate;
+fn collect_all_declared_names(module: &TlaModule) -> HashMap<String, String> {
+    let mut out = collect_top_declared_names(module);
+    for inst in &module.instances {
+        for p in &inst.params {
+            out.entry(p.name.clone()).or_insert_with(|| format!("INSTANCE parameter {}", p.name));
         }
-        idx += 1;
+        for (_, rhs) in &inst.substitutions {
+            collect_expr_declared_names(rhs, &mut out);
+        }
     }
+    for d in &module.defs {
+        for p in &d.params {
+            out.entry(p.name.clone()).or_insert_with(|| format!("parameter {}", p.name));
+        }
+        collect_expr_declared_names(&d.body, &mut out);
+    }
+    for a in &module.assumes {
+        collect_expr_declared_names(&a.expr, &mut out);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn expand_single_instance(
     inst: &InstanceDef,
-    loaded: &LoadedInstanceModule,
+    sub: &TlaModule,
     parent_consts: &HashSet<String>,
     parent_vars: &HashSet<String>,
     parent_defs: &HashSet<String>,
-    used_names: &mut HashSet<String>,
+    declared: &mut HashMap<String, String>,
     is_let_local: bool,
 ) -> Result<ExpandedInstance, String> {
-    let sub = &loaded.module;
-    let sub_synth_names: HashSet<&str> = loaded
-        .alias_renames
-        .values()
-        .chain(loaded.param_inst_renames.values())
-        .map(String::as_str)
-        .collect();
     let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
     let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
     let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
     let mut added_defs: Vec<OpDef> = Vec::new();
     let mut unaliased_def_names: Vec<String> = Vec::new();
+    let mut sub_alias_origins: HashMap<String, String> = HashMap::new();
+
+    // An unaliased INSTANCE imports the target's instance aliases.
+    // `I!Thm!2` must name the operator expansion already called `I_Thm`.
+    if inst.alias.is_none() {
+        for sub_inst in &sub.instances {
+            let Some(sub_alias) = &sub_inst.alias else { continue };
+            let prefix = format!("{sub_alias}_");
+            for def in &sub.defs {
+                let Some(rest) = def.name.strip_prefix(&prefix) else { continue };
+                if rest.is_empty() {
+                    continue;
+                }
+                alias_renames
+                    .entry((sub_alias.clone(), rest.to_string()))
+                    .or_insert_with(|| def.name.clone());
+                sub_alias_origins
+                    .entry(def.name.clone())
+                    .or_insert_with(|| format!("{sub_alias}!{rest}"));
+            }
+        }
+    }
 
     let mut sub_map: HashMap<String, Expr> = HashMap::new();
     for (lhs, rhs) in &inst.substitutions {
@@ -1087,14 +1102,18 @@ fn expand_single_instance(
         }
     }
 
-    // Map internal operator definitions of the instanced module to a fresh name based on
-    // `{alias}_{name}` (or unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless
-    // explicitly substituted or overridden by a same-named constant/var/type in parent.
+    // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
+    // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
+    // or overridden by a same-named constant/var/type in parent.
     let mut to_emit = Vec::new();
     let mut internal_param_ops: HashMap<String, String> = HashMap::new();
     for d in &sub.defs {
-        let is_sub_synth = sub_synth_names.contains(d.name.as_str());
-        if !is_sub_synth && let Some(rep) = sub_map.get(&d.name) {
+        if let Some(orig) = sub_alias_origins.get(&d.name) {
+            register_expanded_name(declared, &d.name, orig.clone())?;
+            to_emit.push((d.name.clone(), d.clone()));
+            continue;
+        }
+        if let Some(rep) = sub_map.get(&d.name) {
             if let Some(alias) = &inst.alias
                 && is_let_local
             {
@@ -1109,19 +1128,18 @@ fn expand_single_instance(
             }
             continue;
         }
-        if !is_sub_synth
-            && d.params.is_empty()
+        if d.params.is_empty()
             && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
             && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
         {
             continue;
         }
-        if !is_sub_synth && (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name)
-        {
+        if (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
             continue;
         }
         if let Some(alias) = &inst.alias {
-            let prefixed = fresh_instance_name(&format!("{alias}_{}", d.name), used_names);
+            let prefixed = format!("{alias}_{}", d.name);
+            register_expanded_name(declared, &prefixed, format!("{alias}!{}", d.name))?;
             if !inst.params.is_empty() {
                 internal_param_ops.insert(d.name.clone(), prefixed.clone());
                 param_inst_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
@@ -1136,35 +1154,14 @@ fn expand_single_instance(
                 alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
                 to_emit.push((prefixed, d.clone()));
             }
-        } else if is_sub_synth {
-            let target = fresh_instance_name(&d.name, used_names);
-            if target != d.name {
-                sub_map.insert(d.name.clone(), Expr::new(ExprKind::Ident(target.clone()), d.span));
-            }
-            to_emit.push((target, d.clone()));
         } else if is_let_local || !parent_defs.contains(&d.name) {
-            used_names.insert(d.name.clone());
+            register_expanded_name(
+                declared,
+                &d.name,
+                format!("INSTANCE {}!{}", inst.module, d.name),
+            )?;
             unaliased_def_names.push(d.name.clone());
             to_emit.push((d.name.clone(), d.clone()));
-        }
-    }
-
-    // An unaliased INSTANCE imports the target's instance aliases.
-    // `I!Thm!2` must name the operator expansion synthesized for `I!Thm`.
-    if inst.alias.is_none() {
-        for ((sub_alias, op_name), synth_name) in &loaded.alias_renames {
-            let mapped = match sub_map.get(synth_name) {
-                Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
-                _ => synth_name.clone(),
-            };
-            alias_renames.entry((sub_alias.clone(), op_name.clone())).or_insert(mapped);
-        }
-        for ((sub_alias, op_name), synth_name) in &loaded.param_inst_renames {
-            let mapped = match sub_map.get(synth_name) {
-                Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
-                _ => synth_name.clone(),
-            };
-            param_inst_renames.entry((sub_alias.clone(), op_name.clone())).or_insert(mapped);
         }
     }
 
@@ -1224,7 +1221,7 @@ fn expand_let_instances_in_expr(
     parent_vars: &HashSet<String>,
     parent_defs: &HashSet<String>,
     enclosing_aliases: &HashSet<String>,
-    used_names: &mut HashSet<String>,
+    enclosing_declared: &HashMap<String, String>,
     loader: &ModuleLoader,
     visited: &mut HashSet<String>,
 ) -> Result<Expr, String> {
@@ -1233,6 +1230,19 @@ fn expand_let_instances_in_expr(
         let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
         let mut alias_expr_renames: HashMap<(String, String), Expr> = HashMap::new();
         let mut let_aliases: HashSet<String> = enclosing_aliases.clone();
+        let mut let_declared: HashMap<String, String> = enclosing_declared.clone();
+        for ld in defs {
+            if !ld.name.starts_with(LET_INSTANCE_PREFIX) {
+                let_declared.entry(ld.name.clone()).or_insert_with(|| format!("LET {}", ld.name));
+            }
+            for p in &ld.params {
+                let_declared
+                    .entry(p.name.clone())
+                    .or_insert_with(|| format!("LET parameter {}", p.name));
+            }
+            collect_expr_declared_names(&ld.body, &mut let_declared);
+        }
+        collect_expr_declared_names(body, &mut let_declared);
         let mut tagged_defs: Vec<(OpDef, bool)> = Vec::new();
         let mut had_instance = false;
 
@@ -1256,7 +1266,7 @@ fn expand_let_instances_in_expr(
                 parent_vars,
                 parent_defs,
                 &let_aliases,
-                used_names,
+                &let_declared,
                 loader,
                 visited,
             )?;
@@ -1271,14 +1281,14 @@ fn expand_let_instances_in_expr(
                 if is_stdlib_module(&inst.module) || !loader.modules.contains_key(&inst.module) {
                     continue;
                 }
-                let loaded = load_instance_module(&inst.module, loader, visited)?;
+                let sub = load_instance_module(&inst.module, loader, visited)?;
                 let expanded = expand_single_instance(
                     &inst,
-                    &loaded,
+                    &sub,
                     parent_consts,
                     parent_vars,
                     parent_defs,
-                    used_names,
+                    &mut let_declared,
                     true,
                 )?;
                 if inst.alias.is_none() {
@@ -1289,7 +1299,7 @@ fn expand_let_instances_in_expr(
                             ));
                         }
                     }
-                    for sub_inst in &loaded.module.instances {
+                    for sub_inst in &sub.instances {
                         if let Some(alias) = &sub_inst.alias
                             && !let_aliases.insert(alias.clone())
                         {
@@ -1325,7 +1335,7 @@ fn expand_let_instances_in_expr(
             parent_vars,
             parent_defs,
             &let_aliases,
-            used_names,
+            &let_declared,
             loader,
             visited,
         )?;
@@ -1366,6 +1376,56 @@ fn expand_let_instances_in_expr(
         ));
     }
 
+    let mut inner_declared_opt: Option<HashMap<String, String>> = None;
+    match &expr.kind {
+        ExprKind::Quant { bounds, .. }
+        | ExprKind::SetMap { bounds, .. }
+        | ExprKind::FuncLit { bounds, .. } => {
+            let mut d = enclosing_declared.clone();
+            for b in bounds {
+                for pat in &b.pats {
+                    for name in pat.names() {
+                        d.entry(name.to_string())
+                            .or_insert_with(|| format!("bound variable {name}"));
+                    }
+                }
+            }
+            inner_declared_opt = Some(d);
+        }
+        ExprKind::SetFilter { bound, .. } => {
+            let mut d = enclosing_declared.clone();
+            for pat in &bound.pats {
+                for name in pat.names() {
+                    d.entry(name.to_string()).or_insert_with(|| format!("bound variable {name}"));
+                }
+            }
+            inner_declared_opt = Some(d);
+        }
+        ExprKind::UnboundedQuant { vars, .. } | ExprKind::TemporalQuant { vars, .. } => {
+            let mut d = enclosing_declared.clone();
+            for v in vars {
+                d.entry(v.clone()).or_insert_with(|| format!("bound variable {v}"));
+            }
+            inner_declared_opt = Some(d);
+        }
+        ExprKind::Choose { pat, .. } => {
+            let mut d = enclosing_declared.clone();
+            for name in pat.names() {
+                d.entry(name.to_string()).or_insert_with(|| format!("bound variable {name}"));
+            }
+            inner_declared_opt = Some(d);
+        }
+        ExprKind::Lambda { params, .. } => {
+            let mut d = enclosing_declared.clone();
+            for p in params {
+                d.entry(p.clone()).or_insert_with(|| format!("LAMBDA parameter {p}"));
+            }
+            inner_declared_opt = Some(d);
+        }
+        _ => {}
+    }
+    let child_declared = inner_declared_opt.as_ref().unwrap_or(enclosing_declared);
+
     let mut err = None;
     let mapped = map_expr_children_mut(expr, &mut |c| {
         if err.is_some() {
@@ -1377,7 +1437,7 @@ fn expand_let_instances_in_expr(
             parent_vars,
             parent_defs,
             enclosing_aliases,
-            used_names,
+            child_declared,
             loader,
             visited,
         ) {
@@ -1399,23 +1459,20 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) -> Result<()
     let mut loader = ModuleLoader::default();
     loader.modules.insert(merged.name.clone(), merged.clone());
     loader.discover(&merged.name, Some(dir))?;
-    let _ = expand_aliased_instances_rec(merged, &loader, &mut HashSet::new())?;
-    Ok(())
+    expand_aliased_instances_rec(merged, &loader, &mut HashSet::new())
 }
-
-type AliasRenameMaps = (HashMap<(String, String), String>, HashMap<(String, String), String>);
 
 fn expand_aliased_instances_rec(
     merged: &mut TlaModule,
     loader: &ModuleLoader,
     visited: &mut HashSet<String>,
-) -> Result<AliasRenameMaps, String> {
+) -> Result<(), String> {
     check_instance_alias_collisions(merged, &[], &[])?;
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
     let parent_vars: HashSet<String> = merged.variables.iter().cloned().collect();
     let parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
-    let mut used_names = collect_module_names(merged);
+    let mut module_declared = collect_all_declared_names(merged);
 
     let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
     let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
@@ -1431,20 +1488,19 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let loaded = load_instance_module(&inst.module, loader, visited)?;
+        let sub = load_instance_module(&inst.module, loader, visited)?;
         let expanded = expand_single_instance(
             inst,
-            &loaded,
+            &sub,
             &parent_consts,
             &parent_vars,
             &parent_defs,
-            &mut used_names,
+            &mut module_declared,
             false,
         )?;
         if inst.alias.is_none() {
             unaliased_def_names.extend(expanded.unaliased_def_names);
-            unaliased_aliases
-                .extend(loaded.module.instances.iter().filter_map(|i| i.alias.clone()));
+            unaliased_aliases.extend(sub.instances.iter().filter_map(|i| i.alias.clone()));
         }
         alias_renames.extend(expanded.alias_renames);
         param_inst_renames.extend(expanded.param_inst_renames);
@@ -1486,14 +1542,24 @@ fn expand_aliased_instances_rec(
     let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
     let enclosing_aliases: HashSet<String> =
         merged.instances.iter().filter_map(|i| i.alias.clone()).chain(unaliased_aliases).collect();
+    let mut top_declared = collect_top_declared_names(merged);
+    for (k, v) in &module_declared {
+        if all_parent_defs.contains(k) {
+            top_declared.insert(k.clone(), v.clone());
+        }
+    }
     for d in &mut merged.defs {
+        let mut def_declared = top_declared.clone();
+        for p in &d.params {
+            def_declared.entry(p.name.clone()).or_insert_with(|| format!("parameter {}", p.name));
+        }
         d.body = expand_let_instances_in_expr(
             &d.body,
             &parent_consts,
             &parent_vars,
             &all_parent_defs,
             &enclosing_aliases,
-            &mut used_names,
+            &def_declared,
             loader,
             visited,
         )?;
@@ -1505,7 +1571,7 @@ fn expand_aliased_instances_rec(
             &parent_vars,
             &all_parent_defs,
             &enclosing_aliases,
-            &mut used_names,
+            &top_declared,
             loader,
             visited,
         )?;
@@ -1517,7 +1583,7 @@ fn expand_aliased_instances_rec(
     inline_higher_order_ops(merged);
     inline_let_op_defs(merged);
     hoist_recursive_let_funcs(merged);
-    Ok((alias_renames, param_inst_renames))
+    Ok(())
 }
 
 /// Records in each fairness of `expr` the variables of the module it is written in, for a
