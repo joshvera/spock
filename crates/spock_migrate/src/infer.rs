@@ -110,24 +110,45 @@ impl Ty {
 
     /// True if this type is a finite enumerable Spock type (so `x: T` works in quantifiers/maps).
     pub fn is_finite_type(&self, env: &TypeEnv) -> bool {
-        match self {
+        self.finite_inner(env, &mut Vec::new())
+    }
+
+    fn finite_inner<'a>(&'a self, env: &'a TypeEnv, stack: &mut Vec<&'a str>) -> bool {
+        // Reaching the same definition on this path means the payload can
+        // nest without a finite depth bound. A sibling may reuse the type.
+        let named = match self {
+            Ty::Struct(n) | Ty::Alias(n) | Ty::TaggedEnum(n) | Ty::Sum(n) => {
+                if stack.contains(&n.as_str()) {
+                    return false;
+                }
+                stack.push(n);
+                true
+            }
+            _ => false,
+        };
+        let finite = match self {
             Ty::Bool | Ty::Atom(_) | Ty::Enum(_) | Ty::Range { .. } => true,
-            Ty::Alias(n) => env.aliases.get(n).is_some_and(|t| t.is_finite_type(env)),
+            Ty::Alias(n) => env.aliases.get(n).is_some_and(|t| t.finite_inner(env, stack)),
             Ty::Struct(sn) => env.structs.get(sn).is_some_and(|sd| {
-                !sd.fields.is_empty() && sd.fields.iter().all(|(_, t)| t.is_finite_type(env))
+                !sd.fields.is_empty() && sd.fields.iter().all(|(_, t)| t.finite_inner(env, stack))
             }),
             Ty::TaggedEnum(tn) => env.tagged_enums.get(tn).is_some_and(|te| {
                 !te.variants.is_empty()
                     && te
                         .variants
                         .iter()
-                        .all(|v| v.fields.iter().all(|(_, t)| t.is_finite_type(env)))
+                        .all(|v| v.fields.iter().all(|(_, t)| t.finite_inner(env, stack)))
             }),
             Ty::Sum(sn) => env.sums.get(sn).is_some_and(|sd| {
-                !sd.variants.is_empty() && sd.variants.iter().all(|(_, t)| t.is_finite_type(env))
+                !sd.variants.is_empty()
+                    && sd.variants.iter().all(|(_, t)| t.finite_inner(env, stack))
             }),
             _ => false,
+        };
+        if named {
+            stack.pop();
         }
+        finite
     }
 }
 
@@ -9149,6 +9170,26 @@ fn synthesize_tagged_enums_from_clashes(
         {
             tname = format!("Msg{idx}");
             idx += 1;
+        }
+        // Recursive constructors can refer to one of the component record
+        // types that this enum replaces. Preserve the recursion using the
+        // new nominal type before removing those definitions.
+        fn promote(ty: &mut Ty, comp: &[String], target: &str) {
+            match ty {
+                Ty::Struct(sn) if comp.contains(sn) => *ty = Ty::TaggedEnum(target.to_owned()),
+                Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => promote(t, comp, target),
+                Ty::Map(k, v) => {
+                    promote(k, comp, target);
+                    promote(v, comp, target);
+                }
+                Ty::Tuple(ts) => ts.iter_mut().for_each(|t| promote(t, comp, target)),
+                _ => {}
+            }
+        }
+        for variant in &mut variants {
+            for (_, field) in &mut variant.fields {
+                promote(field, &comp, &tname);
+            }
         }
         env.tagged_enums.insert(tname.clone(), TaggedEnumDef { name: tname, tag_field, variants });
         for sn in &comp {
