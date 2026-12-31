@@ -8108,6 +8108,16 @@ impl<'a> Emitter<'a> {
                 format!("maps({d}, {c})")
             }
             ExprKind::FuncApply { base, args } => {
+                // Building a set of scalar literals does not require TLC to
+                // compare its members. An ignored UNION of literal sets need
+                // not enumerate an infinite operand either. Keep the regular
+                // path when any other component can fail or has side effects.
+                if self.env.cfg_overrides.is_empty()
+                    && let Some(selected) = project_total_tuple_item(base, args)
+                {
+                    let value = self.emit_expr(selected, scope, expected);
+                    return group_compound(selected, value);
+                }
                 // `st[s + 1][k]` with constant k: the outer index selects a
                 // component, and only some components have element k.
                 if let ExprKind::FuncApply { base: inner, args: inner_args } = &base.kind
@@ -16389,6 +16399,45 @@ fn safe_atom_name(name: &str) -> String {
         | "assert" | "assume" | "property" | "invariant" => format!("{name}_v"),
         _ => name.to_string(),
     }
+}
+
+fn project_total_tuple_item<'a>(base: &'a Expr, args: &[Expr]) -> Option<&'a Expr> {
+    fn scalar(e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_))
+    }
+    fn literal_set(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::SetLit(items) => items.iter().all(scalar),
+            ExprKind::Prefix(PrefixOp::Union, family) => {
+                matches!(&family.kind, ExprKind::SetLit(sets) if sets.iter().all(|s| {
+                    matches!(s.kind, ExprKind::IntSet | ExprKind::NatSet | ExprKind::StrSet | ExprKind::BoolSet)
+                    || matches!(&s.kind, ExprKind::SetLit(items) if items.iter().all(scalar))
+                }))
+            }
+            _ => false,
+        }
+    }
+    let ExprKind::TupleLit(items) = &base.kind else {
+        return None;
+    };
+    let [arg] = args else {
+        return None;
+    };
+    let ExprKind::Int(index) = arg.kind else {
+        return None;
+    };
+    let slot = usize::try_from(index).ok()?.checked_sub(1)?;
+    let result = items.get(slot)?;
+    let mut has_set = false;
+    for (i, item) in items.iter().enumerate() {
+        if i != slot && !scalar(item) {
+            if !literal_set(item) {
+                return None;
+            }
+            has_set = true;
+        }
+    }
+    has_set.then_some(result)
 }
 
 /// TLC keeps functions lazy while evaluating the base of a projection.
