@@ -4138,6 +4138,17 @@ fn infer_expr(
                         if !matches!(rich, Ty::Var(_) | Ty::Range { .. } | Ty::Nat)
                             && !is_int_range_alias
                         {
+                            // A smaller function space can restrict Init or a
+                            // guard. It cannot replace an invariant's numeric
+                            // codomain, even after repeated inference passes.
+                            if env.typeok_covered_vars.contains(v)
+                                && let (Ty::Map(_, current), Ty::Map(_, proposed)) =
+                                    (solver.resolve_head(&lt), &rich)
+                                && matches!(&*current, Ty::Range { .. } | Ty::Int | Ty::Nat)
+                                && matches!(&**proposed, Ty::Range { .. } | Ty::Nat)
+                            {
+                                return Ty::Bool;
+                            }
                             let u = solver.unify(&lt, &rich);
                             env.vars.insert(v.clone(), u);
                             return Ty::Bool;
