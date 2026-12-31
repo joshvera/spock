@@ -268,6 +268,7 @@ pub(crate) fn resolve_source(
     if modules.let_imports.is_empty() && modules.get(&root)?.instances.is_empty() {
         let mut module = merge_extended_modules(modules.graph(&root)?);
         inline_higher_order_ops(&mut module);
+        hoist_recursive_functions(&mut module, false);
         return Ok(module);
     }
     modules.expanded(&root, cfg)
@@ -1968,13 +1969,18 @@ fn subst_ho_expr(
 /// Hoist recursive `LET f[x \in S] == ... f[y] ... IN tail` into top-level recursive `OpDef`s
 /// `{parent}_{f}(x, ...)` and rewrite `f[arg]` into `{parent}_{f}(arg, ...)`.
 pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
+    hoist_recursive_functions(module, true);
+}
+
+fn hoist_recursive_functions(module: &mut TlaModule, include_top_level: bool) {
     let mut hoisted: Vec<OpDef> = Vec::new();
     let existing_names: HashSet<String> = module.defs.iter().map(|d| d.name.clone()).collect();
     let mut used_names = existing_names;
     for d in &mut module.defs {
         // Hoist top-level recursive function defs `f[x \in S] == ... f[y] ...` (e.g.
         // `nat2node[i \in 0..N-1]` in `EWD998ChanID`) into `f_rec(x)` + `f == [x \in S |-> f_rec(x)]`.
-        if d.params.is_empty()
+        if include_top_level
+            && d.params.is_empty()
             && let ExprKind::FuncLit { bounds, body: fbody } = &d.body.kind
             && bounds.len() == 1
             && bounds[0].pats.len() == 1
@@ -2084,6 +2090,26 @@ fn hoist_rec_let_in_expr(
                 for c in &captured {
                     params.push(OpParam { name: c.clone(), arity: 0 });
                 }
+                // Keep the value form for uses such as IN f or DOMAIN f. A
+                // point lookup still rewrites to the helper below, so unused
+                // members of the domain are never evaluated for that lookup.
+                let mut value = ld.clone();
+                let args = params
+                    .iter()
+                    .map(|p| Expr::new(ExprKind::Ident(p.name.clone()), ld.span))
+                    .collect();
+                let call = ExprKind::Apply {
+                    callee: Box::new(Expr::new(ExprKind::Ident(fn_name.clone()), ld.span)),
+                    args,
+                };
+                value.body = Expr::new(
+                    ExprKind::FuncLit {
+                        bounds: bounds.clone(),
+                        body: Box::new(Expr::new(call, ld.span)),
+                    },
+                    ld.span,
+                );
+                remaining_defs.push(value);
                 hoisted.push(OpDef {
                     name: fn_name.clone(),
                     params,
@@ -2172,6 +2198,17 @@ fn hoist_rec_let_in_expr(
         }
         for (old_o, new_o, cap) in &op_rewrites {
             new_body = rewrite_op_apply_to_call(&new_body, old_o, new_o, cap);
+        }
+        // Point-only uses have become calls. Never materialize a function
+        // for those uses, especially when the recursive domain is infinite.
+        for (name, _, _) in &rewrites {
+            if !expr_mentions_ident(&new_body, name)
+                && !remaining_defs
+                    .iter()
+                    .any(|d| d.name != *name && expr_mentions_ident(&d.body, name))
+            {
+                remaining_defs.retain(|d| d.name != *name);
+            }
         }
         // Retain the LET boundary until configured property levels are checked.
         return Expr::new(ExprKind::Let { defs: remaining_defs, body: Box::new(new_body) }, sp);
