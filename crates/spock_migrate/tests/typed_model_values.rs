@@ -108,3 +108,42 @@ Inv == x = First \/ x # Other
         }
     }
 }
+
+#[test]
+fn comparing_an_atom_to_a_set_preserves_demanded_errors() {
+    let source = r"---- MODULE CompareSet ----
+EXTENDS Integers
+CONSTANTS Plain, Tagged
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Good == Plain # {1,2} /\ {} # Plain /\ (x = 0 \/ Tagged = {1})
+Bad == {1,2} = Plain
+TaggedError == {1} # Tagged
+Partial == Plain # {1 \div x}
+====";
+    for optimize in [true, false] {
+        for name in ["Good", "Bad", "TaggedError", "Partial"] {
+            let cfg =
+                format!("CONSTANTS Plain = K Tagged = A_1\nINIT Init\nNEXT Next\nINVARIANT {name}");
+            let m =
+                migrate_str(source, Some(&cfg), &MigrateOptions { optimize, ..Default::default() })
+                    .unwrap();
+            assert!(m.typecheck_errors.is_empty(), "{:?}\n{}", m.typecheck_errors, m.code);
+            let p = spock_types::load("compare_set.spock", &m.code, None).unwrap();
+            let result = check(&p, &Options::exact());
+            assert!(result.unchecked.is_empty());
+            assert!(
+                matches!(
+                    (name, &result.outcome),
+                    ("Good", Outcome::Ok)
+                        | ("Bad", Outcome::InvariantViolated { .. })
+                        | ("TaggedError" | "Partial", Outcome::Error { .. })
+                ),
+                "{name}: {:?}\n{}",
+                result.outcome,
+                m.code
+            );
+        }
+    }
+}

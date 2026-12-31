@@ -95,6 +95,38 @@ impl Emitter<'_> {
         rhs: &Expr,
         scope: &Scope,
     ) -> Option<String> {
+        // TLC compares an untyped model value unequal to every set. A
+        // typed one instead raises a comparison error. Use the configured
+        // spelling, since a renamed atom may acquire or lose an underscore.
+        if matches!(op, InfixOp::Eq | InfixOp::Neq) {
+            for (value, set) in [(lhs, rhs), (rhs, lhs)] {
+                if let ExprKind::SetLit(items) = &set.kind
+                    && let ExprKind::Ident(name) = &value.kind
+                    && !scope.locals.contains_key(name)
+                    && matches!(self.guess_expr_ty(value, scope), Some(Ty::Atom(_)))
+                    && let Some(atom) = self.cfg.constants.iter().find_map(|c| match &c.kind {
+                        AssignKind::Value(CfgVal::ModelValue(atom))
+                            if c.module.is_none() && c.name == *name =>
+                        {
+                            Some(atom)
+                        }
+                        _ => None,
+                    })
+                {
+                    let answer = if atom_tag(atom) == '\0' {
+                        matches!(op, InfixOp::Neq).to_string()
+                    } else {
+                        "choose _incompatible_model_values in {true} { false }".into()
+                    };
+                    if items.is_empty() {
+                        return Some(answer);
+                    }
+                    // Construct the set even if the comparison is known.
+                    let set = self.emit_set_value(set, scope);
+                    return Some(format!("(({set}, {answer}).1)"));
+                }
+            }
+        }
         if self.model_types.0.is_empty() {
             return None;
         }
