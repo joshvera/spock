@@ -415,10 +415,11 @@ pub(super) fn apply_instance_overrides(
 /// handles constant assignments and calls with arguments, but references to
 /// a named state expression would otherwise still call its old definition.
 pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &mut TlcConfig) -> Result<(), String> {
+    let mut literals = Vec::new();
     let mut replace = Vec::new();
     let mut builtins = Vec::new();
     let mut ints = None;
-    for entry in &cfg.constants {
+    for (at, entry) in cfg.constants.iter().enumerate() {
         let source = &entry.name;
         if let Some(scope) = &entry.module
             && scope != &module.name
@@ -435,6 +436,15 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &mut TlcConfig) -> Re
                 && matches!(other.kind, AssignKind::Override(_))
         }) {
             return Err(format!("chained overrides through {target} in .cfg"));
+        }
+        // Treat built-in truth values as nullary operators. Delay the
+        // rewrite until all checks have seen the original override chain.
+        if matches!(target.as_str(), "TRUE" | "FALSE")
+            && entry.module.is_none()
+            && module.constants.iter().any(|c| c.name == entry.name && c.arity == 0)
+        {
+            literals.push((at, target == "TRUE"));
+            continue;
         }
         let rhs = arity(module, target)
             .ok_or_else(|| format!("unknown override target {target} for {source} in .cfg"))?;
@@ -528,6 +538,9 @@ pub(super) fn apply_overrides(module: &mut TlaModule, cfg: &mut TlcConfig) -> Re
         for assumption in &mut module.assumes {
             assumption.expr = rewrite_calls(&assumption.expr, &builtins, ints.as_ref());
         }
+    }
+    for (at, value) in literals {
+        cfg.constants[at].kind = AssignKind::Value(CfgVal::Bool(value));
     }
     if ints.is_some() {
         cfg.constants.retain(|entry| entry.name != "Int");
