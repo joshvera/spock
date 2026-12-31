@@ -2113,6 +2113,20 @@ impl<'a> Emitter<'a> {
             return None;
         }
         if let ExprKind::Prefix(PrefixOp::Powerset, inner) = &rhs.kind {
+            // A sentinel is not a set. Unwrap a present set only after both
+            // operands are evaluated; membership does not enumerate subsets.
+            if let Some(Ty::Option(item)) = self.guess_expr_ty(lhs, scope)
+                && matches!(item.as_ref(), Ty::Set(_))
+                && !self.is_structural_set_rhs(inner, None, depth + 1)
+            {
+                let candidate = self.emit_expr(lhs, scope, None);
+                let domain = self.emit_set_value(inner, scope);
+                let value = fresh_local_name("_candidate", scope);
+                let base = fresh_local_name("_base", scope);
+                return Some(format!(
+                    "({{ let {value} = {candidate}; let {base} = {domain}; match {value} {{ Some(_set) => _set <= {base}, None => false }} }})"
+                ));
+            }
             return self.try_emit_structural_subset(lhs, inner, scope, depth);
         }
         let lty = self.guess_expr_ty(lhs, scope);

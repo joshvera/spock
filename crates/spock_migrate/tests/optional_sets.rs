@@ -71,3 +71,17 @@ Bad == (Clients \cap Optional) = {}
 ====",
     );
 }
+
+#[test]
+fn a_missing_set_is_not_a_member_of_a_power_set() {
+    check_both(
+        r"---- MODULE OptionalSets ----
+CONSTANTS Clients, Nil
+VARIABLE current
+Init == current = [members |-> Nil]
+Next == \E c \in Clients : current' = [members |-> {c}]
+Good == (current.members \notin SUBSET Clients) <=> (current.members = Nil)
+Bad == current.members \notin SUBSET Clients
+====",
+    );
+}
