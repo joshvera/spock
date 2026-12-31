@@ -3489,7 +3489,7 @@ fn type_from_set_expr(
                 _ => solver.fresh(),
             }
         }
-        ExprKind::Infix(InfixOp::CartProd, a, b) => {
+        ExprKind::Infix(InfixOp::CartProd | InfixOp::GroupedCartProd, a, b) => {
             let mut elems = Vec::new();
             collect_cart_prod(a, hint_name, defs, env, solver, &mut elems);
             collect_cart_prod(b, hint_name, defs, env, solver, &mut elems);
@@ -4275,12 +4275,23 @@ fn infer_expr(
                     let u = solver.unify(&lt, &s);
                     solver.unify(&rt, &u)
                 }
-                InfixOp::CartProd => {
-                    let a = solver.fresh();
-                    let b = solver.fresh();
-                    solver.unify(&lt, &Ty::Set(Box::new(a.clone())));
-                    solver.unify(&rt, &Ty::Set(Box::new(b.clone())));
-                    Ty::Set(Box::new(Ty::Tuple(vec![solver.resolve(&a), solver.resolve(&b)])))
+                InfixOp::CartProd | InfixOp::GroupedCartProd => {
+                    // Match the flat tuple emitted for a product chain. A
+                    // set whose elements are tuples remains a single factor.
+                    let mut fields = Vec::new();
+                    for (factor, ty) in [(lhs, lt), (rhs, rt)] {
+                        let elem = solver.fresh();
+                        solver.unify(&ty, &Ty::Set(Box::new(elem.clone())));
+                        let value = solver.resolve(&elem);
+                        if matches!(factor.kind, ExprKind::Infix(InfixOp::CartProd, _, _))
+                            && let Ty::Tuple(items) = value
+                        {
+                            fields.extend(items);
+                        } else {
+                            fields.push(value);
+                        }
+                    }
+                    Ty::Set(Box::new(Ty::Tuple(fields)))
                 }
                 InfixOp::LeadsTo | InfixOp::Guarantees => Ty::Temporal,
                 InfixOp::MapTo => Ty::Map(Box::new(lt), Box::new(rt)),

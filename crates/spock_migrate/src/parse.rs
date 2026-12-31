@@ -3494,14 +3494,23 @@ fn lower_expr(node: Node<'_>, src: &Lowering<'_>) -> Expr {
         "bound_infix_op" => {
             let sym_node = node.child_by_field_name("symbol");
             let sym = sym_node.map(|n| n.kind()).unwrap_or("");
-            let lhs = node
-                .child_by_field_name("lhs")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing lhs".into()), sp));
-            let rhs = node
-                .child_by_field_name("rhs")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing rhs".into()), sp));
+            let operand = |field: &str| {
+                let Some(n) = node.child_by_field_name(field) else {
+                    return Expr::new(ExprKind::Unsupported(format!("missing {field}")), sp);
+                };
+                let mut value = lower_expr(n, src);
+                // A \X B \X C constructs triples, but A \X (B \X C)
+                // constructs pairs. Only flatten the ungrouped chain.
+                if sym == "times"
+                    && n.kind() == "parentheses"
+                    && let ExprKind::Infix(op @ InfixOp::CartProd, _, _) = &mut value.kind
+                {
+                    *op = InfixOp::GroupedCartProd;
+                }
+                value
+            };
+            let lhs = operand("lhs");
+            let rhs = operand("rhs");
             src.infix(sym, lhs, rhs, sp)
         }
 

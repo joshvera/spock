@@ -146,6 +146,8 @@ pub enum InfixOp {
     Pow,
     Concat,
     CartProd,
+    /// A product factor separated by parentheses from its outer product.
+    GroupedCartProd,
     LeadsTo,
     Guarantees,   // -+->
     MapTo,        // :>

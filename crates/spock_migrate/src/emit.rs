@@ -1692,12 +1692,13 @@ impl<'a> Emitter<'a> {
                 }
                 false
             }
-            ExprKind::Infix(InfixOp::CartProd, _, _) => {
+            ExprKind::Infix(InfixOp::CartProd | InfixOp::GroupedCartProd, a, b) => {
                 let Ty::Tuple(ts) = eff_ty else {
                     return false;
                 };
                 let mut parts = Vec::new();
-                flatten_cart_prod(expr, &mut parts);
+                flatten_cart_prod(a, &mut parts);
+                flatten_cart_prod(b, &mut parts);
                 parts.len() == ts.len()
                     && parts
                         .iter()
@@ -9560,7 +9561,7 @@ impl<'a> Emitter<'a> {
     fn comparable_to_empty(&self, set: &Expr) -> bool {
         match &set.kind {
             ExprKind::SetLit(_) | ExprKind::BoolSet => true,
-            ExprKind::Infix(InfixOp::CartProd, a, b) => {
+            ExprKind::Infix(InfixOp::CartProd | InfixOp::GroupedCartProd, a, b) => {
                 self.comparable_to_empty(a) && self.comparable_to_empty(b)
             }
             ExprKind::RecordSet(fields) => fields.iter().all(|(_, v)| self.comparable_to_empty(v)),
@@ -9604,7 +9605,7 @@ impl<'a> Emitter<'a> {
                 (self.builtin_domain(name) && !self.cfg.constants.iter().any(|c| c.name == name))
                     .then_some(false)
             }
-            ExprKind::Infix(InfixOp::CartProd, a, b) => {
+            ExprKind::Infix(InfixOp::CartProd | InfixOp::GroupedCartProd, a, b) => {
                 let left = self.known_empty_set(a)?;
                 let right = self.known_empty_set(b)?;
                 Some(left || right)
@@ -10173,7 +10174,7 @@ impl<'a> Emitter<'a> {
         }
 
         // Cartesian product: `A \X B` -> `{ (a, b) for a in A, b in B }`!
-        if matches!(op, InfixOp::CartProd) {
+        if matches!(op, InfixOp::CartProd | InfixOp::GroupedCartProd) {
             let mut factors = Vec::new();
             flatten_cart_prod(lhs, &mut factors);
             flatten_cart_prod(rhs, &mut factors);
@@ -11369,12 +11370,13 @@ impl<'a> Emitter<'a> {
             SetTest::Factor => format!("({is_finite}, {empty})"),
         };
         match &set.kind {
-            ExprKind::Infix(InfixOp::CartProd, _, _) => {
+            ExprKind::Infix(InfixOp::CartProd | InfixOp::GroupedCartProd, a, b) => {
                 // A single empty factor suffices even if another is
                 // infinite. Construct all operands before inspecting any
                 // flag so an empty prefix cannot hide a demanded error.
                 let mut factors = Vec::new();
-                flatten_cart_prod(set, &mut factors);
+                flatten_cart_prod(a, &mut factors);
+                flatten_cart_prod(b, &mut factors);
                 let parts = fresh_local_name("_factors", scope);
                 let mut inputs = Vec::new();
                 let mut empty = Vec::new();
@@ -14376,7 +14378,7 @@ impl<'a> Emitter<'a> {
                     _ => None,
                 }
             }
-            ExprKind::Infix(InfixOp::CartProd, a, b) => {
+            ExprKind::Infix(InfixOp::CartProd | InfixOp::GroupedCartProd, a, b) => {
                 let mut factors = Vec::new();
                 flatten_cart_prod(a, &mut factors);
                 flatten_cart_prod(b, &mut factors);
