@@ -257,6 +257,7 @@ class Schema:
                 if re.findall(rf"^[ \t]+const {const} = ([^;]+);$", models[0], re.MULTILINE) != [atom]:
                     raise Unsupported
         else:
+            self.require_constant(name, re.search(rf"\b{binding}", config).start())
             atoms = domain(assigned[0])
         if atoms != domain(declared[0]):
             raise Unsupported

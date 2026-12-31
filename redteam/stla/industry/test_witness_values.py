@@ -234,6 +234,7 @@ type Messages =
             dict(original=source.replace("SUBSET Refs", "SUBSET Other")),
             dict(original=source.replace("kind:", "type:")),
             dict(program=code.replace("| State", "| Other")),
+            dict(cfg=config.replace("CONSTANT Refs", "Refs")),
             dict(log=ref.replace("kind |->", "type |->")),
             dict(log=ref.replace('"diff"', '"state"')),
             dict(log=ref.replace("{a}", "{b}")),
