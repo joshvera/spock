@@ -1,0 +1,74 @@
+{
+  "stla": "1.12.0",
+  "stla_sha256": "1683d27277d2f049f53dbc4f72fb2ffd83615404ae5e6ff9256429abdfb1fa7d",
+  "corpus_sha256": "6f39ff0e8b32304f0801b0279a1f56eb63136b98f2a7138c79ec7968e08f8f16",
+  "cases": {
+    "31433970a24bc4a8c770": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/LedgerProtocol.tla",
+      "config": "specs/ledger/set.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true,
+      "reason": "string/record state-slot sum refused (None = \"none\" paired with request/artifact records)",
+      "expected_error": "a `String` has no fields"
+    },
+    "61c430e8d7715d52f451": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/LedgerProtocol.tla",
+      "config": "specs/ledger/map.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true,
+      "reason": "string/record state-slot sum refused (None = \"none\" paired with request/artifact records)",
+      "expected_error": "a `String` has no fields"
+    },
+    "81487b39cffa7daa0e84": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/LedgerProtocol.tla",
+      "config": "specs/ledger/counter.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true,
+      "reason": "string/record state-slot sum refused (None = \"none\" paired with request/artifact records)",
+      "expected_error": "a `String` has no fields"
+    },
+    "94132bd171c1071d5ce1": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/LedgerProtocol.tla",
+      "config": "specs/ledger/raw.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "reason": "string/record state-slot sum refused (None = \"none\" paired with request/artifact records)",
+      "expected_error": "a `String` has no fields"
+    },
+    "cdf8f932bf6b7c9fb7cf": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/LedgerProtocol.tla",
+      "config": "specs/ledger/table.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "extended": true,
+      "reason": "string/record state-slot sum refused (None = \"none\" paired with request/artifact records)",
+      "expected_error": "a `String` has no fields"
+    },
+    "d66f0f64fd5b1fe87afd": {
+      "project": "github/gh-aw",
+      "module": "specs/ledger/LedgerProtocol.tla",
+      "config": "specs/ledger/log.cfg",
+      "status": "clean-match",
+      "reference": 0,
+      "reason": "string/record state-slot sum refused (None = \"none\" paired with request/artifact records)",
+      "expected_error": "a `String` has no fields"
+    },
+    "1c354f3242852760c588": {
+      "project": "informalsystems/modelator-py",
+      "module": "tests/resource/TlcTraceParse.tla",
+      "config": "tests/resource/TlcTraceParse.cfg",
+      "status": "witness-match",
+      "reference": 12,
+      "reason": "heterogeneous Int/Str @@ map-override sum refused",
+      "expected_error": "expected `Int`, found `String`"
+    }
+  }
+}
