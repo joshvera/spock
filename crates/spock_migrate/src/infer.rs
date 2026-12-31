@@ -3356,10 +3356,9 @@ fn type_from_set_expr(
         }
         ExprKind::Apply { callee, args } => {
             if let ExprKind::Ident(f) = &callee.kind
-                && f == "Seq"
+                && matches!((f.as_str(), args.len()), ("Seq", 1) | ("BoundedSeq", 2))
                 && !defs.contains_key(f)
                 && !env.cfg_overrides.contains_key(f)
-                && args.len() == 1
             {
                 let et = type_from_set_expr(&args[0], hint_name, defs, env, solver);
                 return Ty::Seq(Box::new(et));
@@ -4823,7 +4822,16 @@ fn infer_expr(
                         }
                         return seq_ty;
                     }
-                    "Seq" if builtin && arg_tys.len() == 1 => {
+                    "Seq" | "BoundedSeq"
+                        if builtin
+                            && matches!(
+                                (fname.as_str(), arg_tys.len()),
+                                ("Seq", 1) | ("BoundedSeq", 2)
+                            ) =>
+                    {
+                        if let Some(bound) = arg_tys.get(1) {
+                            solver.unify(bound, &Ty::Int);
+                        }
                         let e = solver.fresh();
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
