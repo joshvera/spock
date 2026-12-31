@@ -11,21 +11,21 @@ from graphs import verify
 from reference import REVISION, invoke, load, populate
 
 
-def compare(case, root, cli, program, out, seconds, limit):
+def compare(case, root, cli, program, out, seconds, limit, spock_gib=4):
     out.mkdir()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         populate(case, root.parent, work)
         cfg, module = Path(case["config"]).name, Path(case["module"]).name
         args = ["migrate", module, cfg, "--no-opt", "--model", "probe", "-o", "plain.spock"]
-        rc, _, log = invoke(cli, args, work, seconds, spock=True)
+        rc, _, log = invoke(cli, args, work, seconds, spock=True, spock_gib=spock_gib)
         (out / "plain.log").write_text(log)
         if rc:
             return dict(status="plain-import", rc=rc)
         code = (work / "plain.spock").read_bytes()
         (work / "opt.spock").write_bytes(program)
         args = ["diff", "--json", "--max-states", str(limit), "opt.spock", "plain.spock"]
-        rc, _, text = invoke(cli, args, work, seconds, spock=True)
+        rc, _, text = invoke(cli, args, work, seconds, spock=True, spock_gib=spock_gib)
         (out / "diff.json").write_text(text)
         row = dict(status="no-comparison", rc=rc, same_source=code == program,
                    plain_sha256=sha256(code).hexdigest(), optimized_sha256=sha256(program).hexdigest(),
@@ -56,6 +56,8 @@ def main():
     parser.add_argument("--spock", type=Path, required=True)
     parser.add_argument("--run", type=Path, required=True, help="complete run.py output directory")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--pair", action="append", help="select a migrated positive configuration by manifest ID")
+    parser.add_argument("--spock-gib", type=int, default=4, help="per-process address-space limit")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--max-states", type=int, default=100000)
@@ -70,10 +72,16 @@ def main():
     if len(rows) != meta["pairs"] or len(set(r["pair"] for r in rows)) != len(rows):
         parser.error("incomplete or duplicate results")
     selected = [r for r in rows if not r["migrate"] and refs[r["pair"]]["verdict"] != "Error"]
-    if not selected or min(args.jobs, args.seconds, args.max_states) < 1:
+    if args.pair:
+        names = set(args.pair)
+        selected = [r for r in selected if r["pair"] in names]
+        if len(selected) != len(names):
+            parser.error("select successfully migrated positive pairs in this run")
+    if not selected or min(args.jobs, args.seconds, args.max_states, args.spock_gib) < 1:
         parser.error("empty selection or invalid limits")
     dest.mkdir(parents=True)
-    info = dict(meta, pairs=len(selected), max_states=args.max_states, seconds=args.seconds, jobs=args.jobs)
+    info = dict(meta, pairs=len(selected), max_states=args.max_states, seconds=args.seconds,
+                jobs=args.jobs, spock_gib=args.spock_gib)
     (dest / "run.json").write_text(json.dumps(info, indent=2) + "\n")
 
     def run(r):
@@ -82,7 +90,8 @@ def main():
             raise ValueError("mismatched result ID")
         verify(args.run / key, r, ("probe.spock", "migration.log"))
         program = (args.run / key / "probe.spock").read_bytes()
-        row = compare(cases[r["pair"]], root, cli, program, dest / key, args.seconds, args.max_states)
+        row = compare(cases[r["pair"]], root, cli, program, dest / key, args.seconds,
+                      args.max_states, args.spock_gib)
         return dict(pair=r["pair"], id=key, **row)
 
     counts = Counter()
