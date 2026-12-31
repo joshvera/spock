@@ -9,6 +9,7 @@ const LIVE_CFG: &str = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\
 enum Tlc {
     Ok(u64),
     Liveness,
+    EmptyHead,
 }
 
 fn assert_ends_as_tlc(name: &str, tla: &str, tlc: Tlc) {
@@ -23,8 +24,15 @@ fn assert_ends_as_tlc(name: &str, tla: &str, tlc: Tlc) {
             let agrees = match tlc {
                 Tlc::Ok(n) => report.outcome == Outcome::Ok && report.distinct == n,
                 Tlc::Liveness => matches!(report.outcome, Outcome::TemporalViolated { .. }),
+                Tlc::EmptyHead => {
+                    matches!(&report.outcome, Outcome::Error { message, .. } if message.contains("empty"))
+                }
             };
-            assert!(report.unchecked.is_empty(), "{name}: {:?}", report.unchecked);
+            assert!(
+                matches!(tlc, Tlc::EmptyHead) || report.unchecked.is_empty(),
+                "{name}: {:?}",
+                report.unchecked
+            );
             assert!(
                 agrees,
                 "{name}, optimize={optimize}, {backend:?}: expected {tlc:?}, got {:?} ({} states)\n{}",
@@ -66,4 +74,24 @@ fn exact_enabled_substitutes_let_definitions_in_order() {
          Next == (A /\\ y' = y) \\/ (A /\\ y' = 1 - y)\n\
          Spec == Init /\\ [][Next]_vars\nLive == WF_x(A) => <>(x = 1)\n====\n";
     assert_ends_as_tlc("chained LET in exact_enabled", tla, Tlc::Ok(4));
+}
+
+#[test]
+fn exact_enabled_evaluates_faulting_constant_subscript_before_changes() {
+    for (action, seq, expected, negated) in [
+        ("x' = 1 - x", "<<>>", Tlc::EmptyHead, Tlc::EmptyHead),
+        ("x' = x", "<<>>", Tlc::EmptyHead, Tlc::EmptyHead),
+        (r"FALSE /\ x' = 1 - x", "<<>>", Tlc::Ok(2), Tlc::Liveness),
+        ("x' = 1 - x", "<<1>>", Tlc::Liveness, Tlc::Ok(2)),
+    ] {
+        for (sign, verdict) in [("", expected), ("~", negated)] {
+            let tla = format!(
+                "---- MODULE T ----\nEXTENDS Integers, Sequences\nVARIABLES x, y\n\
+                 Init == x = 0 /\\ y = 0\nNext == y' = 1 - y /\\ x' = x\n\
+                 A == {action}\nSpec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\n\
+                 Live == {sign}WF_<<x, Head({seq})>> (A)\n====\n"
+            );
+            assert_ends_as_tlc(&tla, &tla, verdict);
+        }
+    }
 }

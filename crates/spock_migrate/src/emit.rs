@@ -3414,7 +3414,7 @@ impl<'a> Emitter<'a> {
                     // Abstract actions can leave state fields unconstrained.
                     // A State update would silently copy them from the source.
                     let view = self.view_expr(vars, tscope);
-                    let mut guard_body = if self.projected_action(&expanded, view) {
+                    let mut guard_body = if self.projected_action(&expanded, view, tscope) {
                         let changing = Expr::new(
                             ExprKind::Stutter {
                                 no_stutter: true,
@@ -16131,7 +16131,7 @@ impl<'a> Emitter<'a> {
     // binds x, it can witness a change to x independently of fields
     // supplied by another conjunct. A full State update would require
     // those fields too, or accidentally restrict them to stuttering.
-    fn projected_action(&self, action: &Expr, vars: &Expr) -> bool {
+    fn projected_action(&self, action: &Expr, vars: &Expr, scope: &Scope) -> bool {
         if self.complete_fair_action(action) {
             return false;
         }
@@ -16142,11 +16142,17 @@ impl<'a> Emitter<'a> {
             ExprKind::TupleLit(xs) if !xs.is_empty() => xs.as_slice(),
             _ => std::slice::from_ref(vars),
         };
+        // Constants need no successor binding, but may fault. Keep them
+        // inside the full tuple comparison after the action has succeeded.
+        let mut projected = false;
         fields.iter().all(|item| {
-            let ExprKind::Ident(v) = &item.kind else { return false };
-            if !self.var_set.contains(v.as_str()) {
-                return false;
+            let ExprKind::Ident(v) = &item.kind else {
+                return self.constant_fair_view(item, scope);
+            };
+            if !self.var_set.contains(v.as_str()) || scope.locals.contains_key(v) {
+                return self.constant_fair_view(item, scope);
             }
+            projected = true;
             // For a partial CASE use the exact ENABLED search. A missing OTHER
             // is an error. A disabled branch can never supply a witness.
             if let ExprKind::Case { arms, other } = &action.kind {
@@ -16155,7 +16161,7 @@ impl<'a> Emitter<'a> {
                 return arms.iter().all(|(_, a)| binds(a)) && other.as_deref().is_none_or(binds);
             }
             Self::binds_field(action, v)
-        })
+        }) && projected
     }
 
     fn constant_fair_view(&self, view: &Expr, scope: &Scope) -> bool {
@@ -16183,7 +16189,7 @@ impl<'a> Emitter<'a> {
                 scope.locals.insert(name.to_owned(), to_snake(name));
             }
         }
-        if self.projected_action(&expanded, self.view_expr(&f.vars, &scope)) {
+        if self.projected_action(&expanded, self.view_expr(&f.vars, &scope), &scope) {
             return true;
         }
         let arms = split_disjuncts(&expanded);
@@ -16249,7 +16255,7 @@ impl<'a> Emitter<'a> {
             // Mixed disjunctions share a single enabledness test. For one
             // projected field each equality or choice determines that test.
             let expanded = self.inline_step_action(&f.action, 8);
-            if !self.projected_action(&expanded, view)
+            if !self.projected_action(&expanded, view, &scope)
                 && (self.var_set.len() != 1
                     || split_disjuncts(&expanded).iter().any(|a| {
                         self.is_step_pred_expr(a)

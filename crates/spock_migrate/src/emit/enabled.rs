@@ -37,11 +37,17 @@ impl Emitter<'_> {
         inner.in_step_prop = false;
         inner.in_init = false;
         let mut search = Search { emitter: self, remaining: 4096 };
-        match search.visit(vec![action], &inner, 0) {
+        match search.visit(vec![Goal::Action(action)], &inner, 0) {
             Ok(test) => format!("({test})"),
             Err(reason) => search.emitter.unresolved_expr(format!("ENABLED: {reason}")),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Goal<'a> {
+    Action(&'a Expr),
+    Changed(&'a Expr),
 }
 
 struct Search<'e, 'a> {
@@ -94,26 +100,40 @@ impl Search<'_, '_> {
 
     fn visit(
         &mut self,
-        mut todo: Vec<&Expr>,
+        mut todo: Vec<Goal<'_>>,
         scope: &Scope,
         depth: usize,
     ) -> Result<String, String> {
-        let Some(expr) = todo.pop() else { return Ok("true".into()) };
+        let Some(goal) = todo.pop() else { return Ok("true".into()) };
         if self.remaining == 0 || depth >= 96 {
             return Err("action too large or recursive to expand".into());
         }
         self.remaining -= 1;
         let depth = depth + 1;
+        let expr = match goal {
+            Goal::Action(expr) => expr,
+            Goal::Changed(view) => {
+                // Compare whole views after binding the candidate successor.
+                // A change in the first component must not hide a fault in
+                // another. Use the same type hints as the taken-edge check.
+                let target = prime_state_vars(view, &self.emitter.var_set);
+                let target_scope = self.read_scope(&target, scope)?;
+                let next = self.emitter.emit_view(&target, &target_scope);
+                let current = self.emitter.emit_view(view, scope);
+                let rest = self.visit(todo, scope, depth)?;
+                return Ok(format!("(({next} != {current}) && ({rest}))"));
+            }
+        };
         match &expr.kind {
             ExprKind::ConjList(_) | ExprKind::Infix(InfixOp::And, _, _) => {
-                todo.extend(split_conjuncts(expr).into_iter().rev());
+                todo.extend(split_conjuncts(expr).into_iter().rev().map(Goal::Action));
                 return self.visit(todo, scope, depth);
             }
             ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => {
                 let mut branches = Vec::new();
                 for alt in split_disjuncts(expr) {
                     let mut next = todo.clone();
-                    next.push(alt);
+                    next.push(Goal::Action(alt));
                     branches.push(self.visit(next, scope, depth)?);
                 }
                 return Ok(format!("({})", branches.join(" || ")));
@@ -125,7 +145,7 @@ impl Search<'_, '_> {
                 }
                 let mut inner = scope.clone();
                 let bindings = self.emitter.emit_binders_into(bounds, &domains, &mut inner);
-                todo.push(body);
+                todo.push(Goal::Action(body));
                 let test = self.visit(todo, &inner, depth)?;
                 return Ok(format!("(exists {bindings} {{ {test} }})"));
             }
@@ -274,16 +294,16 @@ impl Search<'_, '_> {
                 return self.visit_with(todo, &sequence, scope, depth);
             }
             ExprKind::Stutter { action, vars, no_stutter } => {
-                let view = self.emitter.view_expr(vars, scope);
-                let test = if *no_stutter {
-                    let target = prime_state_vars(view, &self.emitter.var_set);
-                    ExprKind::Infix(InfixOp::Neq, Box::new(target), Box::new(view.clone()))
-                } else {
-                    ExprKind::Prefix(PrefixOp::Unchanged, vars.clone())
-                };
-                let op = if *no_stutter { InfixOp::And } else { InfixOp::Or };
+                if *no_stutter {
+                    let mut todo = todo;
+                    todo.push(Goal::Changed(self.emitter.view_expr(vars, scope)));
+                    todo.push(Goal::Action(action));
+                    return self.visit(todo, scope, depth);
+                }
+                let test =
+                    Expr::new(ExprKind::Prefix(PrefixOp::Unchanged, vars.clone()), expr.span);
                 let relation = Expr::new(
-                    ExprKind::Infix(op, action.clone(), Box::new(Expr::new(test, expr.span))),
+                    ExprKind::Infix(InfixOp::Or, action.clone(), Box::new(test)),
                     expr.span,
                 );
                 return self.visit_with(todo, &relation, scope, depth);
@@ -376,12 +396,12 @@ impl Search<'_, '_> {
 
     fn visit_with<'b>(
         &mut self,
-        mut todo: Vec<&'b Expr>,
+        mut todo: Vec<Goal<'b>>,
         expr: &'b Expr,
         scope: &Scope,
         depth: usize,
     ) -> Result<String, String> {
-        todo.push(expr);
+        todo.push(Goal::Action(expr));
         self.visit(todo, scope, depth)
     }
 }
