@@ -8806,7 +8806,17 @@ impl<'a> Emitter<'a> {
                                     let st = self.env.structs.get(stn).unwrap();
                                     let ft =
                                         st.fields.iter().find(|(k, _)| k == field).map(|(_, t)| t);
-                                    if needs_str
+                                    if let Some(sum) =
+                                        self.env.sum_fields.get(sn).and_then(|fs| fs.get(field))
+                                        && let Some(ft) = ft
+                                        && let Some((ctor, _)) = self.env.find_sum_variant(sum, ft)
+                                    {
+                                        let wrap = self.env.format_ctor(sum, &ctor);
+                                        first_field_ty.get_or_insert_with(|| Ty::Sum(sum.clone()));
+                                        arms.push(format!(
+                                            "{fq} {{ val }} => {wrap} {{ val: val.{sp_f} }}"
+                                        ));
+                                    } else if needs_str
                                         && let Some(Ty::Enum(en)) = ft
                                         && let Some(ed) = self.env.enums.get(en)
                                     {
@@ -15451,6 +15461,11 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     Some(Ty::Sum(sn)) => {
+                        if let Some(name) =
+                            self.env.sum_fields.get(&sn).and_then(|fs| fs.get(field))
+                        {
+                            return Some(Ty::Sum(name.clone()));
+                        }
                         if let Some(ty) = self.shared_optional_field(&sn, field) {
                             return Some(ty);
                         }

@@ -268,6 +268,9 @@ pub struct TypeEnv {
     pub closed_domain_enums: HashSet<String>,
     pub tagged_enums: BTreeMap<String, TaggedEnumDef>,
     pub sums: BTreeMap<String, SumDef>,
+    /// Projection of a common field whose payload has different scalar types
+    /// on the record variants. Preserve each record's concrete storage.
+    pub sum_fields: HashMap<String, HashMap<String, String>>,
     pub structs: BTreeMap<String, StructDef>,
     pub sentinels: HashMap<String, SentinelInfo>,
     pub consts: BTreeMap<String, ConstInfo>,
@@ -5579,6 +5582,32 @@ fn infer_expr(
                     }
                 }
                 Ty::Sum(sname) => {
+                    if !solver.string_enums
+                        && let Some(sum) = env.record_sum(&sname)
+                        && let [(_, Ty::Struct(a)), (_, Ty::Struct(b))] = sum.variants.as_slice()
+                    {
+                        let ty = |r: &str| {
+                            env.structs
+                                .get(r)?
+                                .fields
+                                .iter()
+                                .find(|(k, _)| k == field)
+                                .map(|(_, t)| solver.resolve_head(t))
+                        };
+                        if let (Some(left), Some(right)) = (ty(a), ty(b))
+                            && matches!(
+                                (&left, &right),
+                                (Ty::Bool, Ty::Atom(_)) | (Ty::Atom(_), Ty::Bool)
+                            )
+                            && let Ty::Sum(tag) = find_or_create_sum_type(&left, &right, "tag", env)
+                        {
+                            env.sum_fields
+                                .entry(sname.clone())
+                                .or_default()
+                                .insert(field.clone(), tag.clone());
+                            return Ty::Sum(tag);
+                        }
+                    }
                     if let Some(sd) = env.sums.get(&sname) {
                         for (_, vt) in &sd.variants {
                             match vt {
@@ -5791,11 +5820,22 @@ fn infer_expr(
                 let unified_v = if matches!(upd.path.last(), Some(ExceptStep::Field(_))) {
                     solver.unify_field(&cur, &vt, env)
                 } else if !solver.string_enums
-                    && let Ty::Sum(name) = &cur
-                    && env.find_sum_variant(name, &solver.resolve(&vt)).is_some()
+                    && match &cur {
+                        // On the first pass the source collection may still be
+                        // empty. Do not force its element type to be the same as
+                        // the placeholder record at the receiving index.
+                        Ty::Struct(_) => {
+                            solver.pass == 0
+                                && upd.path.len() == 1
+                                && matches!(solver.resolve_head(&bt), Ty::Map(_, _))
+                                && matches!(solver.resolve_head(&vt), Ty::Var(_))
+                        }
+                        // Inject a variant without widening a source parameter
+                        // used elsewhere as a map key or a set element.
+                        Ty::Sum(name) => env.find_sum_variant(name, &solver.resolve(&vt)).is_some(),
+                        _ => false,
+                    }
                 {
-                    // Store an injected variant without widening the source
-                    // parameter (it may also index a map or enter a set).
                     cur
                 } else {
                     solver.unify(&cur, &vt)
@@ -5815,10 +5855,27 @@ fn infer_expr(
                         && !env.typeok_covered_vars.contains(name)
                         && let Ty::Var(id) = &bt
                         && let next = solver.resolve_head(&vt)
-                        && matches!(
-                            (&*old, &next),
-                            (Ty::Str | Ty::Int, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str | Ty::Int)
-                        )
+                        && match (&*old, &next) {
+                            (Ty::Str | Ty::Int, Ty::Atom(_)) | (Ty::Atom(_), Ty::Str | Ty::Int) => {
+                                true
+                            }
+                            (Ty::Struct(a), Ty::Struct(b)) if a != b => {
+                                // The variant must be determined by the TLA+
+                                // value itself, independent of its source.
+                                let fields = |n: &str| {
+                                    env.structs.get(n).map(|s| {
+                                        s.fields.iter().map(|(k, _)| k).collect::<BTreeSet<_>>()
+                                    })
+                                };
+                                fields(a) != fields(b)
+                                    && solver.nonrecursive_payload(
+                                        &bt,
+                                        &[(*old).clone(), next.clone()],
+                                        env,
+                                    )
+                            }
+                            _ => false,
+                        }
                     {
                         let ty = find_or_create_sum_type(&old, &next, "entry", env);
                         solver.bind(*id, Ty::Map(mk, Box::new(ty)));
