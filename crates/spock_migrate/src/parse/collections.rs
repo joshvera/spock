@@ -154,7 +154,34 @@ impl ModuleLoader {
             .iter()
             .map(|id| Ok((id.clone(), self.check_imports(id)?)))
             .collect::<Result<_, String>>()?;
+        self.private_builtins = scopes
+            .values()
+            .flat_map(|s| s.builtins.difference(&scopes[root].builtins))
+            .cloned()
+            .collect();
         self.resolve_collections(root, &scopes)
+    }
+
+    // Expanding an alias substitutes its public names throughout its entire
+    // dependency graph, including definitions with their own private imports.
+    fn nested_builtin(
+        &self,
+        root: &str,
+        owner: &str,
+        scopes: &BTreeMap<String, CollectionScope>,
+    ) -> Result<bool, String> {
+        let mut todo = vec![root.to_owned()];
+        let mut seen = HashSet::new();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if scopes[&id].builtins.contains(owner) {
+                return Ok(true);
+            }
+            todo.extend(self.dependencies(&id)?.into_iter().filter(|dep| !is_stdlib_module(dep)));
+        }
+        Ok(false)
     }
 
     fn resolve_collections(
@@ -181,6 +208,12 @@ impl ModuleLoader {
                         continue;
                     }
                     if !def.is_local && !flattened.contains(source.as_str()) {
+                        if self.nested_builtin(id, owner, scopes)? {
+                            return Err(format!(
+                                "cannot expand {} in {id} across private {owner} imports",
+                                def.name
+                            ));
+                        }
                         continue;
                     }
                     let name = if source != root

@@ -246,6 +246,7 @@ pub fn load_module_graph(entry_path: &Path) -> Result<Vec<TlaModule>, String> {
 struct ModuleLoader {
     modules: HashMap<String, TlaModule>,
     let_imports: HashMap<String, Vec<String>>,
+    private_builtins: HashSet<String>,
 }
 
 pub(crate) fn load_resolved_module(
@@ -375,6 +376,17 @@ impl ModuleLoader {
         Ok(root)
     }
 
+    fn dependencies(&self, name: &str) -> Result<Vec<String>, String> {
+        let module = self.get(name)?;
+        Ok(module
+            .extends
+            .iter()
+            .chain(module.instances.iter().map(|i| &i.module))
+            .chain(self.let_imports.get(name).into_iter().flatten())
+            .cloned()
+            .collect())
+    }
+
     fn discover(&mut self, root: &str, dir: Option<&Path>) -> Result<(), String> {
         let mut todo = vec![root.to_owned()];
         let mut seen = HashSet::new();
@@ -382,15 +394,7 @@ impl ModuleLoader {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let module = self.get(&name)?;
-            let imports: Vec<_> = module
-                .extends
-                .iter()
-                .chain(module.instances.iter().map(|i| &i.module))
-                .chain(self.let_imports.get(&name).into_iter().flatten())
-                .cloned()
-                .collect();
-            for dep in imports {
+            for dep in self.dependencies(&name)? {
                 if is_stdlib_module(&dep) {
                     continue;
                 }
@@ -411,21 +415,162 @@ impl ModuleLoader {
     }
 
     fn expanded(&self, root: &str, cfg: &mut crate::cfg::TlcConfig) -> Result<TlaModule, String> {
+        // Global overrides are applied after expansion, when a root constant
+        // and a private builtin of the same name can no longer be separated.
+        for entry in &cfg.constants {
+            if entry.module.is_none()
+                && matches!(entry.kind, crate::cfg::AssignKind::Override(_))
+                && let Some(owner) = collection_owner(&entry.name)
+                && self.private_builtins.contains(owner)
+            {
+                return Err(format!(
+                    "ambiguous override of {} across private {owner} imports",
+                    entry.name
+                ));
+            }
+        }
         let mut merged = merge_extended_modules(self.graph(root)?);
-        let _ = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        let origins = expand_aliased_instances_rec(&mut merged, self, &mut HashSet::new())?;
+        // Flattening A!Val must not make A_Val a source-level config name.
+        for name in cfg
+            .init
+            .iter()
+            .chain(&cfg.next)
+            .chain(&cfg.specification)
+            .chain(&cfg.invariants)
+            .chain(&cfg.properties)
+            .chain(&cfg.constraints)
+            .chain(&cfg.action_constraints)
+            .chain(&cfg.view)
+            .chain(&cfg.symmetry)
+            .chain(&cfg.alias)
+            .chain(&cfg.postcondition)
+        {
+            check_source_name(name, &origins)?;
+        }
+        for entry in &cfg.constants {
+            if entry.module.is_none()
+                || (entry.module.as_ref().is_some_and(|m| m == root || merged.extends.contains(m))
+                    && matches!(entry.kind, crate::cfg::AssignKind::Override(_)))
+            {
+                check_source_name(&entry.name, &origins)?;
+            }
+            if let crate::cfg::AssignKind::Override(target) = &entry.kind {
+                check_source_name(target, &origins)?;
+            }
+        }
         crate::cfg_checks::apply_instance_overrides(&mut merged, cfg, &self.modules)?;
         Ok(merged)
     }
 
     fn graph(&self, root: &str) -> Result<Vec<TlaModule>, String> {
         let mut ordered = Vec::new();
-        self.visit(root, &mut HashSet::new(), &mut HashSet::new(), &mut ordered)?;
+        let private = self.check_flattened_names(root)?;
+        let mut merged = HashSet::new();
+        self.visit(root, &private, &mut HashSet::new(), &mut merged, &mut ordered)?;
+        // Ordinary imports already supplied the unqualified definitions.
+        // A later WITH expansion would silently reuse them even if it binds
+        // the formals differently. Only identity substitutions are redundant.
+        for inst in ordered.iter().flat_map(|m| &m.instances) {
+            if inst.alias.is_some() || !merged.contains(&inst.module) {
+                continue;
+            }
+            for (formal, actual) in &inst.substitutions {
+                // The same spelling in two modules need not refer to the same
+                // declaration. A shared EXTENDS ancestor occurs only once here.
+                let shared = matches!(&actual.kind, ExprKind::Ident(name) if name == formal)
+                    && ordered
+                        .iter()
+                        .filter(|m| {
+                            m.constants.iter().any(|c| c.name == *formal)
+                                || m.variables.contains(formal)
+                                || m.defs.iter().any(|d| d.name == *formal)
+                        })
+                        .count()
+                        == 1;
+                if !shared {
+                    return Err(format!(
+                        "ambiguous unaliased INSTANCE of {} for {formal}",
+                        inst.module
+                    ));
+                }
+            }
+        }
+        // visit coalesces ordinary diamonds by module. A WITH edge back to
+        // a merged module passed the identity proof above. Do not expand
+        // it again or use name equality as a substitute for that proof.
+        let mut definitions = HashSet::new();
+        for module in &mut ordered {
+            module.instances.retain(|i| {
+                i.alias.is_some() || i.substitutions.is_empty() || !merged.contains(&i.module)
+            });
+            for def in &module.defs {
+                if !definitions.insert(&def.name) {
+                    return Err(format!("ambiguous definition {} in {}", def.name, module.name));
+                }
+            }
+        }
         Ok(ordered)
+    }
+
+    // Check the entire unqualified namespace before merging drops duplicates,
+    // including WITH imports whose bodies will only be expanded later. A public
+    // path through a diamond wins over a LOCAL path to the same declaration.
+    fn check_flattened_names(&self, root: &str) -> Result<HashSet<String>, String> {
+        // The strongest path wins. EXTENDS keeps the module's declarations,
+        // INSTANCE binds its formals (even without WITH), and LOCAL INSTANCE
+        // also hides its definitions from subsequent importers.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Reach {
+            Private,
+            Instanced,
+            Extended,
+        }
+        let mut paths = BTreeMap::new();
+        let mut todo = vec![(root, Reach::Extended)];
+        while let Some((id, reach)) = todo.pop() {
+            if is_stdlib_module(id) || paths.get(id).is_some_and(|&old| old >= reach) {
+                continue;
+            }
+            paths.insert(id, reach);
+            let module = self.get(id)?;
+            todo.extend(module.extends.iter().map(|name| (name.as_str(), reach)));
+            for inst in module.instances.iter().filter(|i| i.alias.is_none()) {
+                let edge = if inst.is_local { Reach::Private } else { Reach::Instanced };
+                todo.push((&inst.module, reach.min(edge)));
+            }
+        }
+
+        let mut declarations = HashMap::new();
+        let mut private = HashSet::new();
+        for (id, reach) in paths {
+            let exported = reach != Reach::Private;
+            let module = self.get(id)?;
+            if !exported {
+                private.insert(id.to_owned());
+            }
+            let locals: HashSet<_> = module
+                .defs
+                .iter()
+                .filter(|d| d.is_local || !exported)
+                .map(|d| d.name.as_str())
+                .collect();
+            for name in collect_top_declared_names(module, reach == Reach::Extended).into_keys() {
+                let local = locals.contains(name.as_str());
+                if let Some((other, other_local)) = declarations.insert(name.clone(), (id, local))
+                    && (local || other_local)
+                {
+                    return Err(format!("LOCAL {name} conflicts across modules {other} and {id}"));
+                }
+            }
+        }
+        Ok(private)
     }
 
     fn visit(
         &self,
         id: &str,
+        private: &HashSet<String>,
         active: &mut HashSet<String>,
         done: &mut HashSet<String>,
         ordered: &mut Vec<TlaModule>,
@@ -445,7 +590,7 @@ impl ModuleLoader {
             .map(|i| &i.module);
         for name in &module.extends {
             if !is_stdlib_module(name) {
-                self.visit(name, active, done, ordered)?;
+                self.visit(name, private, active, done, ordered)?;
             }
         }
         for name in instances {
@@ -453,7 +598,7 @@ impl ModuleLoader {
                 continue;
             }
             let start = ordered.len();
-            self.visit(name, active, done, ordered)?;
+            self.visit(name, private, active, done, ordered)?;
             // An unaliased INSTANCE implicitly substitutes matching outer
             // definitions. Record this before merging drops the VARIABLEs.
             let imported = &mut ordered[start..];
@@ -471,7 +616,16 @@ impl ModuleLoader {
         }
         active.remove(id);
         done.insert(id.to_owned());
-        ordered.push(module.clone());
+        let mut module = module.clone();
+        if private.contains(id) {
+            for def in &mut module.defs {
+                def.is_local = true;
+            }
+            for inst in &mut module.instances {
+                inst.is_local = true;
+            }
+        }
+        ordered.push(module);
         Ok(())
     }
 }
@@ -505,12 +659,11 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     let mut seen_consts: HashSet<String> =
         merged.constants.iter().map(|c| c.name.clone()).collect();
     let mut seen_vars: HashSet<String> = merged.variables.iter().cloned().collect();
-    let mut def_index: BTreeMap<String, usize> =
-        merged.defs.iter().enumerate().map(|(i, d)| (d.name.clone(), i)).collect();
+    let mut def_names: HashSet<_> = merged.defs.iter().map(|d| d.name.clone()).collect();
     // Snapshot the unshadowed variables in scope for each definition before later modules can
     // shadow a variable with an operator definition.
     let initial_vars: Vec<String> =
-        merged.variables.iter().filter(|v| !def_index.contains_key(*v)).cloned().collect();
+        merged.variables.iter().filter(|v| !def_names.contains(*v)).cloned().collect();
     let mut def_vars: Vec<Vec<String>> = vec![initial_vars; merged.defs.len()];
 
     for m in iter {
@@ -540,18 +693,14 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
         let cur_vars: Vec<String> = merged
             .variables
             .iter()
-            .filter(|v| !def_index.contains_key(*v) && !m_def_names.contains(v.as_str()))
+            .filter(|v| !def_names.contains(*v) && !m_def_names.contains(v.as_str()))
             .cloned()
             .collect();
+        // The loader has already checked uniqueness across ordinary imports.
         for d in m.defs {
-            if let Some(&idx) = def_index.get(&d.name) {
-                merged.defs[idx] = d;
-                def_vars[idx] = cur_vars.clone();
-            } else {
-                def_index.insert(d.name.clone(), merged.defs.len());
-                merged.defs.push(d);
-                def_vars.push(cur_vars.clone());
-            }
+            def_names.insert(d.name.clone());
+            merged.defs.push(d);
+            def_vars.push(cur_vars.clone());
         }
     }
     // Remove any imported VARIABLE (e.g. `Stuttering`'s `VARIABLE vars`) that is shadowed by an
@@ -559,7 +708,7 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
     // Any fairness written in a module where a shadowed variable was still a variable must keep
     // that module's variable list so `emit` does not treat it as an ordinary outer fairness.
     let shadowed: HashSet<String> =
-        merged.variables.iter().filter(|v| def_index.contains_key(*v)).cloned().collect();
+        merged.variables.iter().filter(|v| def_names.contains(*v)).cloned().collect();
     if !shadowed.is_empty() {
         for (d, vars) in merged.defs.iter_mut().zip(&def_vars) {
             let shadowed_vars: Vec<String> =
@@ -663,7 +812,13 @@ fn check_instance_alias_collisions(
         }
         top_declared.insert(d.name.as_str());
     }
+    let mut expanded = HashSet::new();
     for name in extra_unaliased_defs {
+        // Two LOCAL INSTANCEs of the same module can bind different WITH
+        // values. Their origin strings match, but their bodies need not.
+        if !expanded.insert(name) {
+            return Err(format!("ambiguous unaliased INSTANCE definition {name}"));
+        }
         if top_aliases.contains(name.as_str()) {
             return Err(collide(name));
         }
@@ -976,6 +1131,47 @@ struct ExpandedInstance {
     alias_expr_renames: HashMap<String, Expr>,
 }
 
+fn check_source_name(name: &str, origins: &HashMap<String, String>) -> Result<(), String> {
+    if let Some(origin) = origins.get(name) {
+        return Err(format!("undefined name {name} (generated for {origin})"));
+    }
+    Ok(())
+}
+
+// Run before rewriting qualified calls. Their arguments and LET INSTANCE
+// values are in caller scope, but their operator names are not.
+fn check_source_refs(expr: &Expr, origins: &HashMap<String, String>) -> Result<(), String> {
+    match &expr.kind {
+        ExprKind::Ident(name) => return check_source_name(name, origins),
+        ExprKind::ModuleRef { prefix, op } => {
+            // P(arg)!Op stores its simple arguments in the prefix, as
+            // decoded by rewrite_alias_refs, rather than in the Apply node.
+            for part in prefix {
+                if let Some((_, args)) = part.strip_suffix(')').and_then(|s| s.split_once('(')) {
+                    for arg in args.split(',') {
+                        check_source_name(arg.trim(), origins)?;
+                    }
+                }
+            }
+            return match &op.kind {
+                ExprKind::Apply { args, .. } => {
+                    args.iter().try_for_each(|arg| check_source_refs(arg, origins))
+                }
+                ExprKind::RecordLit(_) => check_source_refs(op, origins),
+                _ => Ok(()),
+            };
+        }
+        _ => {}
+    }
+    let mut result = Ok(());
+    crate::emit::visit_expr_children(expr, &mut |child| {
+        if result.is_ok() {
+            result = check_source_refs(child, origins);
+        }
+    });
+    result
+}
+
 /// Record a name introduced by `INSTANCE` expansion (such as `M_Val` from `M!Val`) and refuse the
 /// module if that name is already declared in scope with a different origin.
 fn register_expanded_name(
@@ -1069,13 +1265,18 @@ fn collect_expr_declared_names(expr: &Expr, out: &mut HashMap<String, String>) {
     });
 }
 
-fn collect_top_declared_names(module: &TlaModule) -> HashMap<String, String> {
+fn collect_top_declared_names(
+    module: &TlaModule,
+    include_formals: bool,
+) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    for c in &module.constants {
-        out.entry(c.name.clone()).or_insert_with(|| format!("constant {}", c.name));
-    }
-    for v in &module.variables {
-        out.entry(v.clone()).or_insert_with(|| format!("variable {v}"));
+    if include_formals {
+        for c in &module.constants {
+            out.entry(c.name.clone()).or_insert_with(|| format!("constant {}", c.name));
+        }
+        for v in &module.variables {
+            out.entry(v.clone()).or_insert_with(|| format!("variable {v}"));
+        }
     }
     for inst in &module.instances {
         if let Some(alias) = &inst.alias {
@@ -1094,7 +1295,7 @@ fn collect_top_declared_names(module: &TlaModule) -> HashMap<String, String> {
 }
 
 fn collect_all_declared_names(module: &TlaModule) -> HashMap<String, String> {
-    let mut out = collect_top_declared_names(module);
+    let mut out = collect_top_declared_names(module, true);
     for inst in &module.instances {
         for p in &inst.params {
             out.entry(p.name.clone()).or_insert_with(|| format!("INSTANCE parameter {}", p.name));
@@ -1170,44 +1371,46 @@ fn expand_single_instance(
         }
     }
 
-    // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
-    // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
-    // or overridden by a same-named constant/var/type in parent.
+    // A nested expansion can introduce unqualified definitions that the
+    // outer graph has never seen. By now shared instances have already
+    // been coalesced, so a name collision cannot prove a shared binding.
     let mut to_emit = Vec::new();
     let mut internal_param_ops: HashMap<String, String> = HashMap::new();
     for d in &sub.defs {
         if inst.alias.is_none()
+            && (parent_defs.contains(&d.name)
+                || parent_consts.contains(&d.name)
+                || parent_vars.contains(&d.name))
+        {
+            let origin =
+                sub_origins.get(&d.name).map(|name| format!(" ({name})")).unwrap_or_default();
+            return Err(format!(
+                "ambiguous unaliased INSTANCE definition {}{origin} from {}. Use a named instance, A == INSTANCE {} WITH ...",
+                d.name, inst.module, inst.module
+            ));
+        }
+        if sub_map.contains_key(&d.name) {
+            return Err(format!(
+                "ambiguous substitution of definition {} in {}",
+                d.name, inst.module
+            ));
+        }
+        if inst.alias.is_none()
             && let Some(orig) = sub_origins.get(&d.name)
         {
             register_expanded_name(declared, &d.name, orig.clone())?;
-            alias_renames.entry(orig.clone()).or_insert_with(|| d.name.clone());
+            if !d.is_local {
+                alias_renames.entry(orig.clone()).or_insert_with(|| d.name.clone());
+            }
             expanded_origins.insert(d.name.clone(), orig.clone());
             to_emit.push((d.name.clone(), d.clone()));
             continue;
         }
-        if let Some(rep) = sub_map.get(&d.name) {
-            if let Some(alias) = &inst.alias
-                && is_let_local
-            {
-                let key = format!("{alias}!{}", d.name);
-                match &rep.kind {
-                    ExprKind::Ident(n) => {
-                        alias_renames.insert(key, n.clone());
-                    }
-                    _ => {
-                        alias_expr_renames.insert(key, rep.clone());
-                    }
-                }
-            }
-            continue;
-        }
-        if d.params.is_empty()
-            && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
-            && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
-        {
-            continue;
-        }
-        if (!is_let_local || inst.alias.is_none()) && parent_vars.contains(&d.name) {
+        let number_set =
+            d.params.is_empty() && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet);
+        if number_set && d.is_local {
+            // Keep membership tests symbolic without exporting the private set.
+            sub_map.insert(d.name.clone(), d.body.clone());
             continue;
         }
         if let Some(alias) = &inst.alias {
@@ -1218,9 +1421,19 @@ fn expand_single_instance(
             };
             register_expanded_name(declared, &prefixed, orig.clone())?;
             expanded_origins.insert(prefixed.clone(), orig.clone());
-            if !inst.params.is_empty() {
+            // LOCAL definitions still need internal rewrites, but never
+            // enter the caller's table of qualified names.
+            if number_set && inst.params.is_empty() {
+                // Keep both internal and qualified membership tests symbolic.
+                // The exported definition is still needed for nested aliases.
+                sub_map.insert(d.name.clone(), d.body.clone());
+                alias_expr_renames.insert(orig, d.body.clone());
+                to_emit.push((prefixed, d.clone()));
+            } else if !inst.params.is_empty() {
                 internal_param_ops.insert(d.name.clone(), prefixed.clone());
-                param_inst_renames.insert(orig, prefixed.clone());
+                if !d.is_local {
+                    param_inst_renames.insert(orig, prefixed.clone());
+                }
                 let mut nd = d.clone();
                 let mut new_params: Vec<OpParam> = inst.params.clone();
                 new_params.extend(nd.params);
@@ -1229,10 +1442,12 @@ fn expand_single_instance(
             } else {
                 sub_map
                     .insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
-                alias_renames.insert(orig, prefixed.clone());
+                if !d.is_local {
+                    alias_renames.insert(orig, prefixed.clone());
+                }
                 to_emit.push((prefixed, d.clone()));
             }
-        } else if is_let_local || !parent_defs.contains(&d.name) {
+        } else {
             register_expanded_name(
                 declared,
                 &d.name,
@@ -1255,6 +1470,8 @@ fn expand_single_instance(
         !parent_vars.contains(target) || !targets.insert(target)
     });
     for (prefixed, mut d) in to_emit {
+        // Keep the alias visible inside this module, but do not re-export it.
+        d.is_local |= inst.is_local;
         let mut local_map = sub_map.clone();
         for p in &d.params {
             local_map.remove(&p.name);
@@ -1370,6 +1587,12 @@ fn expand_let_instances_in_expr(
                     &mut let_declared,
                     true,
                 )?;
+                if !expanded.expanded_origins.is_empty() {
+                    check_source_refs(body, &expanded.expanded_origins)?;
+                    for def in defs {
+                        check_source_refs(&def.body, &expanded.expanded_origins)?;
+                    }
+                }
                 if inst.alias.is_none() {
                     for name in &expanded.unaliased_def_names {
                         if let_aliases.contains(name) {
@@ -1542,6 +1765,31 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) -> Result<()
     Ok(())
 }
 
+// Ignore source spans and substitution order, but never equate identifiers
+// by spelling. Two callers can each bind Foo to a different value.
+fn same_literal(a: &Expr, b: &Expr) -> bool {
+    use ExprKind::*;
+    match (&a.kind, &b.kind) {
+        (Bool(x), Bool(y)) => x == y,
+        (Int(x), Int(y)) => x == y,
+        (Str(x), Str(y)) => x == y,
+        (SetLit(xs), SetLit(ys)) => {
+            xs.iter().all(|x| ys.iter().any(|y| same_literal(x, y)))
+                && ys.iter().all(|y| xs.iter().any(|x| same_literal(x, y)))
+        }
+        (TupleLit(xs), TupleLit(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_literal(x, y))
+        }
+        (RecordLit(xs), RecordLit(ys)) => same_bindings(xs, ys),
+        _ => false,
+    }
+}
+
+fn same_bindings(xs: &[(String, Expr)], ys: &[(String, Expr)]) -> bool {
+    xs.len() == ys.len()
+        && xs.iter().all(|(k, x)| ys.iter().any(|(l, y)| k == l && same_literal(x, y)))
+}
+
 fn expand_aliased_instances_rec(
     merged: &mut TlaModule,
     loader: &ModuleLoader,
@@ -1554,6 +1802,7 @@ fn expand_aliased_instances_rec(
     let parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
     let mut module_declared = collect_all_declared_names(merged);
 
+    let mut alias_expr_renames = HashMap::new();
     let mut alias_renames: HashMap<String, String> = HashMap::new();
     let mut param_inst_renames: HashMap<String, String> = HashMap::new();
     let mut expanded_origins: HashMap<String, String> = HashMap::new();
@@ -1561,7 +1810,7 @@ fn expand_aliased_instances_rec(
     let mut unaliased_def_names: Vec<String> = Vec::new();
     let mut unaliased_aliases: Vec<String> = Vec::new();
 
-    for inst in &instances {
+    for (index, inst) in instances.iter().enumerate() {
         if is_stdlib_module(&inst.module) {
             continue;
         }
@@ -1569,7 +1818,48 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let (sub, sub_origins) = load_instance_module(&inst.module, loader, visited)?;
+        let (mut sub, sub_origins) = load_instance_module(&inst.module, loader, visited)?;
+        // Coalesce a diamond only if every formal has an explicit literal
+        // value. Prefer a public import when both paths exist.
+        if inst.alias.is_none()
+            && inst.params.is_empty()
+            && sub
+                .constants
+                .iter()
+                .map(|c| &c.name)
+                .chain(&sub.variables)
+                .all(|name| inst.substitutions.iter().any(|(k, _)| k == name))
+            && instances.iter().enumerate().any(|(j, other)| {
+                (other.is_local, j) < (inst.is_local, index)
+                    && other.module == inst.module
+                    && other.alias.is_none()
+                    && other.params.is_empty()
+                    && same_bindings(&inst.substitutions, &other.substitutions)
+            })
+        {
+            continue;
+        }
+        // The two graphs can also EXTEND the same module. Reuse its own
+        // definitions only when WITH leaves all of its formals (including
+        // inherited ones) untouched. Names added by nested instances are
+        // not definitions of this common source.
+        if inst.alias.is_none() {
+            for source in &sub.extends {
+                if is_stdlib_module(source) || !merged.extends.contains(source) {
+                    continue;
+                }
+                let rebound = loader.graph(source)?.iter().any(|m| {
+                    inst.substitutions.iter().any(|(name, _)| {
+                        m.variables.contains(name) || m.constants.iter().any(|c| c.name == *name)
+                    })
+                });
+                if !rebound {
+                    let common = loader.get(source)?;
+                    sub.defs
+                        .retain(|d| !common.defs.iter().any(|original| original.name == d.name));
+                }
+            }
+        }
         let expanded = expand_single_instance(
             inst,
             &sub,
@@ -1586,6 +1876,7 @@ fn expand_aliased_instances_rec(
         }
         expanded_origins.extend(expanded.expanded_origins);
         alias_renames.extend(expanded.alias_renames);
+        alias_expr_renames.extend(expanded.alias_expr_renames);
         param_inst_renames.extend(expanded.param_inst_renames);
         added_defs.extend(expanded.defs);
     }
@@ -1594,15 +1885,24 @@ fn expand_aliased_instances_rec(
         check_instance_alias_collisions(merged, &unaliased_def_names, &unaliased_aliases)?;
     }
 
-    let empty_expr_renames = HashMap::new();
-    if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
+    if !expanded_origins.is_empty() {
+        for expr in
+            merged.defs.iter().map(|d| &d.body).chain(merged.assumes.iter().map(|a| &a.expr)).chain(
+                instances.iter().flat_map(|i| i.substitutions.iter().map(|(_, value)| value)),
+            )
+        {
+            check_source_refs(expr, &expanded_origins)?;
+        }
+    }
+    if !alias_renames.is_empty() || !param_inst_renames.is_empty() || !alias_expr_renames.is_empty()
+    {
         // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.
         for d in &mut merged.defs {
             d.body = rewrite_alias_refs(
                 &d.body,
                 &alias_renames,
                 &param_inst_renames,
-                &empty_expr_renames,
+                &alias_expr_renames,
             );
         }
         for a in &mut merged.assumes {
@@ -1610,7 +1910,7 @@ fn expand_aliased_instances_rec(
                 &a.expr,
                 &alias_renames,
                 &param_inst_renames,
-                &empty_expr_renames,
+                &alias_expr_renames,
             );
         }
     }
@@ -1625,7 +1925,7 @@ fn expand_aliased_instances_rec(
     let all_parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
     let enclosing_aliases: HashSet<String> =
         merged.instances.iter().filter_map(|i| i.alias.clone()).chain(unaliased_aliases).collect();
-    let mut top_declared = collect_top_declared_names(merged);
+    let mut top_declared = collect_top_declared_names(merged, true);
     for (k, v) in &module_declared {
         if all_parent_defs.contains(k) {
             top_declared.insert(k.clone(), v.clone());
@@ -3893,6 +4193,8 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
                         "operator_definition" => {
                             let mut def = lower_op_def(ch, src, true);
                             if recursive_names.contains_key(def.name.as_str()) {
+                                // The preceding public RECURSIVE declaration exports the name.
+                                def.is_local = false;
                                 def.is_recursive = true;
                             }
                             defs.push(def);
@@ -3900,6 +4202,8 @@ fn lower_module(node: Node<'_>, src: &str) -> Result<TlaModule, String> {
                         "function_definition" => {
                             let mut def = lower_func_def(ch, src, true);
                             if recursive_names.contains_key(def.name.as_str()) {
+                                // The preceding public RECURSIVE declaration exports the name.
+                                def.is_local = false;
                                 def.is_recursive = true;
                             }
                             defs.push(def);
