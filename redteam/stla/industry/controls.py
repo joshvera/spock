@@ -156,9 +156,15 @@ def symmetry_control(case, root, spock, seconds, reference, check, model, *,
     # Spock already explored the full graph. Require every other byte of the
     # migration log to agree, including all enum and variant metadata.
     name = re.search(r"^[ \t]*SYMMETRY[ \t]+(\w+)", model["config"], re.M)[1]
-    notice = (f"diagnostics:\n  - SYMMETRY {name} disabled: shared model-value type "
-              "includes fixed atoms, exploring unreduced states\n")
-    notes = model["migration"].replace(notice, "", 1)
+    notes = model["migration"]
+    for reason in (
+        "shared model-value type includes fixed atoms",
+        "expression is outside supported whole-set permutations",
+    ):
+        notice = f"diagnostics:\n  - SYMMETRY {name} disabled: {reason}, exploring unreduced states\n"
+        if notice in notes:
+            notes = notes.replace(notice, "", 1)
+            break
     plain = dict(model, config=config, migration=notes)
     if classify(expected, reference, expected, check, **plain)["status"] != "witness-match":
         return False

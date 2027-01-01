@@ -58,3 +58,31 @@ class SymmetryControl(unittest.TestCase):
                     TRACE.replace("NoLateCAS", "Other")):
             self.assertFalse(ok(original=bad))
             self.assertFalse(ok(control=bad))
+
+    def test_unsupported_symmetry_notice_and_rejects_both_notices(self):
+        first = ("diagnostics:\n  - SYMMETRY Servers disabled: shared model-value type "
+                 "includes fixed atoms, exploring unreduced states\n")
+        second = ("diagnostics:\n  - SYMMETRY Servers disabled: expression is outside "
+                  "supported whole-set permutations, exploring unreduced states\n")
+        both = (
+            "diagnostics:\n"
+            "  - SYMMETRY Servers disabled: shared model-value type includes fixed atoms, "
+            "exploring unreduced states\n"
+            "  - SYMMETRY Servers disabled: expression is outside supported whole-set "
+            "permutations, exploring unreduced states\n"
+        )
+        reduced = TRACE.replace("5 distinct", "4 distinct")
+        config = CONFIG + "SYMMETRY Servers\n"
+
+        def ok(message=second, notes=""):
+            model = dict(config=config, source="", code=SOURCE, migration=message)
+            with patch("controls._stage"), patch("controls.execute", return_value=(0, 0, notes, SOURCE)):
+                return symmetry_control(None, None, None, 5, reduced, failure(), model,
+                                        captured=TRACE, expected=12)
+
+        self.assertTrue(ok(message=second))
+        self.assertFalse(ok(message=second.replace("Servers", "Nodes")))
+        self.assertFalse(ok(message=second + second))
+        self.assertFalse(ok(message=first + second))
+        self.assertFalse(ok(message=both))
+        self.assertFalse(ok(notes=second))
