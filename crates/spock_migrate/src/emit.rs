@@ -12,7 +12,7 @@ mod typeok;
 
 use crate::action::{
     FairnessSpec, SpecStructure, SplitTagVar, analyze_tag_set_splitting, collect_unchanged_vars,
-    detect_inline_subactions, expr_has_prime, extract_symmetry_types, extract_tag_guard,
+    detect_inline_subactions, expr_has_prime, extract_symmetry_types_in_module, extract_tag_guard,
     free_idents, is_action_disjunction, is_action_expr, primed_refs, subst_expr, unpack_spec,
 };
 use crate::ast::*;
@@ -256,7 +256,7 @@ pub(super) fn emit_configured(
     {
         let env = crate::infer::infer_module(&fixed, cfg, &Default::default());
         let retry = emit_layout(&fixed, cfg, &env, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
@@ -264,11 +264,19 @@ pub(super) fn emit_configured(
         && let Some(indexed) = indexed_set_rows(&selected)
     {
         let retry = infer_and_emit_layout(&indexed, cfg, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
     output
+}
+
+fn is_symmetry_disabled_diag(d: &Diagnostic, sym: &str) -> bool {
+    d.message.starts_with(&format!("SYMMETRY {sym} disabled:"))
+}
+
+fn only_symmetry_disabled(diags: &[Diagnostic]) -> bool {
+    diags.iter().all(|d| d.message.starts_with("SYMMETRY ") && d.message.contains(" disabled:"))
 }
 
 /// Emits `module` with the shapes its unchecked type invariants give variables, but for those that
@@ -672,7 +680,7 @@ fn emit_layout(
             }
         }
         let retry = emit_layout(module, cfg, &wide, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
@@ -709,7 +717,7 @@ fn emit_layout(
     {
         let env = crate::infer::infer_module(&specialized, cfg, &Default::default());
         let retry = emit_layout(&specialized, cfg, &env, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             return retry;
         }
     }
@@ -742,7 +750,7 @@ fn emit_layout(
             used.defs.retain(|d| live.contains(&d.name));
             let env = crate::infer::infer_with_string_enums(&used, cfg, false);
             let retry = emit_layout(&used, cfg, &env, opts, None);
-            if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
                 return retry;
             }
         }
@@ -766,9 +774,10 @@ fn emit_layout(
             crate::infer::infer_specialized(&slice, &layout)
         };
         let mut retry = emit_layout(&slice, &layout, &env, opts, None);
-        if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+        if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
             if let Some(sym) = &cfg.symmetry
                 && layout.symmetry.is_none()
+                && !retry.diagnostics.iter().any(|d| is_symmetry_disabled_diag(d, sym))
             {
                 retry.diagnostics.push(Diagnostic {
                     message: format!("SYMMETRY {sym} disabled: shared model-value type includes fixed atoms, exploring unreduced states"),
@@ -810,7 +819,7 @@ fn emit_layout(
         });
         if has_record_history || joined_map_field {
             let retry = emit_layout(module, cfg, &records, opts, None);
-            if retry.typecheck_errors.is_empty() && retry.diagnostics.is_empty() {
+            if retry.typecheck_errors.is_empty() && only_symmetry_disabled(&retry.diagnostics) {
                 return retry;
             }
         }
@@ -15926,11 +15935,30 @@ impl<'a> Emitter<'a> {
         {
             return self.emit_except(original, updates, scope, expected);
         }
-        let mut base_ty = expected.cloned().or_else(|| self.guess_expr_ty(base, scope));
+        let source_ty = self.guess_expr_ty(base, scope);
+        let mut base_ty = expected.cloned().or_else(|| source_ty.clone());
+        // Sequential field updates preserve @ but cannot change the variant.
+        let writes_tag = |ty: Option<&Ty>| {
+            let Some(Ty::TaggedEnum(name)) = ty else { return false };
+            let Some(te) = self.env.tagged_enums.get(name) else { return false };
+            updates
+                .iter()
+                .any(|u| matches!(u.path.as_slice(), [ExceptStep::Field(f)] if *f == te.tag_field))
+        };
+        if updates.len() > 1 && (writes_tag(source_ty.as_ref()) || writes_tag(base_ty.as_ref())) {
+            let mut fields = HashSet::new();
+            for update in updates {
+                if let [ExceptStep::Field(field)] = update.path.as_slice()
+                    && !fields.insert(field)
+                {
+                    return self.unresolved_expr(format!("repeated tagged EXCEPT field `{field}`"));
+                }
+            }
+        }
         // Special case: `[te_val EXCEPT !.tag = "Other", ...]` where `base` is a `TaggedEnum`
         // (e.g. `opQ[proc][idx].req: Request`) and updating its tag field turns it into a
         // `Struct` (e.g. `FreeRegValue { adr, val, op: Op::Free }`, optionally wrapped in `Sum`)!
-        if let Some(Ty::TaggedEnum(tn)) = self.guess_expr_ty(base, scope)
+        if let Some(Ty::TaggedEnum(tn)) = source_ty
             && let Some(te) = self.env.tagged_enums.get(&tn).cloned()
             && updates
                 .iter()
@@ -16089,10 +16117,17 @@ impl<'a> Emitter<'a> {
                     _ => None,
                 })
                 .collect();
-            if let Some(v) = te
-                .variants
-                .iter()
-                .find(|v| upd_map.keys().all(|uf| v.fields.iter().any(|(k, _)| k == uf)))
+            // Repeated writes must see the previous result. Shared fields
+            // need the per-variant match emitted by apply_except_path.
+            if upd_map.len() == updates.len()
+                && upd_map.keys().all(|key| {
+                    te.variants.iter().filter(|v| v.fields.iter().any(|(f, _)| f == key)).count()
+                        == 1
+                })
+                && let Some(v) = te
+                    .variants
+                    .iter()
+                    .find(|v| upd_map.keys().all(|uf| v.fields.iter().any(|(k, _)| k == uf)))
             {
                 let fq = self.env.format_ctor(&te.name, &v.ctor_name);
                 let pat_fields: Vec<String> = v.fields.iter().map(|(k, _)| to_snake(k)).collect();
@@ -17571,11 +17606,35 @@ impl<'a> Emitter<'a> {
         if !has_liveness
             && !has_temporal_ext
             && let Some(sym_name) = &self.cfg.symmetry
-            && let Some(def) = self.defs.get(sym_name.as_str())
         {
-            let syms = extract_symmetry_types(&def.body, self.env, &self.defs);
-            if !syms.is_empty() {
-                out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
+            match self.defs.get(sym_name.as_str()) {
+                None => self
+                    .unsupported_errors
+                    .push(format!("unknown SYMMETRY operator `{sym_name}` in .cfg")),
+                Some(def) => match extract_symmetry_types_in_module(
+                    sym_name,
+                    &def.body,
+                    self.module,
+                    self.cfg,
+                    self.env,
+                    &self.defs,
+                ) {
+                    Some(syms) if !syms.is_empty() => {
+                        out.push_str(&format!("    symmetry = [{}];\n", syms.join(", ")));
+                    }
+                    Some(_) => {}
+                    None => {
+                        if !self.diagnostics.iter().any(|d| is_symmetry_disabled_diag(d, sym_name))
+                        {
+                            self.diagnostics.push(Diagnostic {
+                                message: format!(
+                                    "SYMMETRY {sym_name} disabled: expression is outside supported whole-set permutations, exploring unreduced states"
+                                ),
+                                span: None,
+                            });
+                        }
+                    }
+                },
             }
         }
 

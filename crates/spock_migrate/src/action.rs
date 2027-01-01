@@ -61,7 +61,10 @@ pub(crate) fn prepare_spec(module: &mut TlaModule, cfg: &TlcConfig) -> Result<()
     if !module.variables.is_empty()
         && let Some(name) = &cfg.specification
     {
-        let spec = unpack_spec(module, cfg);
+        let (spec, issue) = unpack_spec_parts(module, cfg);
+        if let Some(reason) = issue {
+            return Err(format!("SPECIFICATION `{name}` in .cfg has {reason}"));
+        }
         if spec.next_op.is_none() && spec.next_expr.is_none() {
             return Err(format!(
                 "SPECIFICATION `{name}` in .cfg has no recognized next-state action"
@@ -154,6 +157,11 @@ fn name_inline_init(module: &mut TlaModule, cfg: &TlcConfig) {
 
 /// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
 pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
+    unpack_spec_parts(module, cfg).0
+}
+
+// prepare_spec checks the decomposition before inference or emission uses it.
+fn unpack_spec_parts(module: &TlaModule, cfg: &TlcConfig) -> (SpecStructure, Option<&'static str>) {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
     let mut out = SpecStructure {
         init_op: cfg.init.clone(),
@@ -162,11 +170,11 @@ pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
         fairness: vec![],
     };
 
-    if let Some(spec_name) = &cfg.specification
-        && let Some(def) = defs.get(spec_name.as_str())
-    {
-        unpack_spec_expr(&def.body, &defs, &mut out);
-    }
+    let issue = cfg
+        .specification
+        .as_deref()
+        .and_then(|name| defs.get(name))
+        .and_then(|def| unpack_spec_expr(&def.body, &defs, cfg, &mut out).err());
 
     // Fallbacks if cfg didn't specify INIT/NEXT explicitly.
     if out.init_op.is_none() {
@@ -189,10 +197,27 @@ pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
             .map(|d| d.name.clone());
     }
 
-    out
+    (out, issue)
 }
 
-fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStructure) {
+fn set_next(out: &mut SpecStructure, action: &Expr) -> Result<(), &'static str> {
+    if out.next_op.is_some() || out.next_expr.is_some() {
+        return Err("multiple next-state actions");
+    }
+    if let ExprKind::Ident(n) = &action.kind {
+        out.next_op = Some(n.clone());
+    } else {
+        out.next_expr = Some(action.clone());
+    }
+    Ok(())
+}
+
+fn unpack_spec_expr(
+    expr: &Expr,
+    defs: &HashMap<&str, &OpDef>,
+    cfg: &TlcConfig,
+    out: &mut SpecStructure,
+) -> Result<(), &'static str> {
     for c in split_conjuncts(expr) {
         match &c.kind {
             ExprKind::Ident(name) => {
@@ -201,41 +226,63 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     && d.params.is_empty()
                     && contains_temporal_or_stutter(&d.body, defs, 0)
                 {
-                    unpack_spec_expr(&d.body, defs, out);
+                    unpack_spec_expr(&d.body, defs, cfg, out)?;
                 } else if out.init_op.is_none() {
                     out.init_op = Some(name.clone());
+                } else {
+                    return Err("multiple initial predicates");
                 }
             }
             ExprKind::Prefix(PrefixOp::Always, inner) => {
-                if let ExprKind::Stutter { action, .. } = &inner.kind {
-                    if let ExprKind::Ident(n) = &action.kind {
-                        out.next_op = Some(n.clone());
-                    } else {
-                        out.next_expr = Some((**action).clone());
-                    }
-                }
+                let ExprKind::Stutter { action, .. } = &inner.kind else {
+                    return Err("an unsupported boxed next-state clause");
+                };
+                set_next(out, action)?;
             }
-            ExprKind::Stutter { action, .. } => {
-                if let ExprKind::Ident(n) = &action.kind {
-                    out.next_op = Some(n.clone());
-                } else {
-                    out.next_expr = Some((**action).clone());
+            ExprKind::Stutter { action, .. } => set_next(out, action)?,
+            // A configured flag can enable a fairness obligation. It is not
+            // another predicate on the initial state (e.g. WALReclaim).
+            ExprKind::Infix(InfixOp::Implies, flag, fair)
+                if matches!(fair.kind, ExprKind::Fairness { .. }) =>
+            {
+                use crate::cfg::{AssignKind, CfgVal};
+                let enabled = match &flag.kind {
+                    ExprKind::Bool(b) => Some(*b),
+                    ExprKind::Ident(n) => cfg.constants.iter().find_map(|a| {
+                        if a.module.is_none()
+                            && a.name == *n
+                            && let AssignKind::Value(CfgVal::Bool(b)) = a.kind
+                        {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                };
+                if enabled.ok_or("an unresolved fairness condition")? {
+                    collect_fairness(fair, &mut Vec::new(), &mut out.fairness)?;
                 }
             }
             ExprKind::Fairness { .. } | ExprKind::Quant { kind: QuantKind::Forall, .. } => {
-                collect_fairness(c, &mut Vec::new(), &mut out.fairness);
+                collect_fairness(c, &mut Vec::new(), &mut out.fairness)?;
             }
-            _ => {}
+            _ => return Err("an unsupported initial or next-state clause"),
         }
     }
+    Ok(())
 }
 
 /// A nested universal adds a binder to every fairness clause below it.
 /// Conjuncts share the enclosing binders, but not each other's inner binders.
-fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<FairnessSpec>) {
+fn collect_fairness(
+    expr: &Expr,
+    binders: &mut Vec<QuantBound>,
+    out: &mut Vec<FairnessSpec>,
+) -> Result<(), &'static str> {
     // Nothing is in `{}`, so this asks for nothing, and `{}` alone has no element type to emit.
     if binders.iter().any(|b| matches!(&b.domain.kind, ExprKind::SetLit(xs) if xs.is_empty())) {
-        return;
+        return Ok(());
     }
     for clause in split_conjuncts(expr) {
         match &clause.kind {
@@ -252,12 +299,13 @@ fn collect_fairness(expr: &Expr, binders: &mut Vec<QuantBound>, out: &mut Vec<Fa
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
                 let outer = binders.len();
                 binders.extend_from_slice(bounds);
-                collect_fairness(body, binders, out);
+                collect_fairness(body, binders, out)?;
                 binders.truncate(outer);
             }
-            _ => {}
+            _ => return Err("an unsupported initial or next-state clause"),
         }
     }
+    Ok(())
 }
 
 fn contains_temporal_or_stutter(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth: usize) -> bool {
@@ -279,6 +327,11 @@ fn contains_temporal_or_stutter(expr: &Expr, defs: &HashMap<&str, &OpDef>, depth
         ExprKind::Infix(InfixOp::And, a, b) => {
             contains_temporal_or_stutter(a, defs, depth + 1)
                 || contains_temporal_or_stutter(b, defs, depth + 1)
+        }
+        ExprKind::Infix(InfixOp::Implies, _, rhs)
+            if matches!(rhs.kind, ExprKind::Fairness { .. }) =>
+        {
+            true
         }
         ExprKind::Quant { body, .. } => contains_temporal_or_stutter(body, defs, depth + 1),
         _ => false,
@@ -1380,41 +1433,245 @@ pub fn extract_symmetry_types(
     expr: &Expr,
     env: &TypeEnv,
     defs: &HashMap<&str, &OpDef>,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_symmetry_types(expr, env, defs, &mut out, 0);
-    out
+) -> Option<Vec<String>> {
+    let ctx = SymmetryCtx { env, defs, module: None, cfg: None };
+    ctx.extract(expr)
 }
 
-fn collect_symmetry_types(
+/// Extract symmetry atom type names with full access to `.cfg` overrides
+/// (global and module-scoped) and module declarations.
+pub(crate) fn extract_symmetry_types_in_module(
+    sym_name: &str,
     expr: &Expr,
+    module: &TlaModule,
+    cfg: &TlcConfig,
     env: &TypeEnv,
     defs: &HashMap<&str, &OpDef>,
-    out: &mut Vec<String>,
-    depth: usize,
-) {
-    if depth > 6 {
-        return;
+) -> Option<Vec<String>> {
+    let ctx = SymmetryCtx { env, defs, module: Some(module), cfg: Some(cfg) };
+    let eff_sym = ctx.resolve_override_name(sym_name)?;
+    if ctx.has_cfg_value(&eff_sym) {
+        return None;
     }
-    match &expr.kind {
-        ExprKind::Apply { callee, args } => {
-            if let ExprKind::Ident(f) = &callee.kind {
-                if f == "Permutations"
-                    && args.len() == 1
-                    && let ExprKind::Ident(arg) = &args[0].kind
-                {
-                    // Resolve `MCAcceptor` -> `Acceptor` via cfg_overrides if needed.
-                    let base_name = env
-                        .cfg_overrides
-                        .iter()
-                        .find_map(|(k, v)| if v == arg { Some(k.as_str()) } else { None })
-                        .unwrap_or(arg.as_str());
-                    if let Some(at) = env.atom_types.get(base_name)
-                        && !out.contains(&at.spock_name)
-                    {
-                        out.push(at.spock_name.clone());
+    let body = if eff_sym != sym_name {
+        let def = defs.get(eff_sym.as_str())?;
+        if !def.params.is_empty() {
+            return None;
+        }
+        &def.body
+    } else {
+        expr
+    };
+    ctx.extract(body)
+}
+
+struct SymmetryCtx<'a> {
+    env: &'a TypeEnv,
+    defs: &'a HashMap<&'a str, &'a OpDef>,
+    module: Option<&'a TlaModule>,
+    cfg: Option<&'a TlcConfig>,
+}
+
+impl<'a> SymmetryCtx<'a> {
+    fn extract(&self, expr: &Expr) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        self.collect_symmetry_types(expr, &mut out, 0)?;
+        // TLC 2.19 Tool.getSymmetryPerms disables reduction when the outer
+        // operator has at least as many arguments as there are permutations.
+        // For two atoms, IF and a two-argument wrapper hit this threshold,
+        // whereas a direct Permutations(S) still reduces the state space.
+        let arity = match &expr.kind {
+            ExprKind::If { .. } => 3,
+            ExprKind::Apply { args, .. } => args.len(),
+            ExprKind::Infix(InfixOp::Cup, ..) => 2,
+            _ => 0,
+        };
+        if arity >= 2 {
+            // TLC tests the size of the union before closing the group.
+            let mut total = 0usize;
+            for name in &out {
+                let atoms = self.env.atom_types.values().find(|a| a.spock_name == *name)?;
+                let mut permutations = 1usize;
+                for n in 2..=atoms.model_atoms.len() {
+                    permutations = permutations.saturating_mul(n);
+                    if permutations > arity {
+                        break;
                     }
-                } else if let Some(&d) = defs.get(f.as_str())
+                }
+                total = total.saturating_add(permutations);
+                if total > arity {
+                    break;
+                }
+            }
+            if total <= arity {
+                out.clear();
+            }
+        }
+        Some(out)
+    }
+
+    fn scope_applies(&self, scope: &Option<String>) -> bool {
+        let Some(scope) = scope else {
+            return true;
+        };
+        let Some(module) = self.module else {
+            return false;
+        };
+        *scope == module.name || module.extends.iter().any(|m| m == scope)
+    }
+
+    fn has_any_cfg_entry(&self, name: &str) -> bool {
+        self.env.cfg_overrides.contains_key(name)
+            || self.cfg.is_some_and(|cfg| cfg.constants.iter().any(|c| c.name == name))
+    }
+
+    fn has_cfg_value(&self, name: &str) -> bool {
+        self.cfg.is_some_and(|cfg| {
+            cfg.constants.iter().any(|c| {
+                c.name == name
+                    && self.scope_applies(&c.module)
+                    && matches!(c.kind, crate::cfg::AssignKind::Value(_))
+            })
+        })
+    }
+
+    fn cfg_bool_value(&self, name: &str) -> Option<Option<bool>> {
+        if let Some(cfg) = self.cfg {
+            let mut found: Option<bool> = None;
+            for entry in cfg.constants.iter().filter(|c| c.name == name) {
+                if !self.scope_applies(&entry.module) {
+                    return Some(None);
+                }
+                if let crate::cfg::AssignKind::Value(val) = &entry.kind {
+                    let crate::cfg::CfgVal::Bool(b) = val else {
+                        return Some(None);
+                    };
+                    if found.is_some_and(|prev| prev != *b) {
+                        return Some(None);
+                    }
+                    found = Some(*b);
+                }
+            }
+            if let Some(b) = found {
+                return Some(Some(b));
+            }
+        }
+        if let Some(c) = self.env.consts.get(name) {
+            if c.ty == crate::infer::Ty::Bool
+                && let Some(value) = &c.model_value
+            {
+                return Some(value.parse().ok());
+            }
+            return Some(None);
+        }
+        None
+    }
+
+    /// Resolve a name through global and in-scope module `.cfg` overrides,
+    /// following chains and rejecting cycles or ambiguous/foreign-module overrides.
+    fn resolve_override_name(&self, start: &str) -> Option<String> {
+        let mut cur = start.to_string();
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(cur.clone()) {
+                return None;
+            }
+            let mut next: Option<String> = None;
+            if let Some(cfg) = self.cfg {
+                for entry in cfg.constants.iter().filter(|c| c.name == cur) {
+                    if !self.scope_applies(&entry.module) {
+                        return None;
+                    }
+                    if let crate::cfg::AssignKind::Override(target) = &entry.kind {
+                        if let Some(prev) = &next
+                            && prev != target
+                        {
+                            return None;
+                        }
+                        next = Some(target.clone());
+                    }
+                }
+            }
+            if let Some(target) = self.env.cfg_overrides.get(&cur) {
+                if let Some(prev) = &next
+                    && prev != target
+                {
+                    return None;
+                }
+                next = Some(target.clone());
+            }
+            match next {
+                Some(target) => cur = target,
+                None => return Some(cur),
+            }
+        }
+    }
+
+    fn is_builtin_permutations(&self, name: &str) -> bool {
+        name == "Permutations"
+            && !self.defs.contains_key("Permutations")
+            && !self.has_any_cfg_entry("Permutations")
+            && !self.module.is_some_and(|m| m.constants.iter().any(|c| c.name == "Permutations"))
+    }
+
+    fn collect_symmetry_types(
+        &self,
+        expr: &Expr,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 6 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Apply { callee, args } => {
+                let ExprKind::Ident(f) = &callee.kind else {
+                    return None;
+                };
+                let eff_f = self.resolve_override_name(f)?;
+                if self.is_builtin_permutations(&eff_f) {
+                    if args.len() != 1 {
+                        return None;
+                    }
+                    let ExprKind::Ident(arg) = &args[0].kind else {
+                        return None;
+                    };
+                    // Only aliases preserve the entire group. A named set
+                    // expression may be a proper subset of the atom type.
+                    let mut name = arg.clone();
+                    let mut seen = HashSet::new();
+                    loop {
+                        if !seen.insert(name.clone()) {
+                            return None;
+                        }
+                        let atoms = self.env.atom_types.get(&name).or_else(|| {
+                            self.env.cfg_overrides.iter().find_map(|(base, target)| {
+                                (target == &name).then(|| self.env.atom_types.get(base)).flatten()
+                            })
+                        });
+                        if let Some(at) = atoms {
+                            if !out.contains(&at.spock_name) {
+                                out.push(at.spock_name.clone());
+                            }
+                            break;
+                        }
+                        let eff = self.resolve_override_name(&name)?;
+                        if eff != name {
+                            name = eff;
+                            continue;
+                        }
+                        if self.has_cfg_value(&name) {
+                            return None;
+                        }
+                        let d = self.defs.get(name.as_str())?;
+                        let ExprKind::Ident(next) = &d.body.kind else { return None };
+                        if !d.params.is_empty() {
+                            return None;
+                        }
+                        name = next.clone();
+                    }
+                } else if !self.has_cfg_value(&eff_f)
+                    && let Some(&d) = self.defs.get(eff_f.as_str())
                     && d.params.len() == args.len()
                 {
                     // Follow symmetry wrappers like `ConditionalPerm(Replicas)` in MultiPaxos_MC!
@@ -1425,26 +1682,71 @@ fn collect_symmetry_types(
                         .map(|(p, a)| (p.name.clone(), a.clone()))
                         .collect();
                     let sub = subst_expr(&d.body, &bindings);
-                    collect_symmetry_types(&sub, env, defs, out, depth + 1);
+                    self.collect_symmetry_types(&sub, out, depth + 1)?;
+                } else {
+                    return None;
                 }
             }
-        }
-        ExprKind::Ident(n) => {
-            if let Some(&d) = defs.get(n.as_str())
-                && d.params.is_empty()
-            {
-                collect_symmetry_types(&d.body, env, defs, out, depth + 1);
+            ExprKind::Ident(n) => {
+                let eff_n = self.resolve_override_name(n)?;
+                if !self.has_cfg_value(&eff_n)
+                    && let Some(&d) = self.defs.get(eff_n.as_str())
+                    && d.params.is_empty()
+                {
+                    self.collect_symmetry_types(&d.body, out, depth + 1)?;
+                } else {
+                    return None;
+                }
             }
+            ExprKind::If { cond, then_br, else_br } => {
+                // A permutation from an inactive branch could merge distinct states.
+                let selected = if self.symmetry_flag(cond, depth)? { then_br } else { else_br };
+                self.collect_symmetry_types(selected, out, depth + 1)?;
+            }
+            ExprKind::Infix(InfixOp::Cup, a, b) => {
+                self.collect_symmetry_types(a, out, depth + 1)?;
+                self.collect_symmetry_types(b, out, depth + 1)?;
+            }
+            ExprKind::SetLit(xs) if xs.is_empty() => {}
+            _ => return None,
         }
-        ExprKind::If { then_br, else_br, .. } => {
-            collect_symmetry_types(then_br, env, defs, out, depth + 1);
-            collect_symmetry_types(else_br, env, defs, out, depth + 1);
+        Some(())
+    }
+
+    fn symmetry_flag(&self, expr: &Expr, depth: usize) -> Option<bool> {
+        if depth > 10 {
+            return None;
         }
-        ExprKind::Infix(InfixOp::Cup, a, b) => {
-            collect_symmetry_types(a, env, defs, out, depth + 1);
-            collect_symmetry_types(b, env, defs, out, depth + 1);
+        let eval = |e: &Expr| self.symmetry_flag(e, depth + 1);
+        match &expr.kind {
+            ExprKind::Bool(b) => Some(*b),
+            ExprKind::Ident(n) => {
+                let eff = self.resolve_override_name(n)?;
+                if eff == "TRUE" && !self.defs.contains_key("TRUE") && !self.has_cfg_value("TRUE") {
+                    return Some(true);
+                }
+                if eff == "FALSE"
+                    && !self.defs.contains_key("FALSE")
+                    && !self.has_cfg_value("FALSE")
+                {
+                    return Some(false);
+                }
+                if let Some(val) = self.cfg_bool_value(&eff) {
+                    return val;
+                }
+                let def = self.defs.get(eff.as_str())?;
+                if def.params.is_empty() { eval(&def.body) } else { None }
+            }
+            ExprKind::Prefix(PrefixOp::Not, e) => Some(!eval(e)?),
+            ExprKind::Infix(InfixOp::And, a, b) => Some(eval(a)? && eval(b)?),
+            ExprKind::Infix(InfixOp::Or, a, b) => Some(eval(a)? || eval(b)?),
+            ExprKind::Infix(InfixOp::Eq, a, b) => Some(eval(a)? == eval(b)?),
+            ExprKind::Infix(InfixOp::Neq, a, b) => Some(eval(a)? != eval(b)?),
+            ExprKind::If { cond, then_br, else_br } => {
+                eval(if eval(cond)? { then_br } else { else_br })
+            }
+            _ => None,
         }
-        _ => {}
     }
 }
 
